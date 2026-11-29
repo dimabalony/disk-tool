@@ -107,25 +107,29 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
 
 If the user wants it to run on a schedule, offer `watch`: it scans, adds one line to a
 change log (free space then and now, the biggest items that are new, grew, shrank or are
-gone), and warns them before the disk is full. Give them this line to add themselves with
-`crontab -e` (every day at 10:00, while the Mac is awake), and say what it does:
-
-    0 10 * * * ~/.local/share/disk-tool/bin/disk-tool watch >/dev/null 2>&1
+gone), and warns them before the disk is full. Run `disk-tool schedule on` (no `--yes`:
+it only prints the plan and changes nothing) and show them the plan: a daily `watch` at
+10:00 while the Mac is awake (`--watch-at HH:MM` for another time). If they also want
+cleaning on a schedule, add `--clean weekly` (`--clean-day`, `--clean-at`): a scan, the
+dry run, then `clean --apply` of that list, each only if the one before worked; it needs a
+saved policy. The plan ends with the exact `--yes` command: they run it themselves. Never
+run `schedule on --yes` or `schedule off --yes` yourself, and never edit the crontab.
+`disk-tool schedule show` (reads only) says what is scheduled.
 
 The program that runs it on a schedule (cron) needs Full Disk Access in System Settings >
 Privacy & Security, or the scheduled results cover less than a terminal scan. Tell them
-this with the line. A run that could not read folders the run before could lists them as
-*not readable this time*, never as shrunk or gone.
+this with the plan: add `/usr/sbin/cron` under Full Disk Access. A run that could not read
+folders the run before could lists them as *not readable this time*, never as shrunk or
+gone.
 
 An alert means free space is below 40 GB, dropped by more than 5 GB since the last scan,
 or one item grew by more than 3 GB. Then `watch` exits with code 3 and shows a macOS
 notification naming the free space and the biggest causes; its last line counts the
-undecided items. An item set to keep still alerts when it grows past the limit. Other
-limits go on the same line: `--min-free-gb N`, `--max-drop-gb N`, `--max-item-growth-gb N`.
+undecided items. An item set to keep still alerts when it grows past the limit. The
+scheduled `watch` uses these default limits (`watch --min-free-gb N`, `--max-drop-gb N`,
+`--max-item-growth-gb N` change them for a run by hand).
 
-Never install it yourself: no `crontab`, `launchctl` or login items. Cleaning on a schedule
-is their choice too; the line for that is
-`disk-tool scan >/dev/null && disk-tool clean && disk-tool clean --apply` (full paths).
+Never install anything yourself: no `--yes`, `crontab`, `launchctl` or login items.
 
 When the user asks what changed on the disk, or why space went, run `disk-tool watch --log`
 (last 10 runs; `--log N` for more) and tell them in plain words what changed and when. It

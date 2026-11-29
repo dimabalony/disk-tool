@@ -3836,6 +3836,182 @@ def _report_plan(args, scan, rows, recent):
     return 0
 
 
+# ----------------------------------------------------------------------------- schedule
+# `schedule` writes the user's crontab, so nobody edits it by hand. It manages only its
+# own lines (each ends with SCHEDULE_TAG) and lines a person added by hand for this tool
+# (they are replaced, not doubled); every other line stays exactly as it was. Nothing
+# changes without --yes. Tests point ENV_CRONTAB at a fake crontab program.
+
+ENV_CRONTAB = NAME.upper().replace("-", "_") + "_CRONTAB"
+CRONTAB = "/usr/bin/crontab"
+SCHEDULE_TAG = f"# {NAME} schedule"
+SCHEDULE_WATCH_AT = "10:00"
+SCHEDULE_CLEAN_DAY = "sun"
+SCHEDULE_CLEAN_AT = "11:00"
+DAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")  # cron: 0 = Sunday
+DAY_NAMES = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+CRON_FDA = ("Give cron Full Disk Access, or the scheduled results cover less than a "
+            "terminal scan: System Settings > Privacy & Security > Full Disk Access, add "
+            "/usr/sbin/cron (in the file dialog, Command-Shift-G lets you type the path).")
+_HAND_LINE = re.compile(r"^\s*(\S+\s+){5}(\S*/)?bin/" + re.escape(NAME)
+                        + r"\s+(watch|scan|clean)\b")
+
+
+def _crontab_program():
+    return os.environ.get(ENV_CRONTAB) or CRONTAB
+
+
+def read_crontab():
+    """The user's crontab lines ([] when there is none)."""
+    try:
+        done = subprocess.run([_crontab_program(), "-l"], capture_output=True, text=True,
+                              timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PolicyError(f"could not run crontab: {exc}")
+    if done.returncode != 0:
+        if "no crontab" in done.stderr.lower():
+            return []
+        raise PolicyError("crontab -l failed: " + (done.stderr.strip() or
+                                                   f"exit code {done.returncode}"))
+    return done.stdout.splitlines()
+
+
+def write_crontab(lines):
+    text = "".join(line + "\n" for line in lines)
+    try:
+        done = subprocess.run([_crontab_program(), "-"], input=text, capture_output=True,
+                              text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PolicyError(f"could not run crontab: {exc}")
+    if done.returncode != 0:
+        raise PolicyError("crontab did not take the new lines: " + (done.stderr.strip() or
+                                                                    f"exit code {done.returncode}"))
+
+
+def _is_ours(line):
+    """'tag' for a line schedule wrote, 'hand' for one a person added for this tool."""
+    if line.rstrip().endswith(SCHEDULE_TAG):
+        return "tag"
+    if not line.lstrip().startswith("#") and _HAND_LINE.match(line):
+        return "hand"
+    return None
+
+
+def _clock(text):
+    m = re.match(r"^([01]?\d|2[0-3]):([0-5]\d)$", text or "")
+    if not m:
+        raise PolicyError(f"{text!r} is not a time; use HH:MM, such as 10:00")
+    return int(m.group(1)), int(m.group(2))
+
+
+def schedule_lines(home, args):
+    """The crontab lines `schedule on` would install, as (line, what it does)."""
+    tool = shlex.quote(os.path.realpath(__file__))
+    extra = f" --home {shlex.quote(home)}" if args.home_given else ""
+    hour, minute = _clock(args.watch_at)
+    out = [(f"{minute} {hour} * * * {tool} watch{extra} >/dev/null 2>&1 {SCHEDULE_TAG}",
+            f"every day at {hour:02d}:{minute:02d}: `{NAME} watch` (scan, log what "
+            "changed, alert when space runs low)")]
+    if args.clean == "weekly":
+        if load_policy(home, required=False) is None:
+            raise PolicyError("no policy is saved, so a scheduled clean would have no rules "
+                              f"you agreed to; run `{NAME} policy init` first (see "
+                              f"`{NAME} policy show`)")
+        hour, minute = _clock(args.clean_at)
+        day = DAYS.index(args.clean_day)
+        quiet = " >/dev/null 2>&1"
+        chain = " && ".join(f"{tool} {cmd}{extra}{quiet}"
+                            for cmd in ("scan", "clean", "clean --apply"))
+        out.append((f"{minute} {hour} * * {day} {chain} {SCHEDULE_TAG}",
+                    f"every {DAY_NAMES[day]} at {hour:02d}:{minute:02d}: scan, then the "
+                    "clean dry run, then `clean --apply` of exactly that list, each only "
+                    "if the one before worked"))
+    return out
+
+
+def _describe(line):
+    """A line of ours in plain words."""
+    fields = line.split(None, 5)
+    if len(fields) < 6:
+        return line
+    minute, hour, _dom, _mon, dow, command = fields
+    try:
+        at = f"{int(hour):02d}:{int(minute):02d}"
+    except ValueError:
+        at = f"{hour}:{minute}"
+    when_text = (f"every day at {at}" if dow == "*" else
+                 f"every {DAY_NAMES[int(dow) % 7]} at {at}" if dow.isdigit() else
+                 f"at {at} on days {dow}")
+    what = ("scan, clean dry run, clean --apply" if "clean --apply" in command
+            else "watch" if " watch" in command else command.replace(SCHEDULE_TAG, "").strip())
+    return f"{when_text}: {what}"
+
+
+def cmd_schedule(args, home):
+    args.home_given = args.home is not None or ENV_HOME in os.environ
+    if args.home_given and not os.environ.get(ENV_CRONTAB):
+        raise PolicyError(f"schedule writes your real crontab, so it does not take --home "
+                          f"or ${ENV_HOME} (tests set ${ENV_CRONTAB})")
+    current = read_crontab()
+    ours = [(line, _is_ours(line)) for line in current if _is_ours(line)]
+    others = [line for line in current if not _is_ours(line)]
+    if args.schedule_cmd == "show":
+        if not ours:
+            print(f"Nothing scheduled by {NAME}. `{NAME} schedule on` shows what it would add.")
+            return 0
+        print(f"Scheduled in your crontab ({len(others)} other line"
+              f"{'s' if len(others) != 1 else ''} there are not {NAME}'s):")
+        for line, how in ours:
+            note = "" if how == "tag" else " (added by hand; `schedule on` replaces it)"
+            print(f"  {_describe(line)}{note}")
+            print(f"    {line}")
+        return 0
+    new = [line for line, _ in schedule_lines(home, args)] if args.schedule_cmd == "on" else []
+    plan = others + new
+    removed = [line for line, _ in ours if line not in new]
+    if plan == current:
+        print("Already so; nothing to change." if new else f"Nothing scheduled by {NAME}; "
+              "nothing to change.")
+        if new:
+            print(CRON_FDA)
+        return 0
+    if args.schedule_cmd == "on":
+        print("Plan for your crontab:")
+        for line, what in schedule_lines(home, args):
+            print(f"  {what}")
+            print(f"    {line}")
+        if args.clean != "weekly":
+            print("  no scheduled clean" + (" (removes the one there now)"
+                                            if any("clean --apply" in o for o, _ in ours)
+                                            else f" (`--clean weekly` adds one)"))
+    else:
+        print(f"Plan for your crontab: remove {NAME}'s line"
+              f"{'s' if len(removed) != 1 else ''}.")
+    for line in removed:
+        print(f"  removes: {line}")
+    print(f"  {len(others)} other line{'s' if len(others) != 1 else ''} stay as they are.")
+    if not args.yes:
+        given = sys.argv[1:] if args.argv is None else args.argv
+        print(f"Nothing changed. To do it: {NAME} {' '.join(shlex.quote(a) for a in given)} "
+              "--yes")
+        if new:
+            print(CRON_FDA)
+        return 0
+    write_crontab(plan)
+    after = read_crontab()
+    if after != plan:
+        raise PolicyError("the crontab did not read back as written; check it with "
+                          f"`{NAME} schedule show`")
+    print("Done; the crontab reads back as planned.")
+    if new:
+        for line in new:
+            print(f"  {_describe(line)}")
+        print(CRON_FDA)
+    else:
+        print(f"  nothing scheduled by {NAME} now")
+    return 0
+
+
 # ----------------------------------------------------------------------------- explain
 
 EXPLAIN = """\
@@ -3885,7 +4061,7 @@ What it does
            report shows only its path and total size. Nothing inside it is listed,
            saved, shown while scanning, or ever cleaned; adding one also removes what
            earlier saved scans recorded inside it.
-  watch    For a schedule you set up yourself: scans, adds one line to a change log
+  watch    For a schedule (see schedule): scans, adds one line to a change log
            (free space then and now, the biggest items that are new, grew, shrank or
            are gone), and exits with code 3 and a macOS notification when free space
            is below {min_free} GB, dropped by more than {max_drop} GB, or one item grew by more
@@ -3896,6 +4072,14 @@ What it does
            gone. The program that runs it on a schedule (cron) needs Full Disk Access in
            System Settings > Privacy & Security, or the scheduled results cover less
            than a terminal scan.
+  schedule `{name} schedule on` prints the plan for your crontab: a daily watch at
+           {watch_at} (--watch-at), and with --clean weekly a weekly scan, dry run and
+           clean --apply, each only if the one before worked (needs a saved policy).
+           Nothing changes until you add --yes. It writes only its own lines (marked
+           "{tag}") and replaces a line added by hand for this tool; the rest of
+           the crontab stays. `schedule show` lists them, `schedule off --yes` removes
+           them. Give /usr/sbin/cron Full Disk Access (System Settings > Privacy &
+           Security > Full Disk Access).
 
 What it never does
   - It never opens or reads your files: it looks at sizes and dates only. The
@@ -3909,7 +4093,8 @@ What it never does
     and never touches a git project with uncommitted or unpushed work. Its git
     checks only read (`git status` does not even refresh the index); the one git
     command that changes anything is `git worktree remove`, for a listed worktree.
-  - It never runs by itself: there is no background job unless you set one up.
+  - It never runs by itself: there is no background job unless you turn one on with
+    `{name} schedule on --yes`.
 
 Where it keeps its files
   Your rules:  {policy}
@@ -3948,6 +4133,7 @@ def cmd_explain(args, home):
                          state=state_dir(home), changelog=change_log_path(home),
                          min_free=WATCH_MIN_FREE_GB, max_drop=WATCH_MAX_DROP_GB,
                          max_item=WATCH_MAX_ITEM_GROWTH_GB,
+                         watch_at=SCHEDULE_WATCH_AT, tag=SCHEDULE_TAG,
                          tool=tool_dir(), limit=_duration(DEFAULT_TIME_LIMIT),
                          stall=_duration(STALL_LIMIT),
                          sibling=_duration(SIBLING_STALL_LIMIT),
@@ -4046,11 +4232,31 @@ def main(argv=None):
                    help="only items first seen since then")
     p.add_argument("--json", action="store_true", help="print JSON (for agents)")
 
+    p = sub.add_parser("schedule", parents=[common],
+                       help="run watch (and, if you ask, a weekly clean) on a schedule")
+    psub = p.add_subparsers(dest="schedule_cmd", metavar="show|on|off")
+    psub.required = True
+    psub.add_parser("show", parents=[common], help="what is scheduled now (reads only)")
+    q = psub.add_parser("on", parents=[common],
+                        help="schedule a daily watch; prints the plan, --yes installs it")
+    q.add_argument("--watch-at", default=SCHEDULE_WATCH_AT, metavar="HH:MM",
+                   help=f"time of the daily watch (default {SCHEDULE_WATCH_AT})")
+    q.add_argument("--clean", choices=("weekly", "off"), default="off",
+                   help="also scan and clean by your policy once a week (default off)")
+    q.add_argument("--clean-day", choices=DAYS, default=SCHEDULE_CLEAN_DAY,
+                   help=f"day of the weekly clean (default {SCHEDULE_CLEAN_DAY})")
+    q.add_argument("--clean-at", default=SCHEDULE_CLEAN_AT, metavar="HH:MM",
+                   help=f"time of the weekly clean (default {SCHEDULE_CLEAN_AT})")
+    q.add_argument("--yes", action="store_true", help="really change the crontab")
+    q = psub.add_parser("off", parents=[common], help="remove what schedule added")
+    q.add_argument("--yes", action="store_true", help="really change the crontab")
+
     args = parser.parse_args(argv)
+    args.argv = list(argv) if argv is not None else None
     home = resolve_home(args.home)
     handler = {"scan": cmd_scan, "explain": cmd_explain, "policy": cmd_policy,
                "clean": cmd_clean, "private": cmd_private, "watch": cmd_watch,
-               "undecided": cmd_undecided}[args.cmd]
+               "undecided": cmd_undecided, "schedule": cmd_schedule}[args.cmd]
     try:
         return handler(args, home)
     except PolicyError as exc:

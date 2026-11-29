@@ -1,7 +1,7 @@
 # disk-tool *(working name)*
 
 See what fills your Mac's disk, in plain words, and clean what rebuilds itself, only with your yes.
-A small scanner plus a guide for Claude Code: no dependencies, no network, nothing running in the background.
+A small scanner plus a guide for Claude Code: no dependencies, no network, nothing running in the background unless you schedule it.
 
 ## Set it up
 
@@ -78,15 +78,27 @@ app Full Disk Access in System Settings › Privacy & Security.
 
 ## Never surprised by a full disk
 
-`watch` is made to run on a schedule you add yourself, for example daily with `crontab -e`:
+`watch` is made to run on a schedule. `schedule` sets that up in your crontab, so you
+never edit it by hand:
 
-```text
-0 10 * * * ~/.local/share/disk-tool/bin/disk-tool watch >/dev/null 2>&1
+```sh
+~/.local/share/disk-tool/bin/disk-tool schedule on          # the plan: changes nothing
+~/.local/share/disk-tool/bin/disk-tool schedule on --yes    # install it
 ```
 
+By default that is a daily `watch` at 10:00 (`--watch-at HH:MM`), while the Mac is awake.
+`--clean weekly` adds a weekly clean (`--clean-day sun..sat`, `--clean-at HH:MM`; Sunday
+11:00 by default): a scan, then the dry run, then `clean --apply` of exactly that list, each
+only if the step before worked. It needs a saved policy. `schedule show` lists what is
+scheduled, `schedule off --yes` removes it. `schedule` changes only its own lines (they end
+with `# disk-tool schedule`) and replaces a line you once added by hand for this tool;
+every other line of your crontab stays as it was. It reads the crontab back afterwards
+and says what is there.
+
 The program that runs it on a schedule (cron) needs Full Disk Access in System Settings >
-Privacy & Security, or the scheduled results cover less than a terminal scan. `watch` says
-so when a run finds many more folders closed than the run before.
+Privacy & Security, or the scheduled results cover less than a terminal scan: add
+`/usr/sbin/cron` under Full Disk Access. `watch` says so when a run finds many more folders
+closed than the run before.
 
 Each run scans, compares with the last scan and adds one line to
 `~/.local/state/disk-tool/changes.jsonl`: free space then and now, and the 20 biggest
@@ -134,7 +146,8 @@ them and `private remove` undoes one. They live in `~/.config/disk-tool/private.
 - Look inside another account's folder, or remove anything outside your home folder.
 - Follow a link out of your home folder, or touch a git project with uncommitted or
   unpushed work.
-- Run by itself. If you want a daily check, Claude gives you the line to add; it never
+- Run by itself unless you turn on `schedule` yourself. Claude shows you the plan
+  (`schedule on`); you run the `--yes` form. It never
   installs one.
 
 ## Without Claude
@@ -149,6 +162,7 @@ $T policy init      # write the safe default rules (policy show / policy set to 
 $T clean            # dry run: what the rules would remove
 $T clean --apply    # remove exactly that list
 $T watch            # for a schedule: scan, log what changed, alert when space runs low
+$T schedule on      # the plan for a daily watch (--clean weekly adds a clean); --yes installs
 $T watch --log      # what changed on the disk, and when
 $T undecided        # what nothing decided yet, biggest first (--since 30d: only new)
 $T policy set ~/Movies/old keep   # decide one item; it leaves the undecided list

@@ -448,6 +448,17 @@ def latest_scan(home):
     return _read_json(os.path.join(state_dir(home), "latest.json"))
 
 
+def previous_scan(home):
+    """The scan before the latest one, or None."""
+    return _read_json(os.path.join(state_dir(home), "previous.json"))
+
+
+def _join(*parts):
+    """A rel path from parts, leaving out empty ones (a skipped row at the top of home
+    has rel "")."""
+    return "/".join(p for p in parts if p)
+
+
 # ----------------------------------------------------------------------------- display
 
 def fmt_bytes(n, sign=False):
@@ -1577,7 +1588,7 @@ def _gaps(scan):
         if not r["reason"].startswith("skipped"):
             gaps.append((r["rel"], False))
         elif "names" in r:
-            gaps += [(r["rel"] + "/" + n, False) for n in r["names"]]
+            gaps += [(_join(r["rel"], n), False) for n in r["names"]]
         else:
             gaps.append((r["rel"], True))
     return gaps
@@ -1828,12 +1839,12 @@ def _duration(seconds):
 def scan_and_save(args, home, progress):
     """One scan as `scan` and `watch` run it: measure, compare with the saved scan, save.
     Returns (previous scan or None, this scan, changes between them)."""
-    prev = latest_scan(home)
+    prev, earlier = latest_scan(home), previous_scan(home)
     result = scan_home(home, args.time_limit, args.stall_limit, progress=progress,
                        root=outside_root(args.home is not None or ENV_HOME in os.environ))
     changes = diff_scans(prev, result)
-    save_scan(home, result)
-    update_first_seen(home, prev, result)
+    save_scan(home, result)  # previous.json now holds prev; `earlier` is read already
+    update_first_seen(home, prev, result, earlier)
     return prev, result, changes
 
 
@@ -1881,8 +1892,10 @@ def _log_rows(changes, private):
     return rows
 
 
-def watch_entry(prev, cur, changes, limits):
-    """One change-log line, with the alert decision. limits: bytes, by name."""
+def watch_entry(prev, cur, changes, limits, unread_earlier=None):
+    """One change-log line, with the alert decision. limits: bytes, by name.
+    unread_earlier: unread_since_earlier for this scan (any earlier scan, not only the
+    last one: two blocked runs in a row still say what they could not read)."""
     free_now = cur["disk"]["free"]
     free_before = prev["disk"]["free"] if prev and prev.get("disk") else None
     rows = _log_rows(changes, cur.get("private", [])) if changes.get("available") else []
@@ -1928,6 +1941,7 @@ def watch_entry(prev, cur, changes, limits):
         "newly_measured": len(changes.get("newly_measured") or []),
         "not_readable": total,
         "not_readable_items": unread[:WATCH_LOG_TOP],
+        "not_readable_since_earlier": unread_earlier or {"count": 0, "bytes": 0},
         "privacy_blocked": blocks_now,
         "fda_hint": (prev is not None and blocks_before is not None
                      and _markedly_more(blocks_now, blocks_before)),
@@ -2044,11 +2058,25 @@ def render_alert(e, log_path, undecided=None):
     return "\n".join(out)
 
 
+def _unread_line(e):
+    """What a watch run could not read, compared with the last run or, when the last run
+    could not read it either, with an earlier scan. None when it read everything."""
+    if (e.get("not_readable") or {}).get("count"):
+        return not_readable_text(e["not_readable"])
+    since = e.get("not_readable_since_earlier") or {}
+    if since.get("count"):
+        n = since["count"]
+        return (f"not readable this time: {n} folder{'s' if n != 1 else ''} an earlier scan "
+                f"measured ({fmt_bytes(since['bytes'])} then); sizes there are not compared")
+    return None
+
+
 def _watch_notes(e):
     """The extra lines of a watch run: what was not compared, and the schedule hint."""
     out = []
-    if (e.get("not_readable") or {}).get("count"):
-        out.append(_cap(not_readable_text(e["not_readable"])) + ".")
+    text = _unread_line(e)
+    if text:
+        out.append(_cap(text) + ".")
     if e.get("fda_hint"):
         out.append(f"macOS kept {e['privacy_blocked']} folders closed to this run, many "
                    f"more than last time. {SCHEDULE_FDA_HINT}")
@@ -2106,8 +2134,8 @@ def render_log(entries, n):
             n = e["newly_measured"]
             out.append(f"    measured now, skipped last time: {n} item{'s' if n != 1 else ''}"
                        " (not counted as changes)")
-        if (e.get("not_readable") or {}).get("count"):
-            out.append("    " + not_readable_text(e["not_readable"]))
+        if _unread_line(e):
+            out.append("    " + _unread_line(e))
             for r in e.get("not_readable_items", [])[:WATCH_CAUSES]:
                 out.append(f"      {fmt_bytes(r['before']):>10}  {r['path']}  ({r['kind']}, "
                            "size last time)")
@@ -2131,7 +2159,7 @@ def cmd_watch(args, home):
         if value < 0:
             raise PolicyError(f"{flag} must be 0 or more")
     prev, result, changes = scan_and_save(args, home, progress=False)
-    entry = watch_entry(prev, result, changes, limits)
+    entry = watch_entry(prev, result, changes, limits, unread_since_earlier(home, result))
     append_change_log(home, entry)
     if not entry["alert"]:
         if entry["baseline"]:
@@ -2409,9 +2437,24 @@ def load_first_seen(home):
     return data
 
 
-def update_first_seen(home, prev, result):
+def _seed_full(items, scans):
+    """Entries saved by an older version have no full_epoch/full_bytes: take them from
+    the newest of `scans` that read the item fully, so a scan that reads it only partly
+    now still knows its earlier full size. Only fills what is missing."""
+    for scan in scans:
+        if not scan or not scan.get("scanned_at_epoch"):
+            continue
+        t = scan["scanned_at_epoch"]
+        for r in scan.get("items", []):
+            e = items.get(r["rel"])
+            if e is not None and "full_epoch" not in e and not r.get("partial"):
+                e["full_epoch"], e["full_bytes"] = t, r["bytes"]
+
+
+def update_first_seen(home, prev, result, earlier=None):
     """Note the items this scan saw for the first time. Without a file yet, the items
-    of the scan before this one count as first seen then."""
+    of the scan before this one count as first seen then. earlier: the scan before
+    prev, for seeding full sizes (see _seed_full)."""
     data = load_first_seen(home)
     private = result.get("private", [])
 
@@ -2429,6 +2472,8 @@ def update_first_seen(home, prev, result):
                                                "last_seen_epoch": t}
     now = result["scanned_at_epoch"]
     items = data["items"]
+    _seed_full(items, [s for s in (prev, earlier)
+                       if s and s.get("scanned_at_epoch", now) < now])
     for r in result["items"]:
         e = items.get(r["rel"])
         if e is None:
@@ -2463,6 +2508,12 @@ def unread_since_earlier(home, scan):
     {"count", "bytes"} with each one's size when a scan last read it."""
     seen = (load_first_seen(home) or {}).get("items", {})
     now = scan.get("scanned_at_epoch", 0)
+    # saved by an older version: no full sizes yet; the scan before this one may have them
+    # (a copy: this only reads)
+    seen = {rel: dict(e) for rel, e in seen.items()}
+    before = previous_scan(home)
+    if before and before.get("scanned_at_epoch", now) < now:
+        _seed_full(seen, [before])
     items = {r["rel"]: r for r in scan.get("items", [])}
     private = sorted(set(load_private(home)) | set(scan.get("private", [])))
     unread = _unread_now(scan)
@@ -3234,7 +3285,7 @@ def scan_gap(scan, rel):
     rows = [(r["rel"], "not-reached") for r in scan.get("not_reached", [])]
     for r in scan.get("not_measured", []):
         if "names" in r:  # skipped folders: the parent itself was read
-            rows += [(r["rel"] + "/" + n, r["reason"]) for n in r["names"]]
+            rows += [(_join(r["rel"], n), r["reason"]) for n in r["names"]]
         else:
             rows.append((r["rel"], r.get("reason")))
     for g, reason in rows:

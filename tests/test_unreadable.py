@@ -130,6 +130,18 @@ class CompareTest(FakeScans):
                       gap(scan, "Documents/app/node_modules"))
         self.assertIsNone(gap(scan, "Volumes"))  # another disk: clean checks mounts itself
 
+    def test_a_skipped_row_at_the_top_of_home_names_top_level_folders(self):
+        prev = self.fake([], [{"rel": "", "reason": "skipped-stall-budget", "count": 1,
+                               "names": ["Pictures"]}])
+        self.assertEqual(self.tool._gaps(prev), [("Pictures", False)])  # not "/Pictures"
+        cur = self.fake([item("Pictures", "user", 42 * GB),
+                         item("Downloads", "user", 1 * GB)])
+        ch = self.tool.diff_scans(prev, cur)
+        self.assertEqual([r["rel"] for r in ch["newly_measured"]], ["Pictures"])
+        self.assertEqual([r["rel"] for r in ch["new"]], ["Downloads"])
+        self.assertIn("could not read it", self.tool.scan_gap(prev, "Pictures"))
+        self.assertIsNone(self.tool.scan_gap(prev, "Downloads"))
+
     def test_kotlin_versions_stay_while_a_folder_was_not_readable(self):
         scan = self.fake([], [{"rel": "Documents", "reason": "privacy", "id": "documents"}])
         scan["kotlin_pins"], scan["kotlin_catalogs"] = [], []
@@ -229,6 +241,51 @@ class BlockedHomeTest(HomeTestCase):
         rc, out = self.run_tool("undecided", "--json")
         self.assertEqual(json.loads(out)["not_readable"]["count"], 0)
 
+    def test_upgrade_after_a_full_and_a_blocked_scan_of_the_older_version(self):
+        # The real case on macB: previous.json is a full scan by the older version,
+        # latest.json the blocked cron scan, and first-seen.json has no full sizes yet.
+        self.write("Pictures/Photos Library.photoslibrary/originals/a.heic", 400 * KB)
+        self.write("Desktop/notes.txt", 300 * KB)
+        self.run_tool("scan", "--json")
+        self.lock("Pictures/Photos Library.photoslibrary")
+        self.lock("Desktop")
+        self.shift_clock(1)
+        self.run_tool("scan", "--json")
+        state = os.path.join(self.home, ".local/state/disk-tool")
+        with open(os.path.join(state, "first-seen.json")) as f:
+            seen = json.load(f)
+        for e in seen["items"].values():  # as the older version wrote it
+            e.pop("full_epoch", None)
+            e.pop("full_bytes", None)
+        with open(os.path.join(state, "first-seen.json"), "w") as f:
+            json.dump(seen, f)
+        with open(os.path.join(state, "latest.json")) as f:
+            latest = json.load(f)
+        for r in latest["not_measured"]:
+            r.pop("part_of", None)
+        with open(os.path.join(state, "latest.json"), "w") as f:
+            json.dump(latest, f)
+        rc, out = self.run_tool("undecided", "--json")
+        data = json.loads(out)
+        self.assertEqual(data["not_readable"]["count"], 2, data["not_readable"])
+        self.assertGreaterEqual(data["not_readable"]["bytes"], 700 * KB)
+        rc, out = self.run_tool("undecided")
+        self.assertIn("could not read 2 folders that an earlier scan measured", out)
+        # the next scheduled run, still blocked
+        self.shift_clock(1)
+        rc, out = self.run_tool("watch", "--time-limit", "60", "--no-notify")
+        self.assertIn("Not readable this time: 2 folders an earlier scan measured", out)
+        self.assertNotIn("shrank", out)
+        with open(os.path.join(state, "changes.jsonl")) as f:
+            entry = json.loads(f.readlines()[-1])
+        self.assertEqual(entry["items"], [])  # nothing shrunk or gone
+        self.assertEqual(entry["not_readable_since_earlier"]["count"], 2)
+        with open(os.path.join(state, "first-seen.json")) as f:
+            items = json.load(f)["items"]
+        self.assertGreaterEqual(items["Pictures"]["full_bytes"], 400 * KB)  # seeded
+        rc, out = self.run_tool("undecided", "--json")
+        self.assertEqual(json.loads(out)["not_readable"]["count"], 2)
+
     def test_nothing_undecided_is_not_an_all_clear_while_folders_were_closed(self):
         self.write("Downloads/a.dmg", 300 * KB)  # user: keep, never undecided
         self.run_tool("policy", "init")
@@ -309,11 +366,13 @@ class WatchBlockedTest(HomeTestCase):
         rc, out = self.run_tool("watch", "--log")
         self.assertIn("not readable this time: 6 folders", out)
         self.assertNotIn("gone", out)
-        # the same blocks again: nothing new to say
+        # the same blocks again: no new hint, but still not an all-clear
         rc, out = self.run_tool("watch", "--time-limit", "60")
         self.assertNotIn("Full Disk Access", out)
-        self.assertNotIn("Not readable this time", out)
+        self.assertIn("Not readable this time: 6 folders an earlier scan measured", out)
         self.assertFalse(self.log()[-1]["fda_hint"])
+        self.assertEqual(self.log()[-1]["not_readable"]["count"], 0)  # vs the last run
+        self.assertEqual(self.log()[-1]["not_readable_since_earlier"]["count"], 6)
         # read again: measured now, not growth
         self.unlock()
         rc, out = self.run_tool("watch", "--time-limit", "60")

@@ -31,7 +31,9 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
 
    It keeps the result, so the next scan can say what is new or has grown. Something the
    last scan skipped or measured only partly is shown apart, as *measured now, skipped last
-   time*, and is not counted as new or grown.
+   time*, and is not counted as new or grown. The other way round, something this scan
+   could not read is shown as *not readable this time*, never as shrunk or gone, and
+   `clean` leaves it alone until a scan reads all of it.
 2. **Policy.** One small file, `~/.config/disk-tool/policy.json`, says per kind, per item
    or per path: *keep*, *ask*, or *clean when unused for N days*. The defaults clean only caches that
    rebuild themselves, after 30 days unused. Claude writes it only after you agree.
@@ -82,9 +84,15 @@ app Full Disk Access in System Settings › Privacy & Security.
 0 10 * * * ~/.local/share/disk-tool/bin/disk-tool watch >/dev/null 2>&1
 ```
 
+The program that runs it on a schedule (cron) needs Full Disk Access in System Settings >
+Privacy & Security, or the scheduled results cover less than a terminal scan. `watch` says
+so when a run finds many more folders closed than the run before.
+
 Each run scans, compares with the last scan and adds one line to
 `~/.local/state/disk-tool/changes.jsonl`: free space then and now, and the 20 biggest
-items that are new, grew, shrank or are gone. It alerts when free space is below 40 GB,
+items that are new, grew, shrank or are gone. An item this run could not read, or read only
+partly, where the last run could, is not counted as shrunk or gone: the run says *not
+readable this time: N folders (X at the last scan); sizes there are not compared*. It alerts when free space is below 40 GB,
 dropped by more than 5 GB since the last scan, or one item grew by more than 3 GB
 (`--min-free-gb`, `--max-drop-gb`, `--max-item-growth-gb` change these). An alert prints
 the free space and the biggest causes, shows a macOS notification (`--no-notify` turns it
@@ -98,7 +106,8 @@ biggest first, with the date each was first seen and how much it grew since
 `policy set ~/path keep` (or `clean --older-than-days N` where the tool may clean it):
 the decision is saved under `paths` in the policy file and the item leaves the list. An
 item you keep still shows in a watch alert when it grows past the limit. The alert's
-last line says how many items are undecided.
+last line says how many items are undecided. When the last scan could not read folders an
+earlier scan measured, `undecided` says how many, since what is in them is not listed.
 
 ## Private folders
 

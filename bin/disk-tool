@@ -1068,6 +1068,9 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
         if target.rel == rel and target.entry is not UNKNOWN:
             row["id"] = target.entry.id
             row["description"] = target.entry.description
+        elif target.rel != rel:
+            # the item that is now only partly measured (its size: at least what is shown)
+            row["part_of"] = "/".join(target.rel)
         not_measured.append(row)
 
     def on_listing(rel, owner, msg):
@@ -1483,29 +1486,46 @@ def diff_scans(prev, cur):
         out.update(available=False, reason="one of the two scans stopped early at its time "
                                            "limit, so changes are not compared")
         return out
-    blocked = [r["rel"] for r in cur.get("not_measured", [])]
-
-    def hidden(rel):
-        return any(rel == b or rel.startswith(b + "/") or b.startswith(rel + "/") for b in blocked)
-
     private = cur.get("private", [])
     before = {r["rel"]: r for r in prev.get("items", [])
               if not (_inside(r["rel"], private) and r["rel"] not in private)}
     after = {r["rel"]: r for r in cur["items"]}
     unseen = _not_measured_in(prev)
-    new, grown, shrunk, newly = [], [], [], []
+    covered_now = _not_measured_in(cur)
+    gaps_before, gaps_now = _gaps(prev), _gaps(cur)
+    owners = set(before) | set(after)
+    owned_before = _owned_gaps(gaps_before, owners)
+    owned_now = _owned_gaps(gaps_now, owners)
+
+    def marks(owned, rec):
+        found = owned.get(rec["rel"], set())
+        # partly measured for a reason the scan did not record per folder (a private
+        # folder it could not read through): unknown, so never the same as "fully read"
+        return found or ({"?"} if rec.get("partial") else set())
+
+    new, grown, shrunk, newly, unread = [], [], [], [], []
     kinds = {k: cur["kinds"][k] - prev.get("kinds", {}).get(k, 0) for k in KINDS}
     for rel, r in after.items():
         old = before.get(rel)
         row = {"rel": rel, "kind": r["kind"], "description": r["description"],
                "bytes": r["bytes"], "before": old["bytes"] if old else 0}
         row["change"] = row["bytes"] - row["before"]
+        gained = lost = False
+        if old is not None:
+            m_before, m_now = marks(owned_before, old), marks(owned_now, r)
+            gained = bool(m_before - m_now)  # read now, not read last time
+            lost = bool(m_now - m_before)  # not read now, read last time
         # Not measured (or only partly) last time: its size now is not a change.
-        if (unseen(rel) if old is None else old.get("partial") and row["change"] > 0):
+        if unseen(rel) if old is None else gained and row["change"] > 0:
             row["last_time"] = "not measured" if old is None else "partly measured"
             kinds[r["kind"]] = kinds.get(r["kind"], 0) - row["change"]
             if row["change"] >= CHANGE_MIN_BYTES:
                 newly.append(row)
+        # Read only partly this time where last time read it: smaller is not a change.
+        elif old is not None and lost and row["change"] < 0:
+            row["this_time"] = "partly measured"
+            kinds[r["kind"]] = kinds.get(r["kind"], 0) - row["change"]
+            unread.append(row)
         elif old is None:
             if r["bytes"] >= CHANGE_MIN_BYTES:
                 new.append(row)
@@ -1514,10 +1534,20 @@ def diff_scans(prev, cur):
         elif -row["change"] >= CHANGE_MIN_BYTES:
             shrunk.append(row)
     for rel, r in before.items():
-        if rel not in after and r["bytes"] >= CHANGE_MIN_BYTES and not hidden(rel):
-            shrunk.append({"rel": rel, "kind": r["kind"], "description": r["description"],
-                           "bytes": 0, "before": r["bytes"], "change": -r["bytes"],
-                           "gone": True})
+        if rel in after:
+            continue
+        row = {"rel": rel, "kind": r["kind"], "description": r["description"],
+               "bytes": 0, "before": r["bytes"], "change": -r["bytes"]}
+        # Not read this time (it, a folder around it, or one inside it): not gone.
+        if covered_now(rel) or any(g.startswith(rel + "/") for g, _ in gaps_now):
+            if r["bytes"] > 0:
+                row["this_time"] = "not measured"
+                kinds[r["kind"]] = kinds.get(r["kind"], 0) + r["bytes"]
+                unread.append(row)
+        elif r["bytes"] >= CHANGE_MIN_BYTES:
+            row["gone"] = True
+            shrunk.append(row)
+    unread.sort(key=lambda r: r["change"])
     out.update(
         available=True,
         free_before=prev["disk"]["free"], free_now=cur["disk"]["free"],
@@ -1527,29 +1557,55 @@ def diff_scans(prev, cur):
         grown=sorted(grown, key=lambda r: -r["change"]),
         shrunk=sorted(shrunk, key=lambda r: r["change"]),
         newly_measured=sorted(newly, key=lambda r: -r["change"]),
+        # the mirror of newly_measured: read last time, not (or only partly) now
+        not_readable=[r for r in unread if -r["change"] >= CHANGE_MIN_BYTES],
+        not_readable_total={"count": len(unread),
+                            "bytes_before": sum(r["before"] for r in unread),
+                            "bytes_now": sum(r["bytes"] for r in unread)},
     )
     return out
 
 
-def _not_measured_in(scan):
-    """A test: was `rel` possibly left unmeasured by this (earlier) scan? Covers folders
-    it could not read, folders it skipped, and areas it did not reach. A skipped row
-    saved before the tool kept `names` covers its whole parent (unknown, so not "new")."""
+def _gaps(scan):
+    """What a scan did not measure, as (rel, children_only) pairs: folders it could not
+    read, folders it skipped, and areas it did not reach. A skipped row saved before the
+    tool kept `names` stands for every folder in its parent (children_only)."""
     if "not_measured" not in scan and not scan.get("complete", False):
-        return lambda rel: True
-    areas, whole = [r["rel"] for r in scan.get("not_reached", [])], []
+        return [("", False)]
+    gaps = [(r["rel"], False) for r in scan.get("not_reached", [])]
     for r in scan.get("not_measured", []):
         if not r["reason"].startswith("skipped"):
-            areas.append(r["rel"])
+            gaps.append((r["rel"], False))
         elif "names" in r:
-            areas += [r["rel"] + "/" + n for n in r["names"]]
+            gaps += [(r["rel"] + "/" + n, False) for n in r["names"]]
         else:
-            whole.append(r["rel"])
+            gaps.append((r["rel"], True))
+    return gaps
+
+
+def _owned_gaps(gaps, rels):
+    """{item rel: the gaps that belong to it}: each gap goes to the nearest item at or
+    above it, so a folder that another item holds is not counted for the one around it."""
+    owned = {}
+    for g, children_only in gaps:
+        parts = g.split("/") if g else []
+        for i in range(len(parts), 0, -1):
+            rel = "/".join(parts[:i])
+            if rel in rels:
+                owned.setdefault(rel, set()).add(g + ("/*" if children_only else ""))
+                break
+    return owned
+
+
+def _not_measured_in(scan):
+    """A test: was `rel` possibly left unmeasured by this scan? Covers folders it could
+    not read, folders it skipped, and areas it did not reach. A skipped row saved before
+    the tool kept `names` covers its whole parent (unknown, so not "new")."""
+    gaps = _gaps(scan)
 
     def test(rel):
-        if any(a == "" or rel == a or rel.startswith(a + "/") for a in areas):
-            return True
-        return any(rel.startswith(w + "/") for w in whole)
+        return any(g == "" or rel.startswith(g + "/") or (rel == g and not children_only)
+                   for g, children_only in gaps)
     return test
 
 
@@ -1585,7 +1641,7 @@ def scan_view(result, changes, top):
     if any(r["reason"] in ("privacy", "no-answer") for r in blocked):
         view["not_measured_hint"] = FDA_HINT
     trimmed = dict(changes)
-    for key in ("new", "grown", "shrunk", "newly_measured"):
+    for key in ("new", "grown", "shrunk", "newly_measured", "not_readable"):
         if key in trimmed:
             trimmed[key] = trimmed[key][:top]
     view["changes"] = trimmed
@@ -1647,6 +1703,8 @@ def render_scan(result, changes):
         for r in blocked[:8]:
             text = (_skipped_text(r["reason"], r["count"]) if r["reason"].startswith("skipped")
                     else NOT_MEASURED_TEXT[r["reason"]])
+            if r.get("part_of"):
+                text += f" (so {disp(r['part_of'])} is only partly measured)"
             out.append(f"  {disp(r['rel'])}: {text}")
         if len(blocked) > 8:
             out.append(f"  ... and {len(blocked) - 8} more")
@@ -1735,7 +1793,27 @@ def render_changes(ch):
                          f"  ({r['kind']}; last time {last})")
         if len(newly) > TEXT_TOP:
             lines.append(f"    ... and {len(newly) - TEXT_TOP} more")
+    total = ch.get("not_readable_total") or {}
+    if total.get("count"):
+        lines.append("  " + _cap(not_readable_text(total)) + ":")
+        rows = ch.get("not_readable") or []
+        for r in rows[:TEXT_TOP]:
+            now = ("not read at all" if r["this_time"] == "not measured"
+                   else f"only partly read, at least {fmt_bytes(r['bytes'])}")
+            lines.append(f"    {fmt_bytes(r['before']):>10}  {disp(r['rel'])}"
+                         f"  ({r['kind']}; size last time; this time {now})")
+        if len(rows) > TEXT_TOP:
+            lines.append(f"    ... and {len(rows) - TEXT_TOP} more")
     return lines
+
+
+def not_readable_text(total):
+    """'not readable this time: N folders (X at the last scan); sizes there are not
+    compared'. total: a changes' not_readable_total."""
+    n = total["count"]
+    return (f"not readable this time: {n} folder{'s' if n != 1 else ''} "
+            f"({fmt_bytes(total['bytes_before'])} at the last scan); sizes there are not "
+            "compared")
 
 
 def _duration(seconds):
@@ -1825,6 +1903,13 @@ def watch_entry(prev, cur, changes, limits):
         note = "first run: baseline"
     elif not changes.get("available"):
         note = changes.get("reason")
+    total = changes.get("not_readable_total") or {"count": 0, "bytes_before": 0, "bytes_now": 0}
+    private = cur.get("private", [])
+    unread = [{"path": disp(r["rel"]), "kind": r["kind"], "before": r["before"],
+               "bytes": r["bytes"]}
+              for r in changes.get("not_readable") or []
+              if _inside(r["rel"], private) in (None, r["rel"])]
+    blocks_now, blocks_before = _privacy_blocks(cur), _privacy_blocks(prev)
     return {
         "at": cur["scanned_at"],
         "at_epoch": cur["scanned_at_epoch"],
@@ -1839,9 +1924,34 @@ def watch_entry(prev, cur, changes, limits):
         "free_change": free_now - free_before if free_before is not None else None,
         "items": rows[:WATCH_LOG_TOP],
         "items_total": len(rows),
+        # not compared: measured now, not last time / read last time, not (fully) now
+        "newly_measured": len(changes.get("newly_measured") or []),
+        "not_readable": total,
+        "not_readable_items": unread[:WATCH_LOG_TOP],
+        "privacy_blocked": blocks_now,
+        "fda_hint": (prev is not None and blocks_before is not None
+                     and _markedly_more(blocks_now, blocks_before)),
         "alert": bool(reasons),
         "reasons": reasons,
     }
+
+
+PRIVACY_JUMP_MIN = 5  # this many more privacy blocks than last time (and at least twice as
+# many) means the scan ran without the access a terminal scan had: say so
+SCHEDULE_FDA_HINT = ("The program that runs it on a schedule (cron) needs Full Disk Access "
+                     "in System Settings > Privacy & Security, or the scheduled results "
+                     "cover less than a terminal scan.")
+
+
+def _privacy_blocks(scan):
+    """How many folders macOS privacy protection kept closed in a scan, or None."""
+    if not scan or "not_measured" not in scan:
+        return None
+    return sum(1 for r in scan["not_measured"] if r.get("reason") == "privacy")
+
+
+def _markedly_more(now, before):
+    return now - before >= max(PRIVACY_JUMP_MIN, before)
 
 
 def append_change_log(home, entry):
@@ -1876,8 +1986,10 @@ def scrub_change_log(home, folder):
     if not entries:
         return
     for e in entries:
-        e["items"] = [r for r in e.get("items", [])
-                      if _inside(r.get("path", "")[2:], [folder]) in (None, folder)]
+        for key in ("items", "not_readable_items"):
+            if key in e:
+                e[key] = [r for r in e[key]
+                          if _inside(r.get("path", "")[2:], [folder]) in (None, folder)]
         # the reasons name item paths, so drop those that point inside the folder
         e["reasons"] = [t for t in e.get("reasons", [])
                         if not t.startswith(disp(folder) + "/")]
@@ -1925,10 +2037,22 @@ def render_alert(e, log_path, undecided=None):
         out.append(text + ".")
     elif e.get("note"):
         out.append(f"Not compared item by item: {e['note']}.")
+    out.extend(_watch_notes(e))
     out.append(f"Logged in {log_path}; `{NAME} watch --log` shows the history.")
     if undecided:
         out.append(undecided)
     return "\n".join(out)
+
+
+def _watch_notes(e):
+    """The extra lines of a watch run: what was not compared, and the schedule hint."""
+    out = []
+    if (e.get("not_readable") or {}).get("count"):
+        out.append(_cap(not_readable_text(e["not_readable"])) + ".")
+    if e.get("fda_hint"):
+        out.append(f"macOS kept {e['privacy_blocked']} folders closed to this run, many "
+                   f"more than last time. {SCHEDULE_FDA_HINT}")
+    return out
 
 
 def notify(title, message):
@@ -1978,6 +2102,17 @@ def render_log(entries, n):
             out.append(f"    ... and {more} smaller change{'s' if more != 1 else ''}")
         if e.get("compared") and not e.get("items"):
             out.append(f"    nothing changed by more than {fmt_bytes(CHANGE_MIN_BYTES)}")
+        if e.get("newly_measured"):
+            n = e["newly_measured"]
+            out.append(f"    measured now, skipped last time: {n} item{'s' if n != 1 else ''}"
+                       " (not counted as changes)")
+        if (e.get("not_readable") or {}).get("count"):
+            out.append("    " + not_readable_text(e["not_readable"]))
+            for r in e.get("not_readable_items", [])[:WATCH_CAUSES]:
+                out.append(f"      {fmt_bytes(r['before']):>10}  {r['path']}  ({r['kind']}, "
+                           "size last time)")
+        if e.get("fda_hint"):
+            out.append(f"    {SCHEDULE_FDA_HINT}")
     return "\n".join(out)
 
 
@@ -2005,6 +2140,8 @@ def cmd_watch(args, home):
             n = entry["items_total"]
             print(f"{NAME} watch: {_free_text(entry)} since {when(entry['since_epoch'])}; "
                   f"{n} change{'s' if n != 1 else ''} logged. No alert.")
+        for line in _watch_notes(entry):
+            print(line)
         return 0
     print(render_alert(entry, change_log_path(home), undecided_summary(home, result)))
     if not args.no_notify:
@@ -2295,14 +2432,59 @@ def update_first_seen(home, prev, result):
     for r in result["items"]:
         e = items.get(r["rel"])
         if e is None:
-            items[r["rel"]] = {"first_seen_epoch": now, "first_bytes": r["bytes"],
-                               "last_seen_epoch": now}
+            e = items[r["rel"]] = {"first_seen_epoch": now, "first_bytes": r["bytes"],
+                                   "last_seen_epoch": now}
         else:
             e["last_seen_epoch"] = now
+        if not r.get("partial"):  # the last time a scan read all of it, and its size then
+            e["full_epoch"], e["full_bytes"] = now, r["bytes"]
+    unread = _unread_now(result)
+    # An item this scan could not read is not gone: keep its entry (and its first-seen
+    # date) however long it stays unreadable.
     data["items"] = {rel: e for rel, e in items.items()
                      if not hidden(rel)
-                     and now - e.get("last_seen_epoch", now) <= FIRST_SEEN_FORGET}
+                     and (now - e.get("last_seen_epoch", now) <= FIRST_SEEN_FORGET
+                          or unread(rel))}
     _write_json(first_seen_path(home), data)
+
+
+def _unread_now(scan):
+    """A test: is an item at `rel` (absent from this scan) explained by what the scan
+    could not read: it, a folder around it, or a folder inside it?"""
+    covered, gaps = _not_measured_in(scan), _gaps(scan)
+
+    def test(rel):
+        return covered(rel) or any(g.startswith(rel + "/") for g, _ in gaps)
+    return test
+
+
+def unread_since_earlier(home, scan):
+    """Items an earlier scan measured that this scan could not read, or only partly:
+    {"count", "bytes"} with each one's size when a scan last read it."""
+    seen = (load_first_seen(home) or {}).get("items", {})
+    now = scan.get("scanned_at_epoch", 0)
+    items = {r["rel"]: r for r in scan.get("items", [])}
+    private = sorted(set(load_private(home)) | set(scan.get("private", [])))
+    unread = _unread_now(scan)
+    count = total = 0
+    for rel, e in seen.items():
+        if _inside(rel, private) not in (None, rel):
+            continue
+        r = items.get(rel)
+        if r is None:
+            if e.get("last_seen_epoch", now) >= now or not unread(rel):
+                continue
+            size = e.get("full_bytes", e.get("first_bytes", 0))
+        else:
+            if not r.get("partial") or e.get("full_epoch", now) >= now:
+                continue
+            size = e["full_bytes"]
+            if size - r["bytes"] < LIST_MIN_BYTES:  # what it could read is about all of it
+                continue
+        if size >= LIST_MIN_BYTES:
+            count += 1
+            total += size
+    return {"count": count, "bytes": total}
 
 
 def undecided_items(home, scan, policy):
@@ -2367,6 +2549,7 @@ def cmd_undecided(args, home):
                 and r["first_seen_epoch"] >= args.since]
     started = (load_first_seen(home) or {}).get("started_epoch")
     total = sum(r["bytes"] for r in rows)
+    unread = unread_since_earlier(home, scan)
     if args.json:
         print(json.dumps({
             "scanned_at": scan.get("scanned_at"),
@@ -2374,12 +2557,24 @@ def cmd_undecided(args, home):
             "since": iso(args.since) if args.since is not None else None,
             "count": len(rows), "bytes": total,
             "items": [_public(r) for r in rows],
+            # folders an earlier scan measured that the last one could not read (fully):
+            # what is in them is not in this list
+            "not_readable": unread,
         }, indent=2, ensure_ascii=False))
         return 0
     when_scanned = when(scan["scanned_at_epoch"])
     scope = f" new since {when(args.since)[:10]}" if args.since is not None else ""
+    note = None
+    if unread["count"]:
+        n = unread["count"]
+        note = (f"The last scan could not read {n} folder{'s' if n != 1 else ''} that an "
+                f"earlier scan measured ({fmt_bytes(unread['bytes'])} then), so what is in "
+                f"{'them' if n != 1 else 'it'} is not in this list. Scan again from a "
+                "terminal, or give the scheduled program Full Disk Access.")
     if not rows:
         print(f"Nothing undecided{scope} in the last scan ({when_scanned}).")
+        if note:
+            print(note)
         return 0
     n = len(rows)
     print(f"Undecided{scope}: {n} item{'s' if n != 1 else ''}, {fmt_bytes(total)} in total, "
@@ -2398,6 +2593,8 @@ def cmd_undecided(args, home):
     if n > UNDECIDED_TEXT_TOP:
         rest = rows[UNDECIDED_TEXT_TOP:]
         print(f"  ... and {len(rest)} more ({fmt_bytes(sum(r['bytes'] for r in rest))})")
+    if note:
+        print(note)
     print(f"Decide one: `{NAME} policy set <path> keep` (or ask, or clean --older-than-days N "
           "for what the tool may clean). An id instead of a path decides every item with it.")
     return 0
@@ -3028,6 +3225,34 @@ def project_idle(home, scan, rel, now, commits, activity=None):
     return days_since(newest, now), found
 
 
+def scan_gap(scan, rel):
+    """Why the scan could not read all of `rel` (it, a folder around it or a folder
+    inside it was not measured), in plain words, or None. Its size and what it holds
+    are then not known, so nothing there is cleaned on the strength of that scan."""
+    if "not_measured" not in scan and not scan.get("complete", False):
+        return "the last scan did not record which folders it could not read"
+    rows = [(r["rel"], "not-reached") for r in scan.get("not_reached", [])]
+    for r in scan.get("not_measured", []):
+        if "names" in r:  # skipped folders: the parent itself was read
+            rows += [(r["rel"] + "/" + n, r["reason"]) for n in r["names"]]
+        else:
+            rows.append((r["rel"], r.get("reason")))
+    for g, reason in rows:
+        if reason == "other-disk":
+            continue  # another volume is not measured on purpose; clean checks mounts
+        if g == "" or rel == g or rel.startswith(g + "/") or g.startswith(rel + "/"):
+            if reason == "not-reached":
+                text = "the time limit ended the scan before it got there"
+            elif reason and reason.startswith("skipped"):
+                text = "macOS did not answer next to it"
+            else:
+                text = NOT_MEASURED_TEXT.get(reason, "could not be read")
+            where = "it" if g == rel else disp(g)
+            return (f"the last scan could not read {where} ({text}), so it does not know "
+                    "what is there; scan again from a terminal that can read it")
+    return None
+
+
 def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=False):
     """Rows of what `clean` would remove (remove=True) and what it leaves, with reasons.
     A container's row becomes one row per unit (see `units` in the catalog).
@@ -3059,7 +3284,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                     return other, o_entry
         return None
 
-    targets, recent = [], {"count": 0, "bytes": 0}
+    targets, recent, unread = [], {"count": 0, "bytes": 0}, []
     if only:
         for rel in only:
             folder = _inside(rel, private)
@@ -3067,8 +3292,12 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                 raise PolicyError(f"{disp(folder)} is private: nothing inside it is ever "
                                   "cleaned")
             if rel not in records:
-                raise PolicyError(f"{disp(rel)} is not an item from the last scan; "
-                                  f"use a path as `scan` shows it")
+                why = scan_gap(scan, rel)
+                if why is None:
+                    raise PolicyError(f"{disp(rel)} is not an item from the last scan; "
+                                      f"use a path as `scan` shows it")
+                unread.append((rel, match_path(tuple(rel.split("/"))), why))
+                continue
             targets.append(records[rel])
     else:
         for rec in records.values():
@@ -3081,8 +3310,23 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                 recent["bytes"] += rec["bytes"]
                 continue
             targets.append(rec)
+        # catalog items the scan could not read at all: their rule may say clean, but
+        # nothing about them is known, so they are listed as left alone
+        for nm in scan.get("not_measured", []):
+            entry = ENTRIES.get(nm.get("id"))
+            if (entry is None or nm["rel"] in records or _inside(nm["rel"], private)
+                    or rule_for(policy, entry, nm["rel"])["action"] != "clean"):
+                continue
+            unread.append((nm["rel"], entry, scan_gap(scan, nm["rel"])))
     targets.sort(key=lambda r: -r["bytes"])
     rows, to_measure = [], []
+    for rel, entry, why in unread:
+        entry = entry or UNKNOWN
+        rows.append({"rel": rel, "path": os.path.join(home, *rel.split("/")), "id": entry.id,
+                     "kind": entry.kind, "bytes": 0, "description": entry.description,
+                     "comes_back": RETURNS[entry.returns],
+                     "rule": _rule_text(rule_for(policy, entry, rel)),
+                     "days_unchanged": None, "remove": False, "reason": why})
     for rec in targets:
         entry, r = rule(rec)
         path = os.path.join(home, *rec["rel"].split("/"))
@@ -3102,6 +3346,9 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
             reason = "your policy says keep"
         elif not entry.units and any(f.startswith(rec["rel"] + "/") for f in private):
             reason = "it holds a private folder"  # a container: judged per unit
+        elif not entry.units and scan_gap(scan, rec["rel"]):
+            # what the scan recorded inside it (and checks below rely on) is not complete
+            reason = scan_gap(scan, rec["rel"])
         if reason is None and not entry.units:
             found = blocking(rec["rel"], rebuildable_ok=entry is WORKTREE)
             if found:
@@ -3141,7 +3388,8 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                 reason = "it holds a private folder outside its parts"
             else:
                 unit_rows[row["rel"]] = _unit_rows(home, row, r, m["units"], only, now,
-                                                   blocking, recent, pinned(), policy)
+                                                   blocking, recent, pinned(), policy,
+                                                   lambda rel: scan_gap(scan, rel))
                 reason = "a container: its parts are judged one by one"
         elif reason is None:
             row["bytes"] = m["bytes"]
@@ -3245,6 +3493,11 @@ def pin_check(scan, fresh=None):
     for c in scan.get("kotlin_catalogs") or ():
         if not c.get("read"):
             unread.append(c["project"])
+    # folders the scan could not read where a version catalog is looked for (a
+    # "complete" scan can still have these: macOS privacy protection is not a failure)
+    closed = [r["rel"] for r in scan.get("not_measured") or ()
+              if r.get("reason") != "other-disk"
+              and r["rel"].split("/")[0] not in NO_READ_TOP]
     for project, versions in sorted((fresh or {}).items()):
         if versions is None or versions == "private":
             unread.append(project if versions is None else None)
@@ -3271,11 +3524,15 @@ def pin_check(scan, fresh=None):
         if not scan.get("complete"):
             return (f"Kotlin {version}: the last scan did not see every folder, so a "
                     "project that uses it may have been missed")
+        if closed:
+            return (f"Kotlin {version}: the last scan could not read {disp(closed[0])}, so "
+                    "a project there that uses it may have been missed")
         return None
     return test
 
 
-def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, policy):
+def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, policy,
+               gap=lambda rel: None):
     """One row per unit of a container. Units that changed recently are only counted.
     A unit's own path rule, when the policy has one, beats the container's."""
     out = []
@@ -3300,6 +3557,8 @@ def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, poli
                 reason = "another disk is mounted inside it"
             elif m["private"]:
                 reason = "it is or holds a private folder"
+            elif gap(rel):
+                reason = gap(rel)
             elif not only and unit["days_unchanged"] < r.get("older_than_days",
                                                              rule["older_than_days"]):
                 recent["count"] += 1
@@ -3582,6 +3841,10 @@ What it does
            than {max_item} GB (change these with --min-free-gb, --max-drop-gb, --max-item-growth-gb).
            `{name} watch --log` shows what changed and when. A "keep" item that
            grows past the limit still alerts; keep means "never clean", not "never look".
+           A folder a run could not read is "not readable this time", never shrunk or
+           gone. The program that runs it on a schedule (cron) needs Full Disk Access in
+           System Settings > Privacy & Security, or the scheduled results cover less
+           than a terminal scan.
 
 What it never does
   - It never opens or reads your files: it looks at sizes and dates only. The

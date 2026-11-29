@@ -51,7 +51,10 @@ other cleaners. Everything goes through the tool.
      Do not guess what they are beyond what the path shows.
    - `not_measured`: one line, and the Full Disk Access hint once if the reason is
      `privacy` or `no-answer` (macOS held the folder, usually behind a prompt). Never
-     present these as empty.
+     present these as empty. A row with `part_of` makes that item only partly measured.
+   - `changes.not_readable` (with `not_readable_total`): items the last scan read that
+     this one could not read, or only partly. They are not shrunk or gone; say so in one
+     line with the count and their size last time.
    - If `complete` is false, say why in one line from `incomplete_reason`: the time limit
      (name the areas in `not_reached`; sizes there are lower bounds) or folders macOS did
      not answer for (they are not measured).
@@ -78,6 +81,8 @@ Record each answer at once so it sticks:
 `disk-tool policy set ~/path clean --older-than-days N`. An id instead of a path decides
 every item with that id. `unknown`, `user` and private folders can only be kept (the tool
 refuses clean). A private folder shows as its path and total only; never look inside it.
+If it says the last scan could not read folders an earlier scan measured (`not_readable`
+in `--json`), say that the list leaves those out, so an empty list is not an all-clear.
 
 ## Cleaning
 
@@ -106,6 +111,11 @@ gone), and warns them before the disk is full. Give them this line to add themse
 `crontab -e` (every day at 10:00, while the Mac is awake), and say what it does:
 
     0 10 * * * ~/.local/share/disk-tool/bin/disk-tool watch >/dev/null 2>&1
+
+The program that runs it on a schedule (cron) needs Full Disk Access in System Settings >
+Privacy & Security, or the scheduled results cover less than a terminal scan. Tell them
+this with the line. A run that could not read folders the run before could lists them as
+*not readable this time*, never as shrunk or gone.
 
 An alert means free space is below 40 GB, dropped by more than 5 GB since the last scan,
 or one item grew by more than 3 GB. Then `watch` exits with code 3 and shows a macOS

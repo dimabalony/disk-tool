@@ -93,12 +93,14 @@ only if the step before worked. It needs a saved policy. `schedule show` lists w
 scheduled, `schedule off --yes` removes it.
 
 Scheduled runs use the same rules and saved scans as the terminal you ran `schedule on` in.
-If `XDG_CONFIG_HOME` or `XDG_STATE_HOME` moves them, the crontab lines or the launchd agents
-name those folders; run `schedule on --yes` again after you change either. The launcher
-passes on nothing else that is set around it.
+If `XDG_CONFIG_HOME` or `XDG_STATE_HOME` moves them, the crontab lines or the launchd
+agents name those folders (crontab lines also when the crontab sets the variable itself);
+run `schedule on --yes` again after you change either. The launcher passes on nothing else
+that is set around it.
 
 Changing the schedule is all or nothing: if a step fails, or the crontab does not read back
 as written, the crontab, the agents and the app go back to how they were, and it says so.
+Only one change runs at a time.
 
 There are two ways to run it. Turning one on removes the other, so nothing runs twice.
 
@@ -138,8 +140,13 @@ launchctl kickstart gui/$(id -u)/io.github.dimabalony.disk-tool.watch   # run it
 ~/.local/share/disk-tool/bin/disk-tool schedule check                   # once the scan is done
 ```
 
-`schedule check` answers *full coverage: yes / no / not known*. It looks at what macOS kept
-closed to the last scheduled run and compares that with the last terminal scan.
+`schedule check` answers *full coverage: yes / no / not known*, for the schedule that is on
+now: until it has finished a run, the answer is *not known*, and older runs show as history.
+*No* means macOS kept a guarded folder, or something in it, closed, or more folders than in
+the last terminal scan. *Yes* means nothing stayed closed, or the run could list the folder
+that opens only with Full Disk Access (`~/Library/Application Support/com.apple.TCC`; it looks
+at names only). Two equal numbers alone are *not known*: they can be different folders. The
+saved numbers hold counts and eight fixed folder names, never other paths.
 
 Each run scans, compares with the last scan and adds one line to
 `~/.local/state/disk-tool/changes.jsonl`: free space then and now, and the 20 biggest

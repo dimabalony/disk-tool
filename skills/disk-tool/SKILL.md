@@ -130,8 +130,9 @@ gone), and warns them before the disk is full.
    new plan and ask again. `schedule off` works the same way: the plan, their yes, `--yes`.
 4. Giving Full Disk Access is their step; never try to do it for them. Read them the step
    the command printed, then how to check it: with `--via launchd`, the `launchctl kickstart` line it printed
-   runs the watch now (they run it); with cron, wait for the next run. Once that scan is done `disk-tool schedule check` says
-   *full coverage: yes / no / not known*. Report that answer, never assume it.
+   runs the watch now (they run it); with cron, wait for the next run. Once that scan is
+   done `disk-tool schedule check` says *full coverage: yes / no / not known*, for the
+   schedule that is on now. Report that answer, never assume it; *not known* is not a yes.
 
 `disk-tool schedule show` (reads only) says what is scheduled. If `schedule check` says no
 after they gave the access, say so plainly and show what it printed. A run that could not

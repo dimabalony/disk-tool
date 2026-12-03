@@ -27,7 +27,8 @@ if [ "${1:-}" = "--uninstall" ]; then
   BUNDLE_ID="io.github.dimabalony.$NAME"
   APP="$HOME/Applications/Disk Tool.app"
   if [ -L "$APP" ] ||
-     ! grep -qF "<string>$BUNDLE_ID</string>" "$APP/Contents/Info.plist" 2>/dev/null; then
+     [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+          "$APP/Contents/Info.plist" 2>/dev/null)" != "$BUNDLE_ID" ]; then
     if [ -e "$APP" ] || [ -L "$APP" ]; then
       echo "left $APP alone: $NAME did not make it"
     fi

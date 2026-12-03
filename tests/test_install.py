@@ -72,7 +72,8 @@ class InstallTest(unittest.TestCase):
         os.makedirs(os.path.dirname(agent))
         open(agent, "w").close()
         with open(info, "wb") as f:
-            plistlib.dump({"CFBundleIdentifier": "com.example.disk-tool"}, f)
+            plistlib.dump({"CFBundleIdentifier": "com.example.disk-tool",
+                           "Replaces": "io.github.dimabalony.disk-tool"}, f)
         result = self.run_sh(os.path.join(self.dest, "install.sh"), "--uninstall")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("alone: disk-tool did not make it", result.stdout)

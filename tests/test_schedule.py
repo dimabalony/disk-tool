@@ -6,6 +6,7 @@ import os
 import plistlib
 import shlex
 import stat
+import threading
 
 from helpers import TOOL, HomeTestCase
 
@@ -463,6 +464,88 @@ class LaunchdTest(ScheduleCase):
         self.assertIn("disk-tool: stopped", out)
         self.assertEqual(self.everything(), before)
 
+    def test_a_failure_before_the_crontab_leaves_the_crontab_alone(self):
+        self.crontab(OTHER)
+        self.fake("cc", f"#!/bin/sh\necho '# added meanwhile' >> {self.file}\nexit 1\n")
+        rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(self.crontab(), OTHER + ["# added meanwhile"])
+        self.assertEqual(self.writes(), 0)
+
+    def test_a_stop_at_any_moment_of_the_app_swap_is_undone(self):
+        self.on()
+        with open(os.path.join(self.app, "Contents/Resources/launcher.c"), "a") as f:
+            f.write("/* older build */")
+        before = self.everything()
+        real = os.rename
+        self.addCleanup(setattr, self.tool.os, "rename", real)
+        for stop_at in (1, 2):
+            for after in (False, True):  # just before or just after the rename happened
+                calls = []
+
+                def rename(a, b):
+                    calls.append(a)
+                    if len(calls) == stop_at and not after:
+                        raise KeyboardInterrupt
+                    real(a, b)
+                    if len(calls) == stop_at:
+                        raise KeyboardInterrupt
+                self.tool.os.rename = rename
+                rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--yes")
+                self.tool.os.rename = real
+                self.assertEqual(rc, 2, out)
+                self.assertIn("Everything is as it was before", out)
+                self.assertEqual(self.everything(), before, (stop_at, after))
+                self.assertEqual(os.listdir(self.apps), ["Disk Tool.app"])
+
+    def test_a_stopped_first_build_leaves_no_app(self):
+        real = os.rename
+        self.addCleanup(setattr, self.tool.os, "rename", real)
+
+        def rename(a, b):
+            real(a, b)
+            raise KeyboardInterrupt
+        self.tool.os.rename = rename
+        rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(os.listdir(self.apps), [])
+
+    def test_one_change_at_a_time_and_the_plan_needs_no_lock(self):
+        self.crontab(OTHER)
+        with self.tool.schedule_lock(self.home):
+            for argv in (("on",), ("on", "--via", "launchd"), ("off",)):
+                rc, out = self.run_tool("schedule", *argv, "--yes")
+                self.assertEqual(rc, 2, out)
+                self.assertIn("another schedule change is running", out)
+            with open(self.calls, "w"):
+                pass
+            self.run_tool("schedule", "on", "--yes")
+            self.assertEqual(os.path.getsize(self.calls), 0)  # refused before any read
+            self.assertEqual(self.run_tool("schedule", "on")[0], 0)
+        self.assertEqual(self.crontab(), OTHER)
+        self.assertEqual(self.program_calls(), [])
+        self.on("--via", "cron")
+
+    def test_a_damaged_agent_file_is_said(self):
+        self.on()
+        path = self.tool.agent_path(self.home, "watch")
+        good = self.plist("watch")
+        for at in ({"Hour": "ten"}, {"Hour": 10, "Minute": 99}, {"Weekday": "mon"},
+                   {"Hour": True}, [{"Hour": 1}], "x"):
+            with open(path, "wb") as f:
+                plistlib.dump(dict(good, StartCalendarInterval=at), f)
+            rc, out = self.run_tool("schedule", "show")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("its file is missing or damaged", out, at)
+
+    def test_a_place_set_in_the_crontab_is_overridden(self):
+        self.crontab(["XDG_STATE_HOME=/elsewhere"] + OTHER)
+        self.on("--via", "cron")
+        [line] = self.ours()
+        self.assertIn(" XDG_STATE_HOME=" + shlex.quote(os.path.join(self.home, ".local/state")),
+                      line)
+        self.assertNotIn("XDG_CONFIG_HOME", line)
+
     def test_what_cannot_be_put_back_is_said(self):
         self.on()
         self.fake("launchctl", FAKE_LAUNCHCTL.replace("  bootstrap) ", "  bootstrap) exit 5; "))
@@ -518,11 +601,22 @@ class LaunchdTest(ScheduleCase):
 class CheckTest(ScheduleCase):
     """schedule check compares saved numbers; the scans here are temporary homes."""
 
-    def scan_as(self, by, blocked=(), timed_out=False):
+    def scan_as(self, by, blocked=(), complete=True):
+        """Record a scan, with `by` as the schedule that is on now."""
+        if by != "terminal" and self.tool.schedule_config(self.home, by) is None:
+            self.on("--via", by)
         result, _ = self.scan()
-        result["timed_out"] = timed_out
+        result["complete"] = complete
         result["not_measured"] = [{"rel": rel, "reason": "privacy"} for rel in blocked]
-        self.tool.save_coverage(self.home, result, by)
+        config = None if by == "terminal" else self.tool.schedule_config(self.home, by)
+        self.tool.save_coverage(self.home, result, by, config)
+
+    def on(self, *more):
+        rc, out = self.run_tool("schedule", "on", *more, "--yes")
+        self.assertEqual(rc, 0, out)
+
+    def has_access(self):
+        self.mkdir("Library/Application Support/com.apple.TCC")
 
     def check(self):
         return self.run_tool("schedule", "check")
@@ -531,14 +625,102 @@ class CheckTest(ScheduleCase):
         self.scan_as("terminal")
         rc, out = self.check()
         self.assertEqual(rc, 1)
-        self.assertIn("Full coverage: not known yet", out)
+        self.assertIn("Full coverage: not known: nothing is scheduled", out)
+        self.on("--via", "launchd")
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("has not finished a run yet", out)
 
     def test_yes_when_nothing_guarded_was_closed(self):
-        self.scan_as("terminal", ["Library/x"])
-        self.scan_as("launchd", ["Library/x"])
+        self.scan_as("terminal")
+        self.scan_as("launchd")
         rc, out = self.check()
         self.assertEqual(rc, 0, out)
         self.assertIn("Full coverage: yes", out)
+
+    def test_equal_counts_alone_are_not_a_yes(self):
+        self.scan_as("terminal", ["Library/x"])
+        self.scan_as("launchd", ["Library/y"])
+        rc, out = self.check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("Full coverage: not known: some folders stayed closed", out)
+        self.has_access()  # the folder that opens only with Full Disk Access opened
+        self.scan_as("launchd", ["Library/y"])
+        rc, out = self.check()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("it had Full Disk Access", out)
+
+    def test_a_record_counts_only_for_the_schedule_it_came_from(self):
+        self.scan_as("launchd")
+        self.assertEqual(self.check()[0], 0)
+        self.on("--via", "launchd", "--watch-at", "07:30")
+        rc, out = self.check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not known: the schedule there now has not finished a run", out)
+        self.assertIn("history, by launchd", out)
+        self.scan_as("launchd")
+        self.assertEqual(self.check()[0], 0)
+        self.on("--via", "cron")
+        rc, out = self.check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("history, by launchd", out)
+
+    def test_a_run_counts_for_the_schedule_it_started_under(self):
+        self.on("--via", "launchd")
+        os.environ["DISK_TOOL_RUN_BY"] = "launchd"
+        real = self.tool.scan_home
+
+        def slow(*a, **k):  # the schedule changes while the run is going
+            os.environ["DISK_TOOL_RUN_BY"] = "terminal"
+            self.on("--via", "launchd", "--watch-at", "07:30")
+            return real(*a, **k)
+        self.tool.scan_home = slow
+        self.run_tool("scan")
+        self.assertIsNotNone(self.tool.load_coverage(self.home, "launchd"))
+        self.assertIn("has not finished a run yet", self.check()[1])
+
+    def test_damaged_or_unwritable_numbers_never_stop_a_scan(self):
+        os.environ["DISK_TOOL_RUN_BY"] = "launchd"
+        path = self.tool.coverage_path(self.home, "launchd")
+        os.makedirs(os.path.dirname(path))
+        for text in ("{not json", "[]", '{"at_epoch": "x"}'):
+            with open(path, "w") as f:
+                f.write(text)
+            self.assertEqual(self.check()[0], 1)
+        os.unlink(path)
+        os.makedirs(os.path.join(path, "in-the-way"))
+        rc, out = self.run_tool("watch", "--no-notify", "--min-free-gb", "999999")
+        self.assertEqual(rc, self.tool.ALERT_EXIT, out)  # the alert still comes
+        self.assertIn("ALERT", out)
+        self.assertIn("the scan is saved, but not its numbers", out)
+        self.assertEqual(len(self.tool.read_change_log(self.home)), 1)
+        self.run_tool("policy", "init")
+        for argv in (("scan",), ("clean",)):
+            rc, out = self.run_tool(*argv)
+            self.assertEqual(rc, 0, out)
+        left = [n for n in os.listdir(os.path.dirname(path)) if n.startswith(".coverage-")]
+        self.assertEqual(left, [])
+
+    def test_scans_at_the_same_time_lose_no_record(self):
+        result, _ = self.scan()
+        errors = []
+
+        def save(by):
+            try:
+                for _ in range(20):
+                    self.tool.save_coverage(self.home, result, by, None)
+            except Exception as exc:
+                errors.append(exc)
+        self.tool._access_proven = lambda home: False
+        threads = [threading.Thread(target=save, args=(by,))
+                   for by in ("terminal", "terminal", "cron", "cron", "launchd", "launchd")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        for by in ("terminal", "cron", "launchd"):
+            self.assertIsNotNone(self.tool.load_coverage(self.home, by))
 
     def test_no_names_the_guarded_folders_and_the_way_out(self):
         self.scan_as("terminal")
@@ -558,7 +740,7 @@ class CheckTest(ScheduleCase):
             self.assertIn(named, out)
             self.assertNotIn("plans", out)
         self.scan_as("launchd", ["Documents-old/x"])  # only the name starts the same
-        self.assertEqual(self.check()[0], 0)
+        self.assertIn("Full coverage: not known", self.check()[1])
 
     def test_no_when_more_is_closed_than_in_a_terminal(self):
         self.scan_as("terminal", ["Library/x"])
@@ -569,7 +751,7 @@ class CheckTest(ScheduleCase):
         self.assertIn("/usr/sbin/cron", out)
 
     def test_a_cut_off_run_is_not_a_yes(self):
-        self.scan_as("launchd", timed_out=True)
+        self.scan_as("launchd", complete=False)
         rc, out = self.check()
         self.assertEqual(rc, 1)
         self.assertIn("Full coverage: not known", out)
@@ -580,14 +762,10 @@ class CheckTest(ScheduleCase):
         rc, out = self.run_tool("watch", "--no-notify", "--min-free-gb", "0")
         os.environ["DISK_TOOL_RUN_BY"] = "terminal"
         self.run_tool("scan")
-        with open(self.tool.coverage_path(self.home)) as f:
-            text = f.read()
-        self.assertIn('"launchd"', text)
-        self.assertIn('"terminal"', text)
-        self.assertNotIn("Secret", text)
         self.scan_as("launchd", ["Secret/inside"])
-        with open(self.tool.coverage_path(self.home)) as f:
-            self.assertNotIn("Secret", f.read())
+        for by in ("launchd", "terminal"):
+            with open(self.tool.coverage_path(self.home, by)) as f:
+                self.assertNotIn("Secret", f.read())
 
     def test_cron_is_found_among_the_parents(self):
         os.environ["DISK_TOOL_RUN_BY"] = ""

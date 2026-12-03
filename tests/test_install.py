@@ -1,4 +1,5 @@
 import os
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -57,9 +58,27 @@ class InstallTest(unittest.TestCase):
         self.assertIn("schedule off --yes", result.stderr)
         self.assertTrue(os.path.isdir(self.dest))
         os.unlink(agent)
-        os.makedirs(app)
+        os.makedirs(os.path.join(app, "Contents"))
+        with open(os.path.join(app, "Contents/Info.plist"), "wb") as f:
+            plistlib.dump({"CFBundleIdentifier": "io.github.dimabalony.disk-tool"}, f)
         result = self.run_sh(os.path.join(self.dest, "install.sh"), "--uninstall")
         self.assertEqual(result.returncode, 1)
+        self.assertIn("schedule off --yes", result.stderr)
+
+    def test_a_foreign_app_or_agent_does_not_stop_uninstall_and_stays(self):
+        info = os.path.join(self.home, "Applications/Disk Tool.app/Contents/Info.plist")
+        agent = os.path.join(self.home, "Library/LaunchAgents/com.example.disk-tool.plist")
+        os.makedirs(os.path.dirname(info))
+        os.makedirs(os.path.dirname(agent))
+        open(agent, "w").close()
+        with open(info, "wb") as f:
+            plistlib.dump({"CFBundleIdentifier": "com.example.disk-tool"}, f)
+        result = self.run_sh(os.path.join(self.dest, "install.sh"), "--uninstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("alone: disk-tool did not make it", result.stdout)
+        self.assertFalse(os.path.exists(self.dest))
+        self.assertTrue(os.path.exists(info))
+        self.assertTrue(os.path.exists(agent))
 
     def test_refuses_to_run_from_another_folder(self):
         result = self.run_sh(os.path.join(ROOT, "install.sh"))

@@ -22,10 +22,20 @@ if [ "$HERE" != "$DEST_REAL" ]; then
 fi
 
 if [ "${1:-}" = "--uninstall" ]; then
-  # Looks at files only. The agents would go on starting a tool that is gone.
-  for item in "$HOME/Applications/Disk Tool.app" \
-              "$HOME/Library/LaunchAgents/io.github.dimabalony.$NAME".*.plist; do
-    if [ -e "$item" ]; then
+  # Looks at files only. The agents would go on starting a tool that is gone. An app with
+  # that name counts only when its bundle id is this tool's; any other one is left alone.
+  BUNDLE_ID="io.github.dimabalony.$NAME"
+  APP="$HOME/Applications/Disk Tool.app"
+  if [ -L "$APP" ] ||
+     ! grep -qF "<string>$BUNDLE_ID</string>" "$APP/Contents/Info.plist" 2>/dev/null; then
+    if [ -e "$APP" ] || [ -L "$APP" ]; then
+      echo "left $APP alone: $NAME did not make it"
+    fi
+    APP=
+  fi
+  for item in "$APP" "$HOME/Library/LaunchAgents/$BUNDLE_ID.watch.plist" \
+              "$HOME/Library/LaunchAgents/$BUNDLE_ID.clean.plist"; do
+    if [ -n "$item" ] && { [ -e "$item" ] || [ -L "$item" ]; }; then
       echo "$item is still there, so $NAME runs on a schedule. Turn that off first:" >&2
       echo "  $DEST/bin/$NAME schedule off --yes" >&2
       echo "Nothing removed." >&2

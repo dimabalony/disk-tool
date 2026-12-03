@@ -3952,10 +3952,26 @@ def schedule_jobs(home, args):
     return jobs
 
 
+def schedule_places(home):
+    """Where this run keeps its rules and scans: a scheduled run must use the same ones,
+    and neither cron nor launchd knows the terminal's variables."""
+    return {"XDG_CONFIG_HOME": _xdg("XDG_CONFIG_HOME", home, ".config"),
+            "XDG_STATE_HOME": _xdg("XDG_STATE_HOME", home, ".local", "state")}
+
+
 def cron_line(home, args, job, minute, hour, day):
     tool = shlex.quote(os.path.realpath(__file__))
     extra = f" --home {shlex.quote(home)}" if args.home_given else ""
-    chain = " && ".join(f"{tool} {step}{extra} >/dev/null 2>&1" for step in JOB_STEPS[job])
+    usual = {"XDG_CONFIG_HOME": os.path.join(home, ".config"),
+             "XDG_STATE_HOME": os.path.join(home, ".local", "state")}
+    places = "".join(f"{key}={shlex.quote(value)} "
+                     for key, value in schedule_places(home).items() if value != usual[key])
+    chain = " && ".join(f"{places}{tool} {step}{extra} >/dev/null 2>&1"
+                        for step in JOB_STEPS[job])
+    if re.search(r"[\x00-\x1f]", chain):
+        raise PolicyError("a path with a line break or control character cannot go into a "
+                          "crontab")
+    chain = chain.replace("%", "\\%")  # cron reads a bare % as a line break
     return f"{minute} {hour} * * {'*' if day is None else day} {chain} {SCHEDULE_TAG}"
 
 
@@ -4005,6 +4021,7 @@ LAUNCHER_C = r"""/* @NAME@ launcher, written by `@NAME@ schedule on --via launch
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/wait.h>
@@ -4037,11 +4054,14 @@ static int run(char *const argv[], char *const env[]) {
 }
 
 int main(int argc, char **argv) {
-    static char home[1100], user[300], logname[300];
-    char *env[] = {home, user, logname, "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
-                   "LANG=en_US.UTF-8", "@RUN_BY@=launchd", NULL};
+    static char home[1100], user[300], logname[300], places[2][1100];
+    /* where the rules and scans are: the agent's file names them; nothing else that is
+     * set around this program is passed on */
+    static const char *const place_names[2] = {"XDG_CONFIG_HOME", "XDG_STATE_HOME"};
+    char *env[9] = {home, user, logname, "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                    "LANG=en_US.UTF-8", "@RUN_BY@=launchd", NULL, NULL, NULL};
     char *const (*steps)[8];
-    size_t count, i;
+    size_t count, count_env, i;
     int lock, code = 0;
     struct sigaction action;
     struct passwd *me = getpwuid(getuid());
@@ -4061,6 +4081,14 @@ int main(int argc, char **argv) {
         snprintf(user, sizeof user, "USER=%s", me->pw_name) >= (int)sizeof user ||
         snprintf(logname, sizeof logname, "LOGNAME=%s", me->pw_name) >= (int)sizeof logname)
         return 71;
+    for (i = 0, count_env = 6; i < 2; i++) {
+        const char *value = getenv(place_names[i]);
+        if (!value || !*value) continue;
+        if (snprintf(places[i], sizeof places[i], "%s=%s", place_names[i], value) >=
+            (int)sizeof places[i])
+            return 71;
+        env[count_env++] = places[i];
+    }
 
     memset(&action, 0, sizeof action);
     action.sa_handler = stop; /* no SA_RESTART: a wait for the lock ends too */
@@ -4131,6 +4159,7 @@ def agent_plist(home, job, minute, hour, day):
         "Label": agent_label(job),
         "ProgramArguments": [os.path.join(app_path(home), "Contents", "MacOS", LAUNCHER), job],
         "AssociatedBundleIdentifiers": BUNDLE_ID,
+        "EnvironmentVariables": schedule_places(home),
         "StartCalendarInterval": at})
 
 
@@ -4172,9 +4201,32 @@ def app_is_current(home, source):
     return _run_program([codesign, "--verify", "--strict", app_path(home)]).returncode == 0
 
 
+def park_app(home):
+    """Move the app aside, in one step. Returns where it is now, or None without one."""
+    if not os.path.lexists(app_path(home)):
+        return None
+    folder = tempfile.mkdtemp(prefix=f".{NAME}-old-", dir=os.path.dirname(app_path(home)))
+    parked = os.path.join(folder, APP_NAME + ".app")
+    try:
+        os.rename(app_path(home), parked)
+    except OSError:
+        os.rmdir(folder)
+        raise
+    return parked
+
+
+def unpark_app(home, parked):
+    """Put a parked app back; the same build, so it keeps its Full Disk Access."""
+    if os.path.lexists(app_path(home)):
+        shutil.rmtree(app_path(home))
+    if parked:
+        os.rename(parked, app_path(home))
+        os.rmdir(os.path.dirname(parked))
+
+
 def build_app(home, source):
     """Build and sign the app next to its place, then swap it in. A failed build changes
-    nothing."""
+    nothing. Returns where the app it replaced is parked, or None."""
     app = app_path(home)
     if app_state(home) == "foreign":
         raise PolicyError(f"{app} is not {NAME}'s; move it away first. Nothing changed.")
@@ -4203,15 +4255,13 @@ def build_app(home, source):
         if done.returncode != 0:
             raise PolicyError(f"could not sign the app: {_said(done)}. Nothing is scheduled "
                               "differently.")
-        old = os.path.join(staging, "old.app")
-        if os.path.lexists(app):
-            os.rename(app, old)
+        parked = park_app(home)
         try:
             os.rename(new, app)
         except OSError:
-            if os.path.lexists(old):
-                os.rename(old, app)
+            unpark_app(home, parked)
             raise
+        return parked
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
@@ -4263,37 +4313,95 @@ def _describe_agent(home, job):
     return f"every {day_text} at {at.get('Hour', 0):02d}:{at.get('Minute', 0):02d}: {what}"
 
 
-def install_agents(home, plists):
-    """Write and load the agents, and check launchd has them. On a failure none stays."""
+def _write_agent(home, job, data):
+    path = agent_path(home, job)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
-        for job in JOB_STEPS:
-            path, data = agent_path(home, job), plists.get(job)
-            if data is None:
-                _remove_agent(home, job)
-                continue
-            if _read_bytes(path) == data and _loaded(job):
-                continue
-            _unload(job)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path + ".tmp", "wb") as f:
-                f.write(data)
-            os.replace(path + ".tmp", path)
-            done = _launchctl("bootstrap", _domain(), path)
-            if done.returncode != 0 or not _loaded(job):
-                raise PolicyError(
-                    f"launchd did not take {agent_label(job)}: {_said(done)}. If {APP_NAME} "
-                    "is turned off in System Settings > General > Login Items & Extensions, "
-                    "turn it on.")
-    except (PolicyError, OSError) as exc:
-        left = []
-        for job in JOB_STEPS:
-            try:
-                _remove_agent(home, job)
-            except (PolicyError, OSError) as again:
-                left.append(str(again))
-        raise PolicyError(f"{exc}\n" + (
-            "Could not undo it all: " + "; ".join(left) if left else
-            f"{NAME}'s launchd agents are removed again; crontab lines are as they were."))
+        with open(path + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(path + ".tmp", path)
+    finally:
+        if os.path.lexists(path + ".tmp"):
+            os.unlink(path + ".tmp")
+
+
+def _load(home, job):
+    done = _launchctl("bootstrap", _domain(), agent_path(home, job))
+    if done.returncode != 0 or not _loaded(job):
+        raise PolicyError(
+            f"launchd did not take {agent_label(job)}: {_said(done)}. If {APP_NAME} is "
+            "turned off in System Settings > General > Login Items & Extensions, turn it on.")
+
+
+def agents_now(home):
+    """{job: (its file's bytes or None, is it loaded)}, to put back if a change fails."""
+    return {job: (_read_bytes(agent_path(home, job)), _loaded(job)) for job in JOB_STEPS}
+
+
+def set_agents(home, wanted):
+    """Make the agents as in `wanted` (see agents_now), touching only those that differ."""
+    for job, (data, loaded) in wanted.items():
+        if (_read_bytes(agent_path(home, job)), _loaded(job)) == (data, loaded):
+            continue
+        if data is None:
+            _remove_agent(home, job)
+            if loaded:
+                raise PolicyError(f"{agent_label(job)} was loaded without a file, so it "
+                                  "cannot be loaded again")
+            continue
+        _unload(job)
+        _write_agent(home, job, data)
+        if loaded:
+            _load(home, job)
+
+
+def _restore(home, crontab, agents, parked, app_changed):
+    """Put everything back as it was. Returns what could not be put back."""
+    def put_crontab():
+        if read_crontab() != crontab:
+            write_crontab(crontab)
+    steps = [put_crontab, lambda: set_agents(home, agents)]
+    if app_changed:  # first: the agents start it
+        steps.insert(0, lambda: unpark_app(home, parked))
+    problems = []
+    for step in steps:
+        try:
+            step()
+        except (PolicyError, OSError) as exc:
+            problems.append(str(exc))
+    return problems
+
+
+def apply_schedule(home, current, cron_plan, plists, source, drop_app):
+    """Change the app, the agents and the crontab together: each is checked, and if any
+    step fails all of them go back to how they were. source: the launcher to build."""
+    before = agents_now(home)
+    wanted = {job: (plists.get(job), job in plists) for job in JOB_STEPS}
+    parked, app_changed = None, False
+    try:
+        # what is turned on goes in and is checked first; only then does the other one go
+        if source is not None:
+            parked = build_app(home, source)
+            app_changed = True
+        if plists:
+            set_agents(home, wanted)
+        if cron_plan != current:
+            write_crontab(cron_plan)
+        if not plists:
+            set_agents(home, wanted)
+            if drop_app:
+                parked = park_app(home)
+                app_changed = True
+    except (PolicyError, OSError, KeyboardInterrupt) as exc:
+        problems = _restore(home, current, before, parked, app_changed)
+        end = ("Could not put everything back: " + "; ".join(problems) + f". `{NAME} "
+               "schedule show` says what is there." if problems else
+               "Everything is as it was before: the crontab, the launchd agents and the app.")
+        raise PolicyError(f"{str(exc) or 'stopped'}\n{end}")
+    if parked:
+        shutil.rmtree(os.path.dirname(parked), ignore_errors=True)
+        if os.path.lexists(parked):
+            print(f"Could not delete the old app; it is in {os.path.dirname(parked)}.")
 
 
 def access_step(home, rebuilt):
@@ -4429,18 +4537,7 @@ def cmd_schedule(args, home):
             print(CRON_FDA if via == "cron" else access_step(home, build and state == "ours"))
         return 0
 
-    # The new mechanism goes in and is checked first; only then does the other one go.
-    if via == "launchd":
-        if build:
-            build_app(home, source)
-        install_agents(home, plists)
-    if cron_plan != current:
-        write_crontab(cron_plan)
-    if via != "launchd":
-        for job in gone_agents:
-            _remove_agent(home, job)
-        if drop_app:
-            shutil.rmtree(app_path(home))
+    apply_schedule(home, current, cron_plan, plists, source if build else None, drop_app)
     print("Done; launchd has the agents." if via == "launchd" else
           "Done; the crontab reads back as planned." if via else "Done.")
     for line in lines:
@@ -4500,7 +4597,9 @@ def save_coverage(home, result, by):
     rels = set()
     for r in rows:
         rels |= {_join(r["rel"], n) for n in r["names"]} if r.get("names") else {r["rel"]}
-    closed = [g for g in GUARDED if any(g == rel or g.startswith(rel + "/") for rel in rels)]
+    # closed: the folder itself, a folder around it, or something inside it
+    closed = [g for g in GUARDED if any(g == rel or g.startswith(rel + "/")
+                                        or rel.startswith(g + "/") for rel in rels)]
     data = _read_json(coverage_path(home))
     data = data if isinstance(data, dict) else {}
     data[by] = {"at_epoch": result["scanned_at_epoch"], "complete": result["complete"],
@@ -4527,7 +4626,7 @@ def schedule_check(home):
         return f"{n} folder{'s' if n != 1 else ''} macOS kept closed"
     why = []
     if last["closed"]:
-        why.append("it could not open " + ", ".join("~/" + g for g in last["closed"]))
+        why.append("it could not fully read " + ", ".join("~/" + g for g in last["closed"]))
     if terminal and not terminal["timed_out"] and last["closed_count"] > terminal["closed_count"]:
         why.append(f"macOS kept {last['closed_count'] - terminal['closed_count']} more folders "
                    "closed than in the last terminal scan")
@@ -4612,7 +4711,9 @@ What it does
            crontab, replaces a line added by hand for this tool, and leaves the other lines
            alone. --via launchd (new, being verified) builds {app} in
            ~/Applications and launchd agents that start it; a run missed while the Mac
-           slept happens when it wakes. Turning one on removes the other.
+           slept happens when it wakes. Turning one on removes the other; if any step
+           fails, everything goes back to how it was. The runs use the rules and scans of
+           the terminal you ran it in (XDG_CONFIG_HOME, XDG_STATE_HOME).
            `schedule show` lists them, `schedule off --yes` removes them.
            How much the runs may see is your choice:
              no extra access       works, sees less, and says what it missed

@@ -381,6 +381,119 @@ class LaunchdTest(ScheduleCase):
             self.assertFalse(os.path.exists(self.agents))
             self.assertEqual(self.crontab(), OTHER + [HAND_LINE])
 
+    def everything(self):
+        """The crontab, the agents and the app, with the launcher's inode: the same build."""
+        files = {}
+        for top in (self.agents, self.apps):
+            for root, _dirs, names in os.walk(top):
+                for name in names:
+                    path = os.path.join(root, name)
+                    with open(path, "rb") as f:
+                        files[path] = (os.stat(path).st_ino if top == self.apps else 0, f.read())
+        return self.crontab(), sorted(os.listdir(self.loaded)), files
+
+    def failing_crontab(self, how):
+        """A crontab program whose first write fails ('refuse') or does not stick ('lose')."""
+        once = os.path.join(self.tmp.name, "crontab-failed")
+        path = os.path.join(self.tmp.name, "bad-crontab")
+        lost = ("echo refused >&2; exit 1" if how == "refuse"
+                else f"cat > /dev/null; echo '# other' > {shlex.quote(self.file)}; exit 0")
+        with open(path, "w") as f:
+            f.write(f"#!/bin/sh\nif [ \"$1\" = - ] && [ ! -f {shlex.quote(once)} ]; then\n"
+                    f"  : > {shlex.quote(once)}; {lost}\nfi\n"
+                    f"exec {shlex.quote(os.environ[ENV])} \"$@\"\n")
+        os.chmod(path, stat.S_IRWXU)
+        if os.path.exists(once):
+            os.unlink(once)
+        return path
+
+    def test_a_failed_switch_puts_everything_back(self):
+        good = os.environ[ENV]
+        for start, target in (("cron", "launchd"), ("launchd", "cron")):
+            self.crontab(OTHER)
+            self.on("--via", start)
+            before = self.everything()
+            for how in ("refuse", "lose"):
+                os.environ[ENV] = good
+                os.environ[ENV] = self.failing_crontab(how)
+                rc, out = self.run_tool("schedule", "on", "--via", target, "--yes")
+                self.assertEqual(rc, 2, out)
+                self.assertIn("Everything is as it was before", out)
+                self.assertEqual(self.everything(), before, (start, how))
+            os.environ[ENV] = good
+
+    def test_agents_that_cannot_be_removed_bring_the_crontab_back(self):
+        self.tool.BOOTOUT_WAIT = 0.1
+        self.crontab(OTHER)
+        self.on()
+        before = self.everything()
+        self.fake("launchctl", FAKE_LAUNCHCTL.replace('bootout) rm {dir}/"${{2##*/}}" ;;',
+                                                      "bootout) exit 5 ;;"))
+        for argv in (("on", "--via", "cron"), ("off",)):
+            rc, out = self.run_tool("schedule", *argv, "--yes")
+            self.assertEqual(rc, 2, out)
+            self.assertIn("did not let go", out)
+            self.assertIn("Everything is as it was before", out)
+            self.assertEqual(self.everything(), before)
+
+    def test_a_refused_new_time_keeps_the_old_agent_running(self):
+        self.on()
+        before = self.everything()
+        once = shlex.quote(os.path.join(self.tmp.name, "boot-failed"))
+        self.fake("launchctl", FAKE_LAUNCHCTL.replace(
+            "  bootstrap) ", f"  bootstrap) [ -f {once} ] || {{{{ : > {once}; exit 5; }}}}; "))
+        rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--watch-at", "07:30",
+                                "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(self.everything(), before)
+
+    def test_control_c_puts_everything_back_too(self):
+        self.crontab(OTHER)
+        self.on()
+        before = self.everything()
+        real = self.tool.write_crontab
+
+        def interrupted(lines):
+            self.tool.write_crontab = real
+            real(lines)
+            raise KeyboardInterrupt
+        self.tool.write_crontab = interrupted
+        rc, out = self.run_tool("schedule", "on", "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("disk-tool: stopped", out)
+        self.assertEqual(self.everything(), before)
+
+    def test_what_cannot_be_put_back_is_said(self):
+        self.on()
+        self.fake("launchctl", FAKE_LAUNCHCTL.replace("  bootstrap) ", "  bootstrap) exit 5; "))
+        rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--watch-at", "07:30",
+                                "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Could not put everything back", out)
+
+    def test_a_scheduled_run_uses_the_same_rules_and_scans(self):
+        usual = {"XDG_CONFIG_HOME": os.path.join(self.home, ".config"),
+                 "XDG_STATE_HOME": os.path.join(self.home, ".local/state")}
+        self.on()
+        self.assertEqual(self.plist("watch")["EnvironmentVariables"], usual)
+        config = os.path.join(self.tmp.name, "my 100% config")
+        os.environ["XDG_CONFIG_HOME"] = config
+        out = self.on()
+        self.assertIn("its Full Disk Access stays", out)  # the app does not hold the paths
+        self.assertEqual(self.plist("watch")["EnvironmentVariables"],
+                         dict(usual, XDG_CONFIG_HOME=config))
+        self.run_tool("policy", "init")
+        self.on("--via", "cron", "--clean", "weekly")
+        watch, clean = self.ours()
+        place = "XDG_CONFIG_HOME=" + shlex.quote(config).replace("%", "\\%") + " "
+        self.assertEqual(watch.count(place), 1, watch)
+        self.assertEqual(clean.count(place), 3, clean)  # every step of the chain
+        self.assertNotIn("XDG_STATE_HOME", watch + clean)  # the usual place needs no mention
+        os.environ["XDG_CONFIG_HOME"] = config + "\nx"
+        rc, out = self.run_tool("schedule", "on", "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("cannot go into a crontab", " ".join(out.split()))
+
     def test_a_refused_agent_is_undone_and_cron_stays(self):
         self.crontab([HAND_LINE])
         self.fake("launchctl", "#!/bin/sh\n[ \"$1\" = print ] && exit 113\n"
@@ -388,7 +501,8 @@ class LaunchdTest(ScheduleCase):
         rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--yes")
         self.assertEqual(rc, 2, out)
         self.assertIn("Bootstrap failed: 5", out)
-        self.assertIn("agents are removed again", out)
+        self.assertIn("Everything is as it was before", out)
+        self.assertEqual(os.listdir(self.apps), [])
         self.assertEqual(os.listdir(self.agents), [])
         self.assertEqual(self.crontab(), [HAND_LINE])
 
@@ -431,9 +545,20 @@ class CheckTest(ScheduleCase):
         self.scan_as("launchd", ["Documents", "Library/Mail"])
         rc, out = self.check()
         self.assertEqual(rc, 1)
-        self.assertIn("Full coverage: no: it could not open ~/Documents, ~/Library/Mail", out)
+        self.assertIn("Full coverage: no: it could not fully read ~/Documents, ~/Library/Mail", out)
         self.assertIn("2 more folders closed than in the last terminal scan", out)
         self.assertIn("Disk Tool.app", out)
+
+    def test_no_when_something_inside_or_around_a_guarded_folder_was_closed(self):
+        for blocked, named in (("Documents/Work/plans", "~/Documents"),
+                               ("Library", "~/Library/Mail"), ("Desktop", "~/Desktop")):
+            self.scan_as("launchd", [blocked])
+            rc, out = self.check()
+            self.assertEqual(rc, 1, blocked)
+            self.assertIn(named, out)
+            self.assertNotIn("plans", out)
+        self.scan_as("launchd", ["Documents-old/x"])  # only the name starts the same
+        self.assertEqual(self.check()[0], 0)
 
     def test_no_when_more_is_closed_than_in_a_terminal(self):
         self.scan_as("terminal", ["Library/x"])

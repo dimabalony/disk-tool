@@ -92,6 +92,14 @@ By default that is a daily `watch` at 10:00 (`--watch-at HH:MM`), from your cron
 only if the step before worked. It needs a saved policy. `schedule show` lists what is
 scheduled, `schedule off --yes` removes it.
 
+Scheduled runs use the same rules and saved scans as the terminal you ran `schedule on` in.
+If `XDG_CONFIG_HOME` or `XDG_STATE_HOME` moves them, the crontab lines or the launchd agents
+name those folders; run `schedule on --yes` again after you change either. The launcher
+passes on nothing else that is set around it.
+
+Changing the schedule is all or nothing: if a step fails, or the crontab does not read back
+as written, the crontab, the agents and the app go back to how they were, and it says so.
+
 There are two ways to run it. Turning one on removes the other, so nothing runs twice.
 
 - `--via cron` (the default) writes lines into your crontab (they end with

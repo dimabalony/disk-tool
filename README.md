@@ -86,7 +86,7 @@ crontab or a launchd file by hand:
 ~/.local/share/disk-tool/bin/disk-tool schedule on --yes    # install it
 ```
 
-By default that is a daily `watch` at 10:00 (`--watch-at HH:MM`).
+By default that is a daily `watch` at 10:00 (`--watch-at HH:MM`), from your crontab.
 `--clean weekly` adds a weekly clean (`--clean-day sun..sat`, `--clean-at HH:MM`; Sunday
 11:00 by default): a scan, then the dry run, then `clean --apply` of exactly that list, each
 only if the step before worked. It needs a saved policy. `schedule show` lists what is
@@ -94,14 +94,15 @@ scheduled, `schedule off --yes` removes it.
 
 There are two ways to run it. Turning one on removes the other, so nothing runs twice.
 
-- `--via launchd` (the default) builds a small app, `~/Applications/Disk Tool.app`, and one
-  or two launchd agents in `~/Library/LaunchAgents` that start it. The app is compiled on
-  your Mac with `cc` (part of the Command Line Tools); its source is inside it, in
-  `Contents/Resources/launcher.c`. It can start only the watch and the weekly clean. A run
-  missed while the Mac slept happens when it wakes.
-- `--via cron` writes lines into your crontab (they end with `# disk-tool schedule`) and
-  replaces a line you once added by hand for this tool; every other line stays as it was. A
-  run missed while the Mac slept is skipped.
+- `--via cron` (the default) writes lines into your crontab (they end with
+  `# disk-tool schedule`) and replaces a line you once added by hand for this tool; every
+  other line stays as it was. A run missed while the Mac slept is skipped.
+- `--via launchd` (**new, being verified**) is the way to give access to this tool only. It
+  builds a small app, `~/Applications/Disk Tool.app`, and one or two launchd agents in
+  `~/Library/LaunchAgents` that start it. The app is compiled on your Mac with `cc` (part of
+  the Command Line Tools); its source is inside it, in `Contents/Resources/launcher.c`. It
+  can start only the watch and the weekly clean. A run missed while the Mac slept happens
+  when it wakes.
 
 ### How much the scheduled runs may see
 
@@ -110,14 +111,15 @@ scheduled programs until you allow it. You choose, under System Settings > Priva
 Security > Full Disk Access:
 
 1. **No extra access.** It works, sees less, and says what it missed.
-2. **Access for the tool's own app** (recommended for full coverage): add
-   `~/Applications/Disk Tool.app`. Only this tool gets the access, not cron and not your
+2. **Access for the tool's own app** (`--via launchd`; recommended for full coverage, but
+   new and being verified): add `~/Applications/Disk Tool.app`. Only this tool gets the access, not cron and not your
    other scripts.
 3. **cron with Full Disk Access:** add `/usr/sbin/cron`. The widest choice: every line in
    every crontab on this Mac gets the access too.
 
 Choice 2 has limits. The app starts the tool's own file in `~/.local/share/disk-tool`, so a
-program that already runs as you could change that file and borrow the access. The app is
+program that already runs as you could change that file, or replace the app before you add
+it, and borrow the access. The app is
 signed only on your Mac, so macOS knows it by its exact build: changing the times or updating
 the tool normally keeps the access, but if `schedule on` says it builds the app again, remove
 the old entry and add the app again. How macOS passes the access on to the Python program the

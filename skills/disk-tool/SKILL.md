@@ -110,24 +110,27 @@ change log (free space then and now, the biggest items that are new, grew, shran
 gone), and warns them before the disk is full.
 
 1. Run `disk-tool schedule on` (no `--yes`: it only prints the plan and changes nothing).
-   The default is a daily `watch` at 10:00 (`--watch-at HH:MM` for another time), started by
-   launchd through a small app of the tool's own. If they also want cleaning on a schedule,
+   The default is a daily `watch` at 10:00 (`--watch-at HH:MM` for another time), from their
+   crontab, while the Mac is awake. If they also want cleaning on a schedule,
    add `--clean weekly` (`--clean-day`, `--clean-at`): a scan, the dry run, then
    `clean --apply` of that list, each only if the one before worked; it needs a saved policy.
-   `--via cron` uses their crontab instead; turning one on removes the other.
+   `--via launchd` (new, being verified: say so) starts it through a small app of the
+   tool's own instead; turning one on removes the other.
 2. Show them the plan: what runs when, the files it writes, and what it removes. Explain the
    three choices for what the runs may see, in plain words:
    - no extra access: works, sees less, and the tool says what it missed;
-   - Full Disk Access for `~/Applications/Disk Tool.app`: full coverage, access for this
-     tool only. Recommend this one to someone who wants full coverage;
-   - `--via cron` with Full Disk Access for `/usr/sbin/cron`: warn them that every line in
+   - `--via launchd` with Full Disk Access for `~/Applications/Disk Tool.app`: access for
+     this tool only. Recommend this one to someone who wants full coverage, and say it is
+     new and being verified, so step 4's check decides. Also say its limit: a program that
+     already runs as them could change the tool's file and use that access too;
+   - `--via cron` (the default) with Full Disk Access for `/usr/sbin/cron`: warn them that every line in
      every crontab on the Mac gets the access too.
 3. Only after they say yes to that plan, run the same command with `--yes`. A yes earlier in
    the conversation, or to a different plan, does not count: if any option changes, show the
    new plan and ask again. `schedule off` works the same way: the plan, their yes, `--yes`.
 4. Giving Full Disk Access is their step; never try to do it for them. Read them the step
-   the command printed, then how to check it: the `launchctl kickstart` line it printed runs
-   the watch now (they run it), and once that scan is done `disk-tool schedule check` says
+   the command printed, then how to check it: with `--via launchd`, the `launchctl kickstart` line it printed
+   runs the watch now (they run it); with cron, wait for the next run. Once that scan is done `disk-tool schedule check` says
    *full coverage: yes / no / not known*. Report that answer, never assume it.
 
 `disk-tool schedule show` (reads only) says what is scheduled. If `schedule check` says no

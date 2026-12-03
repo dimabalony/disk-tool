@@ -3870,8 +3870,8 @@ DAY_NAMES = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "
 CRON_FDA = ("Without extra access the scheduled results cover less than a terminal scan. "
             "Giving cron Full Disk Access (System Settings > Privacy & Security > Full Disk "
             "Access, add /usr/sbin/cron) fixes that, but gives it to every line in every "
-            f"crontab on this Mac. `{NAME} schedule on --via launchd` needs access for "
-            f"{NAME}'s own app only.")
+            f"crontab on this Mac. `{NAME} schedule on --via launchd` (new, being "
+            f"verified) needs access for {NAME}'s own app only.")
 _HAND_LINE = re.compile(r"^\s*(\S+\s+){5}(\S*/)?bin/" + re.escape(NAME)
                         + r"\s+(watch|scan|clean)\b")
 
@@ -4301,7 +4301,10 @@ def access_step(home, rebuilt):
     again = (f" This is a new build, so macOS does not know it yet: if {APP_NAME} is already "
              "in the list, remove it (-) and add it again." if rebuilt else "")
     return (f"For full coverage, one step only you can do: {FDA_PLACE}: press +, choose "
-            f"{app_path(home)} and turn it on.{again} It gives the access to this app only. "
+            f"{app_path(home)} and turn it on.{again} It gives the access to this app only, "
+            f"not to cron. The app starts {os.path.realpath(__file__)}, so a program that "
+            "already runs as you and changes that file (or the app before you add it) could "
+            "use the access too. "
             "Without it the runs still work, see less, and say what they missed.\n"
             f"To check: launchctl kickstart {_domain()}/{agent_label('watch')}, wait until "
             f"the scan is done (a few minutes), then: {NAME} schedule check")
@@ -4416,7 +4419,7 @@ def cmd_schedule(args, home):
     for line in gone_lines:
         print(f"  removes: {line}")
     if via == "cron" or ours:
-        print(f"  {len(others)} other crontab line{'s' if len(others) != 1 else ''} stay as "
+        print(f"  {len(others)} other line{'s' if len(others) != 1 else ''} stay as "
               "they are.")
     if not args.yes:
         given = sys.argv[1:] if args.argv is None else args.argv
@@ -4605,15 +4608,19 @@ What it does
   schedule `{name} schedule on` prints the plan: a daily watch at {watch_at} (--watch-at),
            and with --clean weekly a weekly scan, dry run and clean --apply, each only if
            the one before worked (needs a saved policy). Nothing changes until --yes.
-           --via launchd (the default) builds {app} in ~/Applications and
-           two launchd agents that start it; a run missed while the Mac slept happens when
-           it wakes. --via cron writes lines marked "{tag}" into your crontab
-           and leaves the other lines alone. Turning one on removes the other.
+           --via cron (the default) writes lines marked "{tag}" into your
+           crontab, replaces a line added by hand for this tool, and leaves the other lines
+           alone. --via launchd (new, being verified) builds {app} in
+           ~/Applications and launchd agents that start it; a run missed while the Mac
+           slept happens when it wakes. Turning one on removes the other.
            `schedule show` lists them, `schedule off --yes` removes them.
            How much the runs may see is your choice:
              no extra access       works, sees less, and says what it missed
-             access for the app    full coverage, for this tool only (recommended): add
-                                   {app} under Full Disk Access
+             access for the app    --via launchd; for this tool only, the one to prefer
+                                   for full coverage (new, being verified): add
+                                   {app} under Full Disk Access. A
+                                   program that already runs as you could change the
+                                   tool's file and use that access too
              cron with access      full coverage, but every crontab line on this Mac gets
                                    it too: add /usr/sbin/cron under Full Disk Access
            `schedule check` says whether the last scheduled run had full coverage.
@@ -4777,9 +4784,10 @@ def main(argv=None):
     psub.add_parser("show", parents=[common], help="what is scheduled now (reads only)")
     q = psub.add_parser("on", parents=[common],
                         help="schedule a daily watch; prints the plan, --yes installs it")
-    q.add_argument("--via", choices=("launchd", "cron"), default="launchd",
-                   help="launchd (default): the tool's own small app runs it, so Full Disk "
-                        "Access can go to that app alone; cron: lines in your crontab")
+    q.add_argument("--via", choices=("cron", "launchd"), default="cron",
+                   help="cron (default): lines in your crontab; launchd (new, being "
+                        "verified): the tool's own small app runs it, so Full Disk Access "
+                        "can go to that app alone")
     q.add_argument("--watch-at", default=SCHEDULE_WATCH_AT, metavar="HH:MM",
                    help=f"time of the daily watch (default {SCHEDULE_WATCH_AT})")
     q.add_argument("--clean", choices=("weekly", "off"), default="off",

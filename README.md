@@ -78,27 +78,58 @@ app Full Disk Access in System Settings › Privacy & Security.
 
 ## Never surprised by a full disk
 
-`watch` is made to run on a schedule. `schedule` sets that up in your crontab, so you
-never edit it by hand:
+`watch` is made to run on a schedule. `schedule` sets that up, so you never edit a
+crontab or a launchd file by hand:
 
 ```sh
 ~/.local/share/disk-tool/bin/disk-tool schedule on          # the plan: changes nothing
 ~/.local/share/disk-tool/bin/disk-tool schedule on --yes    # install it
 ```
 
-By default that is a daily `watch` at 10:00 (`--watch-at HH:MM`), while the Mac is awake.
+By default that is a daily `watch` at 10:00 (`--watch-at HH:MM`).
 `--clean weekly` adds a weekly clean (`--clean-day sun..sat`, `--clean-at HH:MM`; Sunday
 11:00 by default): a scan, then the dry run, then `clean --apply` of exactly that list, each
 only if the step before worked. It needs a saved policy. `schedule show` lists what is
-scheduled, `schedule off --yes` removes it. `schedule` changes only its own lines (they end
-with `# disk-tool schedule`) and replaces a line you once added by hand for this tool;
-every other line of your crontab stays as it was. It reads the crontab back afterwards
-and says what is there.
+scheduled, `schedule off --yes` removes it.
 
-The program that runs it on a schedule (cron) needs Full Disk Access in System Settings >
-Privacy & Security, or the scheduled results cover less than a terminal scan: add
-`/usr/sbin/cron` under Full Disk Access. `watch` says so when a run finds many more folders
-closed than the run before.
+There are two ways to run it. Turning one on removes the other, so nothing runs twice.
+
+- `--via launchd` (the default) builds a small app, `~/Applications/Disk Tool.app`, and one
+  or two launchd agents in `~/Library/LaunchAgents` that start it. The app is compiled on
+  your Mac with `cc` (part of the Command Line Tools); its source is inside it, in
+  `Contents/Resources/launcher.c`. It can start only the watch and the weekly clean. A run
+  missed while the Mac slept happens when it wakes.
+- `--via cron` writes lines into your crontab (they end with `# disk-tool schedule`) and
+  replaces a line you once added by hand for this tool; every other line stays as it was. A
+  run missed while the Mac slept is skipped.
+
+### How much the scheduled runs may see
+
+macOS keeps Desktop, Documents, Downloads, Pictures and parts of Library closed to
+scheduled programs until you allow it. You choose, under System Settings > Privacy &
+Security > Full Disk Access:
+
+1. **No extra access.** It works, sees less, and says what it missed.
+2. **Access for the tool's own app** (recommended for full coverage): add
+   `~/Applications/Disk Tool.app`. Only this tool gets the access, not cron and not your
+   other scripts.
+3. **cron with Full Disk Access:** add `/usr/sbin/cron`. The widest choice: every line in
+   every crontab on this Mac gets the access too.
+
+Choice 2 has limits. The app starts the tool's own file in `~/.local/share/disk-tool`, so a
+program that already runs as you could change that file and borrow the access. The app is
+signed only on your Mac, so macOS knows it by its exact build: changing the times or updating
+the tool normally keeps the access, but if `schedule on` says it builds the app again, remove
+the old entry and add the app again. How macOS passes the access on to the Python program the
+app starts is not documented by Apple in full, so check that it worked:
+
+```sh
+launchctl kickstart gui/$(id -u)/io.github.dimabalony.disk-tool.watch   # run it now
+~/.local/share/disk-tool/bin/disk-tool schedule check                   # once the scan is done
+```
+
+`schedule check` answers *full coverage: yes / no / not known*. It looks at what macOS kept
+closed to the last scheduled run and compares that with the last terminal scan.
 
 Each run scans, compares with the last scan and adds one line to
 `~/.local/state/disk-tool/changes.jsonl`: free space then and now, and the 20 biggest
@@ -146,9 +177,9 @@ them and `private remove` undoes one. They live in `~/.config/disk-tool/private.
 - Look inside another account's folder, or remove anything outside your home folder.
 - Follow a link out of your home folder, or touch a git project with uncommitted or
   unpushed work.
-- Run by itself unless you turn on `schedule` yourself. Claude shows you the plan
-  (`schedule on`); you run the `--yes` form. It never
-  installs one.
+- Run by itself unless you turn on `schedule`. Claude shows you the plan (`schedule on`)
+  and runs the `--yes` form only after you say yes to that plan. Full Disk Access is
+  always yours to give.
 
 ## Without Claude
 
@@ -163,6 +194,7 @@ $T clean            # dry run: what the rules would remove
 $T clean --apply    # remove exactly that list
 $T watch            # for a schedule: scan, log what changed, alert when space runs low
 $T schedule on      # the plan for a daily watch (--clean weekly adds a clean); --yes installs
+$T schedule check   # did the last scheduled run see everything?
 $T watch --log      # what changed on the disk, and when
 $T undecided        # what nothing decided yet, biggest first (--since 30d: only new)
 $T policy set ~/Movies/old keep   # decide one item; it leaves the undecided list
@@ -176,7 +208,9 @@ Requirements: macOS and `python3` 3.9 or newer (it comes with the Xcode Command 
 ~/.local/share/disk-tool/install.sh --uninstall
 ```
 
-It removes the Claude skill link, your policy, the saved scans and the tool itself.
+It removes the Claude skill link, your policy, the saved scans and the tool itself. If the
+tool runs on a schedule, first run `disk-tool schedule off --yes`; the uninstaller stops
+and says so while the app or its launchd agents are there.
 
 ## Adding to the catalog
 

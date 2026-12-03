@@ -107,19 +107,32 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
 
 If the user wants it to run on a schedule, offer `watch`: it scans, adds one line to a
 change log (free space then and now, the biggest items that are new, grew, shrank or are
-gone), and warns them before the disk is full. Run `disk-tool schedule on` (no `--yes`:
-it only prints the plan and changes nothing) and show them the plan: a daily `watch` at
-10:00 while the Mac is awake (`--watch-at HH:MM` for another time). If they also want
-cleaning on a schedule, add `--clean weekly` (`--clean-day`, `--clean-at`): a scan, the
-dry run, then `clean --apply` of that list, each only if the one before worked; it needs a
-saved policy. The plan ends with the exact `--yes` command: they run it themselves. Never
-run `schedule on --yes` or `schedule off --yes` yourself, and never edit the crontab.
-`disk-tool schedule show` (reads only) says what is scheduled.
+gone), and warns them before the disk is full.
 
-The program that runs it on a schedule (cron) needs Full Disk Access in System Settings >
-Privacy & Security, or the scheduled results cover less than a terminal scan. Tell them
-this with the plan: add `/usr/sbin/cron` under Full Disk Access. A run that could not read
-folders the run before could lists them as *not readable this time*, never as shrunk or
+1. Run `disk-tool schedule on` (no `--yes`: it only prints the plan and changes nothing).
+   The default is a daily `watch` at 10:00 (`--watch-at HH:MM` for another time), started by
+   launchd through a small app of the tool's own. If they also want cleaning on a schedule,
+   add `--clean weekly` (`--clean-day`, `--clean-at`): a scan, the dry run, then
+   `clean --apply` of that list, each only if the one before worked; it needs a saved policy.
+   `--via cron` uses their crontab instead; turning one on removes the other.
+2. Show them the plan: what runs when, the files it writes, and what it removes. Explain the
+   three choices for what the runs may see, in plain words:
+   - no extra access: works, sees less, and the tool says what it missed;
+   - Full Disk Access for `~/Applications/Disk Tool.app`: full coverage, access for this
+     tool only. Recommend this one to someone who wants full coverage;
+   - `--via cron` with Full Disk Access for `/usr/sbin/cron`: warn them that every line in
+     every crontab on the Mac gets the access too.
+3. Only after they say yes to that plan, run the same command with `--yes`. A yes earlier in
+   the conversation, or to a different plan, does not count: if any option changes, show the
+   new plan and ask again. `schedule off` works the same way: the plan, their yes, `--yes`.
+4. Giving Full Disk Access is their step; never try to do it for them. Read them the step
+   the command printed, then how to check it: the `launchctl kickstart` line it printed runs
+   the watch now (they run it), and once that scan is done `disk-tool schedule check` says
+   *full coverage: yes / no / not known*. Report that answer, never assume it.
+
+`disk-tool schedule show` (reads only) says what is scheduled. If `schedule check` says no
+after they gave the access, say so plainly and show what it printed. A run that could not
+read folders the run before could lists them as *not readable this time*, never as shrunk or
 gone.
 
 An alert means free space is below 40 GB, dropped by more than 5 GB since the last scan,
@@ -129,7 +142,8 @@ undecided items. An item set to keep still alerts when it grows past the limit. 
 scheduled `watch` uses these default limits (`watch --min-free-gb N`, `--max-drop-gb N`,
 `--max-item-growth-gb N` change them for a run by hand).
 
-Never install anything yourself: no `--yes`, `crontab`, `launchctl` or login items.
+Schedule only through `disk-tool schedule`: never edit the crontab, run `launchctl` or add
+login items yourself.
 
 When the user asks what changed on the disk, or why space went, run `disk-tool watch --log`
 (last 10 runs; `--log N` for more) and tell them in plain words what changed and when. It

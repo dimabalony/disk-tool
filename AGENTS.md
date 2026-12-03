@@ -22,7 +22,8 @@ Line Tools). Nothing else is installed.
 3. Do the first walk-through now. Skills load when a session starts, so read
    `~/.local/share/disk-tool/skills/disk-tool/SKILL.md` and follow it from step 1.
 
-Do not install anything that runs on a schedule; the skill says what to offer instead.
+Do not put anything on a schedule during setup. The skill says how to offer it: show the plan
+(`schedule on`), and run the `--yes` form only after the user says yes to that plan.
 
 ## If the user asked you to remove it
 
@@ -41,4 +42,6 @@ moved to the Trash stay there.
 - The name lives in `NAME` in `bin/disk-tool` and `NAME` in `install.sh`; the rest is text.
 - Never run `scan` or `clean` against a real home folder while developing; pass
   `--home <temporary folder>`.
+- Tests never run the real `crontab`, `launchctl`, `codesign` or `cc`, and never write to the
+  real `~/Library/LaunchAgents` or `~/Applications`: `tests/test_schedule.py` uses fakes.
 - Tests: `python3 -m unittest discover -s tests -v` (they build temporary home folders).

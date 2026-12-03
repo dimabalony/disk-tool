@@ -22,6 +22,7 @@ import selectors
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import namedtuple
@@ -1845,6 +1846,7 @@ def scan_and_save(args, home, progress):
     changes = diff_scans(prev, result)
     save_scan(home, result)  # previous.json now holds prev; `earlier` is read already
     update_first_seen(home, prev, result, earlier)
+    save_coverage(home, result, run_by())
     return prev, result, changes
 
 
@@ -1952,9 +1954,10 @@ def watch_entry(prev, cur, changes, limits, unread_earlier=None):
 
 PRIVACY_JUMP_MIN = 5  # this many more privacy blocks than last time (and at least twice as
 # many) means the scan ran without the access a terminal scan had: say so
-SCHEDULE_FDA_HINT = ("The program that runs it on a schedule (cron) needs Full Disk Access "
-                     "in System Settings > Privacy & Security, or the scheduled results "
-                     "cover less than a terminal scan.")
+SCHEDULE_FDA_HINT = ("The program that runs it on a schedule needs Full Disk Access in "
+                     "System Settings > Privacy & Security, or the scheduled results cover "
+                     f"less than a terminal scan. `{NAME} schedule check` says which program "
+                     "and how.")
 
 
 def _privacy_blocks(scan):
@@ -3837,24 +3840,52 @@ def _report_plan(args, scan, rows, recent):
 
 
 # ----------------------------------------------------------------------------- schedule
-# `schedule` writes the user's crontab, so nobody edits it by hand. It manages only its
-# own lines (each ends with SCHEDULE_TAG) and lines a person added by hand for this tool
-# (they are replaced, not doubled); every other line stays exactly as it was. Nothing
-# changes without --yes. Tests point ENV_CRONTAB at a fake crontab program.
+# `schedule` sets up the regular runs, so nobody edits a crontab or a plist by hand. Two
+# mechanisms, never both at once:
+#   launchd  two LaunchAgents that start a small app of the tool's own. Full Disk Access
+#            can then go to that app alone.
+#   cron     lines in the user's crontab (each ends with SCHEDULE_TAG). Lines a person
+#            added by hand for this tool are replaced, not doubled; every other line stays.
+# Nothing changes without --yes. Tests point the ENV_* names below at fake programs and
+# temporary folders.
 
-ENV_CRONTAB = NAME.upper().replace("-", "_") + "_CRONTAB"
+_ENV = NAME.upper().replace("-", "_")
+ENV_CRONTAB = _ENV + "_CRONTAB"
+ENV_LAUNCHCTL = _ENV + "_LAUNCHCTL"
+ENV_CODESIGN = _ENV + "_CODESIGN"
+ENV_CC = _ENV + "_CC"
+ENV_AGENTS = _ENV + "_LAUNCH_AGENTS"  # a folder, instead of ~/Library/LaunchAgents
+ENV_APPS = _ENV + "_APPLICATIONS"  # a folder, instead of ~/Applications
 CRONTAB = "/usr/bin/crontab"
+LAUNCHCTL = "/bin/launchctl"
+CODESIGN = "/usr/bin/codesign"
+CC = "/usr/bin/cc"
+PYTHON = "/usr/bin/python3"  # what the launcher starts: the same one cron finds
 SCHEDULE_TAG = f"# {NAME} schedule"
 SCHEDULE_WATCH_AT = "10:00"
 SCHEDULE_CLEAN_DAY = "sun"
 SCHEDULE_CLEAN_AT = "11:00"
-DAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")  # cron: 0 = Sunday
+DAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")  # cron and launchd: 0 = Sunday
 DAY_NAMES = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
-CRON_FDA = ("Give cron Full Disk Access, or the scheduled results cover less than a "
-            "terminal scan: System Settings > Privacy & Security > Full Disk Access, add "
-            "/usr/sbin/cron (in the file dialog, Command-Shift-G lets you type the path).")
+CRON_FDA = ("Without extra access the scheduled results cover less than a terminal scan. "
+            "Giving cron Full Disk Access (System Settings > Privacy & Security > Full Disk "
+            "Access, add /usr/sbin/cron) fixes that, but gives it to every line in every "
+            f"crontab on this Mac. `{NAME} schedule on --via launchd` needs access for "
+            f"{NAME}'s own app only.")
 _HAND_LINE = re.compile(r"^\s*(\S+\s+){5}(\S*/)?bin/" + re.escape(NAME)
                         + r"\s+(watch|scan|clean)\b")
+
+
+def _run_program(argv, timeout=60, **more):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                              **(more or {"stdin": subprocess.DEVNULL}))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PolicyError(f"could not run {os.path.basename(argv[0])}: {exc}")
+
+
+def _said(done):
+    return (done.stderr.strip() or done.stdout.strip() or f"exit code {done.returncode}")
 
 
 def _crontab_program():
@@ -3863,29 +3894,23 @@ def _crontab_program():
 
 def read_crontab():
     """The user's crontab lines ([] when there is none)."""
-    try:
-        done = subprocess.run([_crontab_program(), "-l"], capture_output=True, text=True,
-                              timeout=30, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise PolicyError(f"could not run crontab: {exc}")
+    done = _run_program([_crontab_program(), "-l"], 30)
     if done.returncode != 0:
         if "no crontab" in done.stderr.lower():
             return []
-        raise PolicyError("crontab -l failed: " + (done.stderr.strip() or
-                                                   f"exit code {done.returncode}"))
+        raise PolicyError("crontab -l failed: " + _said(done))
     return done.stdout.splitlines()
 
 
 def write_crontab(lines):
-    text = "".join(line + "\n" for line in lines)
-    try:
-        done = subprocess.run([_crontab_program(), "-"], input=text, capture_output=True,
-                              text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise PolicyError(f"could not run crontab: {exc}")
+    """Replace the crontab and read it back."""
+    done = _run_program([_crontab_program(), "-"], 30,
+                        input="".join(line + "\n" for line in lines))
     if done.returncode != 0:
-        raise PolicyError("crontab did not take the new lines: " + (done.stderr.strip() or
-                                                                    f"exit code {done.returncode}"))
+        raise PolicyError("crontab did not take the new lines: " + _said(done))
+    if read_crontab() != lines:
+        raise PolicyError("the crontab did not read back as written; check it with "
+                          f"`{NAME} schedule show`")
 
 
 def _is_ours(line):
@@ -3904,14 +3929,15 @@ def _clock(text):
     return int(m.group(1)), int(m.group(2))
 
 
-def schedule_lines(home, args):
-    """The crontab lines `schedule on` would install, as (line, what it does)."""
-    tool = shlex.quote(os.path.realpath(__file__))
-    extra = f" --home {shlex.quote(home)}" if args.home_given else ""
+JOB_STEPS = {"watch": ("watch",), "clean": ("scan", "clean", "clean --apply")}
+
+
+def schedule_jobs(home, args):
+    """The runs `schedule on` sets up: [(job, minute, hour, weekday or None, in words)]."""
     hour, minute = _clock(args.watch_at)
-    out = [(f"{minute} {hour} * * * {tool} watch{extra} >/dev/null 2>&1 {SCHEDULE_TAG}",
-            f"every day at {hour:02d}:{minute:02d}: `{NAME} watch` (scan, log what "
-            "changed, alert when space runs low)")]
+    jobs = [("watch", minute, hour, None,
+             f"every day at {hour:02d}:{minute:02d}: `{NAME} watch` (scan, log what "
+             "changed, alert when space runs low)")]
     if args.clean == "weekly":
         if load_policy(home, required=False) is None:
             raise PolicyError("no policy is saved, so a scheduled clean would have no rules "
@@ -3919,18 +3945,22 @@ def schedule_lines(home, args):
                               f"`{NAME} policy show`)")
         hour, minute = _clock(args.clean_at)
         day = DAYS.index(args.clean_day)
-        quiet = " >/dev/null 2>&1"
-        chain = " && ".join(f"{tool} {cmd}{extra}{quiet}"
-                            for cmd in ("scan", "clean", "clean --apply"))
-        out.append((f"{minute} {hour} * * {day} {chain} {SCHEDULE_TAG}",
-                    f"every {DAY_NAMES[day]} at {hour:02d}:{minute:02d}: scan, then the "
-                    "clean dry run, then `clean --apply` of exactly that list, each only "
-                    "if the one before worked"))
-    return out
+        jobs.append(("clean", minute, hour, day,
+                     f"every {DAY_NAMES[day]} at {hour:02d}:{minute:02d}: scan, then the "
+                     "clean dry run, then `clean --apply` of exactly that list, each only "
+                     "if the one before worked"))
+    return jobs
+
+
+def cron_line(home, args, job, minute, hour, day):
+    tool = shlex.quote(os.path.realpath(__file__))
+    extra = f" --home {shlex.quote(home)}" if args.home_given else ""
+    chain = " && ".join(f"{tool} {step}{extra} >/dev/null 2>&1" for step in JOB_STEPS[job])
+    return f"{minute} {hour} * * {'*' if day is None else day} {chain} {SCHEDULE_TAG}"
 
 
 def _describe(line):
-    """A line of ours in plain words."""
+    """A crontab line of ours in plain words."""
     fields = line.split(None, 5)
     if len(fields) < 6:
         return line
@@ -3947,69 +3977,570 @@ def _describe(line):
     return f"{when_text}: {what}"
 
 
-def cmd_schedule(args, home):
-    args.home_given = args.home is not None or ENV_HOME in os.environ
-    if args.home_given and not os.environ.get(ENV_CRONTAB):
-        raise PolicyError(f"schedule writes your real crontab, so it does not take --home "
-                          f"or ${ENV_HOME} (tests set ${ENV_CRONTAB})")
-    current = read_crontab()
-    ours = [(line, _is_ours(line)) for line in current if _is_ours(line)]
-    others = [line for line in current if not _is_ours(line)]
-    if args.schedule_cmd == "show":
-        if not ours:
-            print(f"Nothing scheduled by {NAME}. `{NAME} schedule on` shows what it would add.")
-            return 0
+# launchd: the app and the agents
+#
+# macOS gives a privacy permission to the "responsible code". For a LaunchAgent that is the
+# program launchd starts, so that program must be the app's own native executable, and it
+# must stay alive and start python as a child: after an exec the process would be python,
+# and a script as the main executable would be its interpreter. The launcher takes only the
+# two fixed jobs, with fixed paths and a fresh environment, so the access cannot be borrowed
+# by passing it something else to run. What it cannot stop: a program that runs as you can
+# change the tool's own file.
+#
+# Ad-hoc signed code is recognised by its exact build, so a new build loses the access.
+# Nothing that changes often (times, the tool's version) may go into the app.
+
+APP_NAME = NAME.replace("-", " ").title()  # "Disk Tool"
+BUNDLE_ID = "io.github.dimabalony." + NAME
+LAUNCHER = NAME + "-launcher"
+FDA_PLACE = "System Settings > Privacy & Security > Full Disk Access"
+BOOTOUT_WAIT = 10  # seconds to wait for launchd to let go of an old agent
+
+LAUNCHER_C = r"""/* @NAME@ launcher, written by `@NAME@ schedule on --via launchd`.
+ * Runs one of two fixed jobs as a child and waits for it. It stays alive (no exec) so that
+ * macOS checks this app, not python, when the job reads a folder. */
+#include <errno.h>
+#include <fcntl.h>
+#include <pwd.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define PYTHON @PYTHON@
+#define TOOL @TOOL@
+
+static char *const watch_steps[][8] = {@WATCH@};
+static char *const clean_steps[][8] = {@CLEAN@};
+
+static volatile sig_atomic_t child = 0, stopped = 0;
+
+static void stop(int sig) {
+    stopped = sig;
+    if (child > 0) kill((pid_t)child, SIGTERM);
+}
+
+static int run(char *const argv[], char *const env[]) {
+    pid_t pid;
+    int status;
+    if (stopped) return 128 + stopped;
+    if (posix_spawn(&pid, PYTHON, NULL, NULL, argv, env) != 0) return 127;
+    child = pid;
+    if (stopped) kill(pid, SIGTERM);
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) return 126;
+    child = 0;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+int main(int argc, char **argv) {
+    static char home[1100], user[300], logname[300];
+    char *env[] = {home, user, logname, "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                   "LANG=en_US.UTF-8", "@RUN_BY@=launchd", NULL};
+    char *const (*steps)[8];
+    size_t count, i;
+    int lock, code = 0;
+    struct sigaction action;
+    struct passwd *me = getpwuid(getuid());
+
+    if (argc == 2 && strcmp(argv[1], "watch") == 0) {
+        steps = watch_steps;
+        count = sizeof watch_steps / sizeof *watch_steps;
+    } else if (argc == 2 && strcmp(argv[1], "clean") == 0) {
+        steps = clean_steps;
+        count = sizeof clean_steps / sizeof *clean_steps;
+    } else {
+        fprintf(stderr, "usage: @LAUNCHER@ watch|clean (launchd runs this)\n");
+        return 64;
+    }
+    if (!me || !me->pw_dir || !me->pw_name) return 71;
+    if (snprintf(home, sizeof home, "HOME=%s", me->pw_dir) >= (int)sizeof home ||
+        snprintf(user, sizeof user, "USER=%s", me->pw_name) >= (int)sizeof user ||
+        snprintf(logname, sizeof logname, "LOGNAME=%s", me->pw_name) >= (int)sizeof logname)
+        return 71;
+
+    memset(&action, 0, sizeof action);
+    action.sa_handler = stop; /* no SA_RESTART: a wait for the lock ends too */
+    sigaction(SIGTERM, &action, NULL);
+    sigaction(SIGINT, &action, NULL);
+
+    /* After sleep launchd may start both jobs at once: the second waits for the first. */
+    lock = open(TOOL, O_RDONLY | O_CLOEXEC);
+    if (lock < 0) return 66;
+    if (flock(lock, LOCK_EX) != 0) return stopped ? 128 + stopped : 75;
+    for (i = 0; i < count && code == 0; i++) code = run(steps[i], env);
+    return code;
+}
+"""
+
+
+def _c_string(text):
+    return '"' + "".join(chr(b) if chr(b).isascii() and (chr(b).isalnum() or chr(b) in "/._- ")
+                         else f"\\{b:03o}" for b in os.fsencode(text)) + '"'
+
+
+def launcher_source(home, args):
+    def steps(job):
+        rows = []
+        for step in JOB_STEPS[job]:
+            argv = step.split() + (["--home", home] if args.home_given else [])
+            rows.append("{PYTHON, \"-I\", TOOL, " + ", ".join(map(_c_string, argv)) + ", NULL}")
+        return "\n    " + ",\n    ".join(rows) + "\n"
+    text = LAUNCHER_C
+    for key, value in (("RUN_BY", ENV_RUN_BY), ("LAUNCHER", LAUNCHER), ("NAME", NAME),
+                       ("WATCH", steps("watch")), ("CLEAN", steps("clean")),
+                       ("PYTHON", _c_string(PYTHON)),
+                       ("TOOL", _c_string(os.path.realpath(__file__)))):
+        text = text.replace(f"@{key}@", value)
+    return text
+
+
+def app_path(home):
+    return os.path.join(os.environ.get(ENV_APPS) or os.path.join(home, "Applications"),
+                        APP_NAME + ".app")
+
+
+def agent_label(job):
+    return f"{BUNDLE_ID}.{job}"
+
+
+def agent_path(home, job):
+    folder = os.environ.get(ENV_AGENTS) or os.path.join(home, "Library", "LaunchAgents")
+    return os.path.join(folder, agent_label(job) + ".plist")
+
+
+def app_info():
+    why = f"{NAME} adds up the size of this folder. It never opens your files."
+    return {"CFBundleIdentifier": BUNDLE_ID, "CFBundleName": APP_NAME,
+            "CFBundleDisplayName": APP_NAME, "CFBundleExecutable": LAUNCHER,
+            "CFBundlePackageType": "APPL", "CFBundleInfoDictionaryVersion": "6.0",
+            "CFBundleShortVersionString": "1.0", "CFBundleVersion": "1",
+            "LSUIElement": True, "NSDesktopFolderUsageDescription": why,
+            "NSDocumentsFolderUsageDescription": why,
+            "NSDownloadsFolderUsageDescription": why}
+
+
+def agent_plist(home, job, minute, hour, day):
+    at = {"Hour": hour, "Minute": minute}
+    if day is not None:
+        at["Weekday"] = day
+    return plistlib.dumps({
+        "Label": agent_label(job),
+        "ProgramArguments": [os.path.join(app_path(home), "Contents", "MacOS", LAUNCHER), job],
+        "AssociatedBundleIdentifiers": BUNDLE_ID,
+        "StartCalendarInterval": at})
+
+
+def _read_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _read_plist(path):
+    try:
+        data = plistlib.loads(_read_bytes(path) or b"")
+    except Exception:  # plistlib raises many kinds for a damaged file
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def app_state(home):
+    """'missing', 'ours', or 'foreign': something there that schedule did not make."""
+    app = app_path(home)
+    if not os.path.lexists(app):
+        return "missing"
+    info = None if os.path.islink(app) else _read_plist(os.path.join(app, "Contents",
+                                                                     "Info.plist"))
+    return "ours" if info and info.get("CFBundleIdentifier") == BUNDLE_ID else "foreign"
+
+
+def app_is_current(home, source):
+    """The app there is what `schedule on` would build, with its signature intact."""
+    contents = os.path.join(app_path(home), "Contents")
+    if (app_state(home) != "ours"
+            or _read_plist(os.path.join(contents, "Info.plist")) != app_info()
+            or _read_bytes(os.path.join(contents, "Resources", "launcher.c")) != source.encode()
+            or not os.access(os.path.join(contents, "MacOS", LAUNCHER), os.X_OK)):
+        return False
+    codesign = os.environ.get(ENV_CODESIGN) or CODESIGN
+    return _run_program([codesign, "--verify", "--strict", app_path(home)]).returncode == 0
+
+
+def build_app(home, source):
+    """Build and sign the app next to its place, then swap it in. A failed build changes
+    nothing."""
+    app = app_path(home)
+    if app_state(home) == "foreign":
+        raise PolicyError(f"{app} is not {NAME}'s; move it away first. Nothing changed.")
+    os.makedirs(os.path.dirname(app), exist_ok=True)
+    staging = tempfile.mkdtemp(prefix=f".{NAME}-build-", dir=os.path.dirname(app))
+    try:
+        new = os.path.join(staging, APP_NAME + ".app")
+        contents = os.path.join(new, "Contents")
+        for part in ("MacOS", "Resources"):
+            os.makedirs(os.path.join(contents, part))
+        with open(os.path.join(contents, "Info.plist"), "wb") as f:
+            plistlib.dump(app_info(), f)
+        c_file = os.path.join(contents, "Resources", "launcher.c")
+        with open(c_file, "w") as f:
+            f.write(source)
+        binary = os.path.join(contents, "MacOS", LAUNCHER)
+        done = _run_program([os.environ.get(ENV_CC) or CC, "-O2", "-o", binary, c_file], 120)
+        if done.returncode != 0 or not os.path.isfile(binary):
+            raise PolicyError(f"could not compile the launcher: {_said(done)}\nIt needs the "
+                              "Command Line Tools (xcode-select --install). Nothing is "
+                              f"scheduled differently; `{NAME} schedule on --via cron` works "
+                              "without a compiler.")
+        # the hardened runtime keeps other programs from loading code into the app
+        done = _run_program([os.environ.get(ENV_CODESIGN) or CODESIGN, "--force", "--sign",
+                             "-", "--options", "runtime", "--identifier", BUNDLE_ID, new])
+        if done.returncode != 0:
+            raise PolicyError(f"could not sign the app: {_said(done)}. Nothing is scheduled "
+                              "differently.")
+        old = os.path.join(staging, "old.app")
+        if os.path.lexists(app):
+            os.rename(app, old)
+        try:
+            os.rename(new, app)
+        except OSError:
+            if os.path.lexists(old):
+                os.rename(old, app)
+            raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _launchctl(*argv):
+    return _run_program([os.environ.get(ENV_LAUNCHCTL) or LAUNCHCTL] + list(argv))
+
+
+def _domain():
+    return f"gui/{os.getuid()}"
+
+
+def _loaded(job):
+    return _launchctl("print", f"{_domain()}/{agent_label(job)}").returncode == 0
+
+
+def _unload(job):
+    """Take an agent out of launchd and wait until it is gone."""
+    if not _loaded(job):
+        return
+    done = _launchctl("bootout", f"{_domain()}/{agent_label(job)}")
+    deadline = time.monotonic() + BOOTOUT_WAIT
+    while _loaded(job):
+        if time.monotonic() > deadline:
+            raise PolicyError(f"launchd did not let go of {agent_label(job)}: {_said(done)}")
+        time.sleep(0.2)
+
+
+def _remove_agent(home, job):
+    _unload(job)
+    if os.path.lexists(agent_path(home, job)):
+        os.unlink(agent_path(home, job))
+
+
+def agents_there(home):
+    """Jobs with a plist of ours or still loaded."""
+    return [job for job in JOB_STEPS
+            if os.path.lexists(agent_path(home, job)) or _loaded(job)]
+
+
+def _describe_agent(home, job):
+    data = _read_plist(agent_path(home, job)) or {}
+    at = data.get("StartCalendarInterval")
+    if not isinstance(at, dict):
+        return f"{agent_label(job)} (its file is missing or damaged)"
+    day = at.get("Weekday")
+    day_text = "day" if day is None else DAY_NAMES[day % 7]
+    what = "watch" if job == "watch" else "scan, clean dry run, clean --apply"
+    return f"every {day_text} at {at.get('Hour', 0):02d}:{at.get('Minute', 0):02d}: {what}"
+
+
+def install_agents(home, plists):
+    """Write and load the agents, and check launchd has them. On a failure none stays."""
+    try:
+        for job in JOB_STEPS:
+            path, data = agent_path(home, job), plists.get(job)
+            if data is None:
+                _remove_agent(home, job)
+                continue
+            if _read_bytes(path) == data and _loaded(job):
+                continue
+            _unload(job)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + ".tmp", "wb") as f:
+                f.write(data)
+            os.replace(path + ".tmp", path)
+            done = _launchctl("bootstrap", _domain(), path)
+            if done.returncode != 0 or not _loaded(job):
+                raise PolicyError(
+                    f"launchd did not take {agent_label(job)}: {_said(done)}. If {APP_NAME} "
+                    "is turned off in System Settings > General > Login Items & Extensions, "
+                    "turn it on.")
+    except (PolicyError, OSError) as exc:
+        left = []
+        for job in JOB_STEPS:
+            try:
+                _remove_agent(home, job)
+            except (PolicyError, OSError) as again:
+                left.append(str(again))
+        raise PolicyError(f"{exc}\n" + (
+            "Could not undo it all: " + "; ".join(left) if left else
+            f"{NAME}'s launchd agents are removed again; crontab lines are as they were."))
+
+
+def access_step(home, rebuilt):
+    """The one step only the person can do, and how to see that it worked."""
+    again = (f" This is a new build, so macOS does not know it yet: if {APP_NAME} is already "
+             "in the list, remove it (-) and add it again." if rebuilt else "")
+    return (f"For full coverage, one step only you can do: {FDA_PLACE}: press +, choose "
+            f"{app_path(home)} and turn it on.{again} It gives the access to this app only. "
+            "Without it the runs still work, see less, and say what they missed.\n"
+            f"To check: launchctl kickstart {_domain()}/{agent_label('watch')}, wait until "
+            f"the scan is done (a few minutes), then: {NAME} schedule check")
+
+
+def _schedule_show(home, cron_ours, others, agents):
+    if not cron_ours and not agents:
+        print(f"Nothing scheduled by {NAME}. `{NAME} schedule on` shows what it would add.")
+    if agents:
+        print(f"Scheduled with launchd, run by {app_path(home)}:")
+        for job in agents:
+            print(f"  {_describe_agent(home, job)}"
+                  + ("" if _loaded(job) else " (NOT loaded: it does not run)"))
+            print(f"    {agent_path(home, job)}")
+    state = app_state(home)
+    if agents and state != "ours":
+        print(f"  The app is {'missing' if state == 'missing' else 'not the one schedule made'}"
+              f", so nothing runs: `{NAME} schedule on --via launchd --yes` rebuilds it.")
+    elif state == "ours" and not agents:
+        print(f"{app_path(home)} is there without an agent; `schedule off --yes` removes it.")
+    if cron_ours:
         print(f"Scheduled in your crontab ({len(others)} other line"
               f"{'s' if len(others) != 1 else ''} there are not {NAME}'s):")
-        for line, how in ours:
+        for line, how in cron_ours:
             note = "" if how == "tag" else " (added by hand; `schedule on` replaces it)"
             print(f"  {_describe(line)}{note}")
             print(f"    {line}")
-        return 0
-    new = [line for line, _ in schedule_lines(home, args)] if args.schedule_cmd == "on" else []
-    plan = others + new
-    removed = [line for line, _ in ours if line not in new]
-    if plan == current:
-        print("Already so; nothing to change." if new else f"Nothing scheduled by {NAME}; "
+    if cron_ours and agents:
+        print("Both are there, so runs happen twice: `schedule on --yes` keeps one.")
+    if cron_ours or agents:
+        print(f"`{NAME} schedule check` says whether those runs see everything.")
+    return 0
+
+
+def cmd_schedule(args, home):
+    args.home_given = args.home is not None or ENV_HOME in os.environ
+    if args.schedule_cmd == "check":  # reads the saved numbers only
+        return schedule_check(home)
+    programs = (ENV_CRONTAB, ENV_LAUNCHCTL, ENV_CODESIGN, ENV_CC)
+    if args.home_given and not all(os.environ.get(p) for p in programs):
+        raise PolicyError("schedule writes your real crontab and launchd agents, so it does "
+                          f"not take --home or ${ENV_HOME} (tests set "
+                          + ", ".join("$" + p for p in programs) + ")")
+    current = read_crontab()
+    ours = [(line, _is_ours(line)) for line in current if _is_ours(line)]
+    others = [line for line in current if not _is_ours(line)]
+    agents = agents_there(home)
+    if args.schedule_cmd == "show":
+        return _schedule_show(home, ours, others, agents)
+
+    turn_on = args.schedule_cmd == "on"
+    via = args.via if turn_on else None
+    jobs = schedule_jobs(home, args) if turn_on else []
+    lines = [cron_line(home, args, *job[:4]) for job in jobs] if via == "cron" else []
+    plists = ({job[0]: agent_plist(home, *job[:4]) for job in jobs}
+              if via == "launchd" else {})
+    state = app_state(home)
+    source = launcher_source(home, args) if via == "launchd" else None
+    if via == "launchd" and state == "foreign":
+        raise PolicyError(f"{app_path(home)} is not {NAME}'s; move it away first. "
+                          "Nothing changed.")
+    build = via == "launchd" and not app_is_current(home, source)
+    drop_app = via != "launchd" and state == "ours"
+    cron_plan = others + lines
+    gone_lines = [line for line, _ in ours if line not in lines]
+    to_load = [job for job in plists if not (_read_bytes(agent_path(home, job)) == plists[job]
+                                             and _loaded(job))]
+    gone_agents = [job for job in agents if job not in plists]
+
+    if cron_plan == current and not (build or drop_app or to_load or gone_agents):
+        print("Already so; nothing to change." if turn_on else f"Nothing scheduled by {NAME}; "
               "nothing to change.")
-        if new:
-            print(CRON_FDA)
+        if turn_on:
+            print(CRON_FDA if via == "cron" else access_step(home, False))
         return 0
-    if args.schedule_cmd == "on":
-        print("Plan for your crontab:")
-        for line, what in schedule_lines(home, args):
-            print(f"  {what}")
-            print(f"    {line}")
-        if args.clean != "weekly":
-            print("  no scheduled clean" + (" (removes the one there now)"
-                                            if any("clean --apply" in o for o, _ in ours)
-                                            else f" (`--clean weekly` adds one)"))
-    else:
-        print(f"Plan for your crontab: remove {NAME}'s line"
-              f"{'s' if len(removed) != 1 else ''}.")
-    for line in removed:
+
+    print("Plan for launchd:" if via == "launchd" else "Plan for your crontab:" if via
+          else f"Plan: remove what {NAME} scheduled.")
+    if via == "launchd":
+        app = app_path(home)
+        if build:
+            print(f"  {'builds' if state == 'missing' else 'builds again'}: {app}")
+            print(f"    Contents/Info.plist          id {BUNDLE_ID}")
+            print("    Contents/Resources/launcher.c  the launcher's source, to read")
+            print(f"    Contents/MacOS/{LAUNCHER}  compiled from it with cc; runs only "
+                  "the fixed jobs below,")
+            print(f"      with {PYTHON} and {os.path.realpath(__file__)}")
+            print("    signed on this Mac with codesign (ad hoc, hardened runtime)")
+        else:
+            print(f"  keeps: {app} (unchanged, so its Full Disk Access stays)")
+    for job, minute, hour, day, what in jobs:
+        print(f"  {what}")
+        if via == "cron":
+            print(f"    {cron_line(home, args, job, minute, hour, day)}")
+        elif job in to_load:
+            path = agent_path(home, job)
+            print(f"    writes {path}: starts the app with `{job}` at that time")
+            if job in agents:
+                print(f"    launchctl bootout {_domain()}/{agent_label(job)} (if loaded)")
+            print(f"    launchctl bootstrap {_domain()} {shlex.quote(path)}")
+    if turn_on and args.clean != "weekly":
+        had = "clean" in agents or any("clean --apply" in line for line, _ in ours)
+        print("  no scheduled clean" + (" (removes the one there now)" if had
+                                        else " (`--clean weekly` adds one)"))
+    for job in gone_agents:
+        print(f"  removes: {agent_path(home, job)}")
+        print(f"    launchctl bootout {_domain()}/{agent_label(job)} (if loaded)")
+    if drop_app:
+        print(f"  removes: {app_path(home)}")
+    elif state == "foreign":
+        print(f"  leaves {app_path(home)} alone: schedule did not make it")
+    for line in gone_lines:
         print(f"  removes: {line}")
-    print(f"  {len(others)} other line{'s' if len(others) != 1 else ''} stay as they are.")
+    if via == "cron" or ours:
+        print(f"  {len(others)} other crontab line{'s' if len(others) != 1 else ''} stay as "
+              "they are.")
     if not args.yes:
         given = sys.argv[1:] if args.argv is None else args.argv
         print(f"Nothing changed. To do it: {NAME} {' '.join(shlex.quote(a) for a in given)} "
               "--yes")
-        if new:
-            print(CRON_FDA)
+        if turn_on:
+            print(CRON_FDA if via == "cron" else access_step(home, build and state == "ours"))
         return 0
-    write_crontab(plan)
-    after = read_crontab()
-    if after != plan:
-        raise PolicyError("the crontab did not read back as written; check it with "
-                          f"`{NAME} schedule show`")
-    print("Done; the crontab reads back as planned.")
-    if new:
-        for line in new:
-            print(f"  {_describe(line)}")
-        print(CRON_FDA)
-    else:
+
+    # The new mechanism goes in and is checked first; only then does the other one go.
+    if via == "launchd":
+        if build:
+            build_app(home, source)
+        install_agents(home, plists)
+    if cron_plan != current:
+        write_crontab(cron_plan)
+    if via != "launchd":
+        for job in gone_agents:
+            _remove_agent(home, job)
+        if drop_app:
+            shutil.rmtree(app_path(home))
+    print("Done; launchd has the agents." if via == "launchd" else
+          "Done; the crontab reads back as planned." if via else "Done.")
+    for line in lines:
+        print(f"  {_describe(line)}")
+    for job in plists:
+        print(f"  {_describe_agent(home, job)}")
+    if not turn_on:
         print(f"  nothing scheduled by {NAME} now")
+    if drop_app:
+        print(f"If {APP_NAME} is still listed under {FDA_PLACE}, remove it there (-).")
+    if turn_on:
+        print(CRON_FDA if via == "cron" else access_step(home, build and state == "ours"))
     return 0
+
+
+# coverage: does a scheduled run see what a terminal scan sees?
+
+ENV_RUN_BY = _ENV + "_RUN_BY"  # the launcher sets it to launchd
+RUN_BY_TEXT = {"launchd": f"launchd ({APP_NAME}.app)", "cron": "cron", "terminal": "terminal"}
+GUARDED = [  # folders macOS privacy protection guards; only these names are ever saved
+    "Desktop", "Documents", "Downloads", "Pictures", "Library/Mail", "Library/Messages",
+    "Library/Safari", "Library/Application Support/com.apple.TCC"]  # the last one opens
+# only with Full Disk Access
+CLOSED_REASONS = ("privacy", "no-answer", "skipped-after-stalls", "skipped-stall-budget")
+
+
+def run_by():
+    """What started this run: launchd, cron or terminal."""
+    told = os.environ.get(ENV_RUN_BY)
+    if told in RUN_BY_TEXT:
+        return told
+    try:  # a crontab line carries no mark, so look for cron among the parents
+        done = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,comm="], capture_output=True,
+                              text=True, errors="replace", timeout=10,
+                              stdin=subprocess.DEVNULL)
+        rows = [line.split(None, 2) for line in done.stdout.splitlines()]
+        parents = {int(r[0]): (int(r[1]), r[2]) for r in rows if len(r) == 3}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "terminal"
+    pid, seen = os.getppid(), set()
+    while pid in parents and pid not in seen:
+        seen.add(pid)
+        pid, program = parents[pid]
+        if os.path.basename(program) == "cron":
+            return "cron"
+    return "terminal"
+
+
+def coverage_path(home):
+    return os.path.join(state_dir(home), "coverage.json")
+
+
+def save_coverage(home, result, by):
+    """Keep, per way of running, how much the last scan could not open. Counts and the
+    fixed GUARDED names only, so nothing inside a private folder can be in here."""
+    rows = [r for r in result["not_measured"] if r["reason"] in CLOSED_REASONS]
+    rels = set()
+    for r in rows:
+        rels |= {_join(r["rel"], n) for n in r["names"]} if r.get("names") else {r["rel"]}
+    closed = [g for g in GUARDED if any(g == rel or g.startswith(rel + "/") for rel in rels)]
+    data = _read_json(coverage_path(home))
+    data = data if isinstance(data, dict) else {}
+    data[by] = {"at_epoch": result["scanned_at_epoch"], "complete": result["complete"],
+                "timed_out": result["timed_out"], "closed": closed,
+                "privacy": _privacy_blocks(result),
+                "closed_count": sum(r.get("count", 1) for r in rows)}
+    _write_json(coverage_path(home), data)
+
+
+def schedule_check(home):
+    """`schedule check`: exit 0 only when the last scheduled run had full coverage."""
+    data = _read_json(coverage_path(home))
+    data = data if isinstance(data, dict) else {}
+    runs = [(data[by]["at_epoch"], by) for by in ("launchd", "cron") if by in data]
+    if not runs:
+        print("Full coverage: not known yet. No scheduled run is recorded; check again after "
+              f"the next one (`{NAME} schedule show` says when).")
+        return 1
+    by = max(runs)[1]
+    last, terminal = data[by], data.get("terminal")
+
+    def text(r):
+        n = r["closed_count"]
+        return f"{n} folder{'s' if n != 1 else ''} macOS kept closed"
+    why = []
+    if last["closed"]:
+        why.append("it could not open " + ", ".join("~/" + g for g in last["closed"]))
+    if terminal and not terminal["timed_out"] and last["closed_count"] > terminal["closed_count"]:
+        why.append(f"macOS kept {last['closed_count'] - terminal['closed_count']} more folders "
+                   "closed than in the last terminal scan")
+    verdict = "no" if why else "not known (the run hit its time limit)" if last["timed_out"] \
+        else "yes"
+    print(f"Full coverage: {verdict}" + (f": {'; '.join(why)}." if why else "."))
+    print(f"  last scheduled run, by {RUN_BY_TEXT[by]}, {when(last['at_epoch'])}: {text(last)}")
+    if terminal:
+        print(f"  last terminal scan, {when(terminal['at_epoch'])}: {text(terminal)}")
+    else:
+        print("  no terminal scan to compare with since this check exists; "
+              f"`{NAME} scan` adds one")
+    if why:
+        print(access_step(home, False) if by == "launchd" else CRON_FDA)
+        print("If you gave the access after that run, this is the answer from before it.")
+    return 0 if verdict == "yes" else 1
 
 
 # ----------------------------------------------------------------------------- explain
@@ -4069,17 +4600,23 @@ What it does
            `{name} watch --log` shows what changed and when. A "keep" item that
            grows past the limit still alerts; keep means "never clean", not "never look".
            A folder a run could not read is "not readable this time", never shrunk or
-           gone. The program that runs it on a schedule (cron) needs Full Disk Access in
-           System Settings > Privacy & Security, or the scheduled results cover less
-           than a terminal scan.
-  schedule `{name} schedule on` prints the plan for your crontab: a daily watch at
-           {watch_at} (--watch-at), and with --clean weekly a weekly scan, dry run and
-           clean --apply, each only if the one before worked (needs a saved policy).
-           Nothing changes until you add --yes. It writes only its own lines (marked
-           "{tag}") and replaces a line added by hand for this tool; the rest of
-           the crontab stays. `schedule show` lists them, `schedule off --yes` removes
-           them. Give /usr/sbin/cron Full Disk Access (System Settings > Privacy &
-           Security > Full Disk Access).
+           gone. The program that runs it on a schedule needs Full Disk Access (see
+           schedule), or the scheduled results cover less than a terminal scan.
+  schedule `{name} schedule on` prints the plan: a daily watch at {watch_at} (--watch-at),
+           and with --clean weekly a weekly scan, dry run and clean --apply, each only if
+           the one before worked (needs a saved policy). Nothing changes until --yes.
+           --via launchd (the default) builds {app} in ~/Applications and
+           two launchd agents that start it; a run missed while the Mac slept happens when
+           it wakes. --via cron writes lines marked "{tag}" into your crontab
+           and leaves the other lines alone. Turning one on removes the other.
+           `schedule show` lists them, `schedule off --yes` removes them.
+           How much the runs may see is your choice:
+             no extra access       works, sees less, and says what it missed
+             access for the app    full coverage, for this tool only (recommended): add
+                                   {app} under Full Disk Access
+             cron with access      full coverage, but every crontab line on this Mac gets
+                                   it too: add /usr/sbin/cron under Full Disk Access
+           `schedule check` says whether the last scheduled run had full coverage.
 
 What it never does
   - It never opens or reads your files: it looks at sizes and dates only. The
@@ -4134,6 +4671,7 @@ def cmd_explain(args, home):
                          min_free=WATCH_MIN_FREE_GB, max_drop=WATCH_MAX_DROP_GB,
                          max_item=WATCH_MAX_ITEM_GROWTH_GB,
                          watch_at=SCHEDULE_WATCH_AT, tag=SCHEDULE_TAG,
+                         app=APP_NAME + ".app",
                          tool=tool_dir(), limit=_duration(DEFAULT_TIME_LIMIT),
                          stall=_duration(STALL_LIMIT),
                          sibling=_duration(SIBLING_STALL_LIMIT),
@@ -4234,11 +4772,14 @@ def main(argv=None):
 
     p = sub.add_parser("schedule", parents=[common],
                        help="run watch (and, if you ask, a weekly clean) on a schedule")
-    psub = p.add_subparsers(dest="schedule_cmd", metavar="show|on|off")
+    psub = p.add_subparsers(dest="schedule_cmd", metavar="show|on|off|check")
     psub.required = True
     psub.add_parser("show", parents=[common], help="what is scheduled now (reads only)")
     q = psub.add_parser("on", parents=[common],
                         help="schedule a daily watch; prints the plan, --yes installs it")
+    q.add_argument("--via", choices=("launchd", "cron"), default="launchd",
+                   help="launchd (default): the tool's own small app runs it, so Full Disk "
+                        "Access can go to that app alone; cron: lines in your crontab")
     q.add_argument("--watch-at", default=SCHEDULE_WATCH_AT, metavar="HH:MM",
                    help=f"time of the daily watch (default {SCHEDULE_WATCH_AT})")
     q.add_argument("--clean", choices=("weekly", "off"), default="off",
@@ -4247,9 +4788,11 @@ def main(argv=None):
                    help=f"day of the weekly clean (default {SCHEDULE_CLEAN_DAY})")
     q.add_argument("--clean-at", default=SCHEDULE_CLEAN_AT, metavar="HH:MM",
                    help=f"time of the weekly clean (default {SCHEDULE_CLEAN_AT})")
-    q.add_argument("--yes", action="store_true", help="really change the crontab")
+    q.add_argument("--yes", action="store_true", help="really do it")
+    psub.add_parser("check", parents=[common],
+                    help="did the last scheduled run see everything? (reads only)")
     q = psub.add_parser("off", parents=[common], help="remove what schedule added")
-    q.add_argument("--yes", action="store_true", help="really change the crontab")
+    q.add_argument("--yes", action="store_true", help="really do it")
 
     args = parser.parse_args(argv)
     args.argv = list(argv) if argv is not None else None

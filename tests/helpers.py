@@ -20,6 +20,8 @@ def load_tool():
     spec = importlib.util.spec_from_loader("disk_tool", loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
+    for name in ("CRONTAB", "LAUNCHCTL", "CODESIGN", "CC"):
+        setattr(module, name, "/nonexistent/" + name.lower())  # never the real programs
     return module
 
 
@@ -36,6 +38,9 @@ class HomeTestCase(unittest.TestCase):
         gitconfig = os.path.join(self.tmp.name, "gitconfig")
         open(gitconfig, "w").close()
         env = {"XDG_CONFIG_HOME": None, "XDG_STATE_HOME": None, "DISK_TOOL_HOME": None,
+               "DISK_TOOL_RUN_BY": "terminal", "DISK_TOOL_CRONTAB": None,
+               "DISK_TOOL_LAUNCHCTL": None, "DISK_TOOL_CODESIGN": None, "DISK_TOOL_CC": None,
+               "DISK_TOOL_LAUNCH_AGENTS": None, "DISK_TOOL_APPLICATIONS": None,
                "GIT_CONFIG_GLOBAL": gitconfig, "GIT_CONFIG_NOSYSTEM": "1"}
         for key, value in env.items():
             old = os.environ.get(key)

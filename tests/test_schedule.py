@@ -1,7 +1,9 @@
 """schedule: the tool writes its own crontab lines, only with --yes, and never touches
-other lines. Every test uses a fake crontab program; the real one is never run."""
+other lines. Every test uses fake programs (crontab, launchctl,
+codesign, cc) and temporary folders; the real ones are never run."""
 
 import os
+import plistlib
 import shlex
 import stat
 
@@ -21,20 +23,67 @@ case "$1" in
 esac
 """
 
+# launchd as one file per loaded label
+FAKE_LAUNCHCTL = """#!/bin/sh
+echo "launchctl $*" >> {log}
+case "$1" in
+  print) [ -f {dir}/"${{2##*/}}" ] || exit 113 ;;
+  bootstrap) name=$(basename "$3" .plist)
+    [ ! -f {dir}/"$name" ] || exit 5
+    : > {dir}/"$name" ;;
+  bootout) rm {dir}/"${{2##*/}}" ;;
+  *) exit 64 ;;
+esac
+"""
+FAKE_CODESIGN = """#!/bin/sh
+echo "codesign $*" >> {log}
+"""
+FAKE_CC = """#!/bin/sh
+echo "cc $*" >> {log}
+[ "$2" = "-o" ] && echo built > "$3" && chmod +x "$3"
+"""
+FAIL = """#!/bin/sh
+echo "no luck" >&2
+exit 1
+"""
 
-class ScheduleTest(HomeTestCase):
+
+class ScheduleCase(HomeTestCase):
     def setUp(self):
         super().setUp()
-        self.tool.CRONTAB = "/nonexistent/crontab"  # even a bug can never reach the real one
         self.file = os.path.join(self.tmp.name, "crontab.txt")
         self.calls = os.path.join(self.tmp.name, "crontab-calls.txt")
         fake = os.path.join(self.tmp.name, "fake-crontab")
         with open(fake, "w") as f:
             f.write(FAKE.format(file=shlex.quote(self.file), calls=shlex.quote(self.calls)))
         os.chmod(fake, stat.S_IRWXU)
-        old = os.environ.get(ENV)
-        self.addCleanup(self._restore_env, ENV, old)
-        os.environ[ENV] = fake
+        os.environ[ENV] = fake  # HomeTestCase puts the old values back
+        self.bin = self.tmp.name
+        self.agents = os.path.join(self.tmp.name, "agents")
+        self.apps = os.path.join(self.tmp.name, "apps")
+        self.loaded = os.path.join(self.tmp.name, "loaded")
+        self.log_file = os.path.join(self.tmp.name, "calls.txt")
+        os.makedirs(self.loaded)
+        os.environ["DISK_TOOL_LAUNCH_AGENTS"] = self.agents
+        os.environ["DISK_TOOL_APPLICATIONS"] = self.apps
+        self.fake("launchctl", FAKE_LAUNCHCTL)
+        self.fake("codesign", FAKE_CODESIGN)
+        self.fake("cc", FAKE_CC)
+
+    def fake(self, name, text):
+        path = os.path.join(self.bin, "fake-" + name)
+        with open(path, "w") as f:
+            f.write(text.format(dir=shlex.quote(self.loaded), log=shlex.quote(self.log_file)))
+        os.chmod(path, stat.S_IRWXU)
+        os.environ["DISK_TOOL_" + name.upper()] = path
+
+    def program_calls(self):
+        """Calls of the fakes, without the read-only ones."""
+        if not os.path.exists(self.log_file):
+            return []
+        with open(self.log_file) as f:
+            return [line.strip() for line in f
+                    if "print" not in line.split()[:2] and "--verify" not in line]
 
     def crontab(self, lines=None):
         if lines is not None:
@@ -54,6 +103,8 @@ class ScheduleTest(HomeTestCase):
     def ours(self):
         return [line for line in self.crontab() or [] if line.endswith(self.tool.SCHEDULE_TAG)]
 
+
+class CronTest(ScheduleCase):
     def test_show_reads_only(self):
         rc, out = self.run_tool("schedule", "show")
         self.assertEqual(rc, 0, out)
@@ -63,32 +114,33 @@ class ScheduleTest(HomeTestCase):
 
     def test_on_without_yes_prints_the_plan_and_changes_nothing(self):
         self.crontab(OTHER)
-        rc, out = self.run_tool("schedule", "on")
+        rc, out = self.run_tool("schedule", "on", "--via", "cron")
         self.assertEqual(rc, 0, out)
         self.assertIn("every day at 10:00: `disk-tool watch`", out)
         self.assertIn(f"0 10 * * * {shlex.quote(os.path.realpath(TOOL))} watch", out)
-        self.assertIn("Nothing changed. To do it: disk-tool schedule on --home", out)
+        self.assertIn("Nothing changed. To do it: disk-tool schedule on --via cron --home", out)
         self.assertIn("add /usr/sbin/cron", out)
         self.assertEqual(self.writes(), 0)
         self.assertEqual(self.crontab(), OTHER)
 
     def test_on_yes_installs_keeps_other_lines_and_is_idempotent(self):
         self.crontab(OTHER)
-        rc, out = self.run_tool("schedule", "on", "--yes")
+        rc, out = self.run_tool("schedule", "on", "--via", "cron", "--yes")
         self.assertEqual(rc, 0, out)
         self.assertIn("Done; the crontab reads back as planned.", out)
         self.assertIn("System Settings > Privacy & Security > Full Disk Access, add "
                       "/usr/sbin/cron", out)
+        self.assertIn("gives it to every line in every crontab", out)
         lines = self.crontab()
         self.assertEqual(lines[:len(OTHER)], OTHER)  # untouched, in order
         [line] = self.ours()
         self.assertTrue(line.startswith(f"0 10 * * * {shlex.quote(os.path.realpath(TOOL))} "
                                         "watch --home "), line)
         self.assertIn(">/dev/null 2>&1 # disk-tool schedule", line)
-        rc, out = self.run_tool("schedule", "on", "--yes")  # again: nothing to do
+        rc, out = self.run_tool("schedule", "on", "--via", "cron", "--yes")  # again: nothing to do
         self.assertIn("Already so; nothing to change.", out)
         self.assertEqual(self.writes(), 1)
-        rc, out = self.run_tool("schedule", "on", "--watch-at", "07:30", "--yes")
+        rc, out = self.run_tool("schedule", "on", "--via", "cron", "--watch-at", "07:30", "--yes")
         self.assertEqual(rc, 0, out)
         [line] = self.ours()
         self.assertTrue(line.startswith("30 7 * * * "), line)
@@ -98,12 +150,12 @@ class ScheduleTest(HomeTestCase):
         self.assertIn(f"({len(OTHER)} other lines there are not disk-tool's)", out)
 
     def test_weekly_clean_needs_a_policy_and_chains_its_steps(self):
-        rc, out = self.run_tool("schedule", "on", "--clean", "weekly", "--yes")
+        rc, out = self.run_tool("schedule", "on", "--via", "cron", "--clean", "weekly", "--yes")
         self.assertEqual(rc, 2, out)
         self.assertIn("no policy is saved", out)
         self.assertEqual(self.writes(), 0)
         self.run_tool("policy", "init")
-        rc, out = self.run_tool("schedule", "on", "--clean", "weekly", "--clean-day", "sat",
+        rc, out = self.run_tool("schedule", "on", "--via", "cron", "--clean", "weekly", "--clean-day", "sat",
                                 "--clean-at", "23:05", "--yes")
         self.assertEqual(rc, 0, out)
         watch, clean = self.ours()
@@ -115,13 +167,13 @@ class ScheduleTest(HomeTestCase):
                                 "# disk-tool schedule")
         rc, out = self.run_tool("schedule", "show")
         self.assertIn("every Saturday at 23:05: scan, clean dry run, clean --apply", out)
-        rc, out = self.run_tool("schedule", "on")  # rerun without --clean: says it goes
+        rc, out = self.run_tool("schedule", "on", "--via", "cron")  # rerun without --clean: says it goes
         self.assertIn("no scheduled clean (removes the one there now)", out)
         self.assertIn("removes: " + clean, out)
 
     def test_off_removes_only_its_own_lines(self):
         self.crontab(OTHER)
-        self.run_tool("schedule", "on", "--yes")
+        self.run_tool("schedule", "on", "--via", "cron", "--yes")
         rc, out = self.run_tool("schedule", "off")
         self.assertIn("Nothing changed. To do it: disk-tool schedule off", out)
         self.assertEqual(len(self.ours()), 1)
@@ -135,7 +187,7 @@ class ScheduleTest(HomeTestCase):
         self.crontab(OTHER[:3] + [HAND_LINE])
         rc, out = self.run_tool("schedule", "show")
         self.assertIn("(added by hand; `schedule on` replaces it)", out)
-        rc, out = self.run_tool("schedule", "on", "--yes")
+        rc, out = self.run_tool("schedule", "on", "--via", "cron", "--yes")
         self.assertEqual(rc, 0, out)
         self.assertIn("removes: " + HAND_LINE, out)
         lines = self.crontab()
@@ -148,14 +200,264 @@ class ScheduleTest(HomeTestCase):
 
     def test_bad_times_are_refused_before_anything_changes(self):
         for value in ("25:00", "7", "10:60", "ten"):
-            rc, out = self.run_tool("schedule", "on", "--watch-at", value, "--yes")
+            rc, out = self.run_tool("schedule", "on", "--via", "cron", "--watch-at", value, "--yes")
             self.assertEqual(rc, 2, value)
             self.assertIn("is not a time", out)
         self.assertEqual(self.writes(), 0)
 
     def test_without_the_fake_it_refuses_another_home(self):
         os.environ.pop(ENV)
-        rc, out = self.run_tool("schedule", "on", "--yes")
+        rc, out = self.run_tool("schedule", "on", "--via", "cron", "--yes")
         self.assertEqual(rc, 2, out)
         self.assertIn("does not take --home", out)
         self.assertFalse(os.path.exists(self.calls))
+
+
+class LaunchdTest(ScheduleCase):
+    def setUp(self):
+        super().setUp()
+        self.app = os.path.join(self.apps, "Disk Tool.app")
+        self.launcher = os.path.join(self.app, "Contents/MacOS/disk-tool-launcher")
+
+    def plist(self, job):
+        with open(self.tool.agent_path(self.home, job), "rb") as f:
+            return plistlib.load(f)
+
+    def on(self, *more):
+        rc, out = self.run_tool("schedule", "on", *more, "--yes")
+        self.assertEqual(rc, 0, out)
+        return out
+
+    def test_the_default_plan_is_launchd_and_changes_nothing(self):
+        rc, out = self.run_tool("schedule", "on")
+        self.assertEqual(rc, 0, out)
+        path = self.tool.agent_path(self.home, "watch")
+        for text in ("Plan for launchd:", f"builds: {self.app}", f"writes {path}",
+                     f"launchctl bootstrap gui/{os.getuid()} {shlex.quote(path)}",
+                     "every day at 10:00", "Nothing changed. To do it: disk-tool schedule on",
+                     f"press +, choose {self.app}"):
+            self.assertIn(text, out)
+        self.assertEqual(self.program_calls(), [])
+        self.assertFalse(os.path.exists(self.apps))
+        self.assertFalse(os.path.exists(self.agents))
+        self.assertEqual(self.writes(), 0)
+
+    def test_yes_builds_loads_and_is_idempotent(self):
+        self.run_tool("policy", "init")
+        out = self.on("--clean", "weekly", "--clean-day", "sat", "--clean-at", "23:05")
+        self.assertIn("Done; launchd has the agents.", out)
+        self.assertIn("schedule check", out)
+        watch, clean = self.plist("watch"), self.plist("clean")
+        self.assertEqual(watch["ProgramArguments"], [self.launcher, "watch"])
+        self.assertEqual(watch["StartCalendarInterval"], {"Hour": 10, "Minute": 0})
+        self.assertEqual(clean["ProgramArguments"], [self.launcher, "clean"])
+        self.assertEqual(clean["StartCalendarInterval"],
+                         {"Hour": 23, "Minute": 5, "Weekday": 6})
+        self.assertNotIn("RunAtLoad", watch)
+        with open(os.path.join(self.app, "Contents/Info.plist"), "rb") as f:
+            info = plistlib.load(f)
+        self.assertEqual(info["CFBundleIdentifier"], watch["AssociatedBundleIdentifiers"])
+        self.assertEqual(info["CFBundleExecutable"], os.path.basename(self.launcher))
+        self.assertEqual(sorted(os.listdir(self.loaded)),
+                         ["io.github.dimabalony.disk-tool.clean",
+                          "io.github.dimabalony.disk-tool.watch"])
+        self.assertEqual(os.listdir(self.apps), ["Disk Tool.app"])  # no build folder left
+        self.assertEqual(self.writes(), 0)
+        before = self.program_calls()
+        self.assertTrue(any("--options runtime" in c for c in before), before)
+        out = self.on("--clean", "weekly", "--clean-day", "sat", "--clean-at", "23:05")
+        self.assertIn("Already so; nothing to change.", out)
+        self.assertEqual(self.program_calls(), before)
+        rc, out = self.run_tool("schedule", "show")
+        self.assertIn("every day at 10:00: watch", out)
+        self.assertIn("every Saturday at 23:05: scan, clean dry run, clean --apply", out)
+        self.assertNotIn("NOT loaded", out)
+
+    def test_a_new_time_keeps_the_app_so_its_access_stays(self):
+        self.on()
+        self.tool.VERSION = "9.9"
+        out = self.on("--watch-at", "07:30")
+        self.assertIn("(unchanged, so its Full Disk Access stays)", out)
+        self.assertEqual(sum(c.startswith("cc ") for c in self.program_calls()), 1)
+        self.assertEqual(self.plist("watch")["StartCalendarInterval"], {"Hour": 7, "Minute": 30})
+
+    def test_a_changed_app_is_rebuilt_and_says_to_add_it_again(self):
+        self.on()
+        with open(os.path.join(self.app, "Contents/Resources/launcher.c"), "a") as f:
+            f.write("/* changed */")
+        out = self.on()
+        self.assertIn("builds again", out)
+        self.assertIn("remove it (-) and add it again", out)
+
+    def test_the_launcher_runs_only_fixed_steps_in_order(self):
+        args = self.tool.argparse.Namespace(home_given=False)
+        source = self.tool.launcher_source(self.home, args)
+        self.assertNotIn("@", source)
+        clean = source[source.index("clean_steps[][8]"):].split("};")[0]
+        self.assertLess(clean.index('"scan", NULL'), clean.index('"clean", NULL'))
+        self.assertLess(clean.index('"clean", NULL'), clean.index('"clean", "--apply", NULL'))
+        self.assertIn("code == 0; i++", source)  # each only if the one before worked
+        self.assertNotIn("execv", source)  # it must stay the responsible process
+        self.assertEqual(self.tool._c_string('a"b\\\n'), '"a\\042b\\134\\012"')
+
+    def test_weekly_clean_needs_a_policy(self):
+        rc, out = self.run_tool("schedule", "on", "--clean", "weekly", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("no policy is saved", out)
+        self.assertEqual(self.program_calls(), [])
+
+    def test_switching_never_leaves_both(self):
+        self.crontab(OTHER + [HAND_LINE])
+        out = self.on()
+        self.assertIn("removes: " + HAND_LINE, out)
+        self.assertEqual(self.crontab(), OTHER)
+        self.assertEqual(len(os.listdir(self.loaded)), 1)
+        out = self.on("--via", "cron")
+        self.assertEqual(os.listdir(self.loaded), [])
+        self.assertEqual(os.listdir(self.agents), [])
+        self.assertFalse(os.path.exists(self.app))
+        self.assertEqual(len(self.ours()), 1)
+        self.assertEqual(self.crontab()[:len(OTHER)], OTHER)
+        self.assertIn("still listed under", out)
+
+    def test_dropping_the_clean_removes_its_agent(self):
+        self.run_tool("policy", "init")
+        self.on("--clean", "weekly")
+        out = self.on()
+        self.assertIn("no scheduled clean (removes the one there now)", out)
+        self.assertEqual(os.listdir(self.loaded), ["io.github.dimabalony.disk-tool.watch"])
+        self.assertEqual(len(os.listdir(self.agents)), 1)
+
+    def test_off_removes_only_its_own(self):
+        self.crontab(OTHER)
+        self.on()
+        for path in (os.path.join(self.agents, "com.example.other.plist"),
+                     os.path.join(self.loaded, "com.example.other"),
+                     os.path.join(self.apps, "Other.app")):
+            open(path, "w").close()
+        rc, out = self.run_tool("schedule", "off")
+        self.assertIn("Nothing changed. To do it", out)
+        self.assertTrue(os.path.exists(self.app))
+        rc, out = self.run_tool("schedule", "off", "--yes")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(os.listdir(self.agents), ["com.example.other.plist"])
+        self.assertEqual(os.listdir(self.loaded), ["com.example.other"])
+        self.assertEqual(os.listdir(self.apps), ["Other.app"])
+        self.assertEqual(self.crontab(), OTHER)
+        self.assertEqual(self.writes(), 0)
+
+    def test_an_app_it_did_not_make_is_left_alone(self):
+        os.makedirs(self.app)
+        rc, out = self.run_tool("schedule", "on", "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("move it away first", out)
+        rc, out = self.run_tool("schedule", "off", "--yes")
+        self.assertTrue(os.path.isdir(self.app))
+        self.assertEqual(self.program_calls(), [])
+
+    def test_a_failed_build_changes_nothing(self):
+        self.crontab(OTHER + [HAND_LINE])
+        for name in ("cc", "codesign"):
+            self.fake("cc", FAKE_CC)
+            self.fake("codesign", FAKE_CODESIGN)
+            self.fake(name, FAIL)
+            rc, out = self.run_tool("schedule", "on", "--yes")
+            self.assertEqual(rc, 2, out)
+            self.assertIn("no luck", out)
+            self.assertEqual(os.listdir(self.apps), [])
+            self.assertFalse(os.path.exists(self.agents))
+            self.assertEqual(self.crontab(), OTHER + [HAND_LINE])
+
+    def test_a_refused_agent_is_undone_and_cron_stays(self):
+        self.crontab([HAND_LINE])
+        self.fake("launchctl", "#!/bin/sh\n[ \"$1\" = print ] && exit 113\n"
+                               "echo \"Bootstrap failed: 5\" >&2; exit 5\n")
+        rc, out = self.run_tool("schedule", "on", "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Bootstrap failed: 5", out)
+        self.assertIn("agents are removed again", out)
+        self.assertEqual(os.listdir(self.agents), [])
+        self.assertEqual(self.crontab(), [HAND_LINE])
+
+    def test_every_program_must_be_a_fake_with_another_home(self):
+        for name in ("LAUNCHCTL", "CODESIGN", "CC"):
+            old = os.environ.pop("DISK_TOOL_" + name)
+            rc, out = self.run_tool("schedule", "on", "--yes")
+            self.assertEqual(rc, 2, out)
+            self.assertIn("does not take --home", " ".join(out.split()))
+            os.environ["DISK_TOOL_" + name] = old
+
+
+class CheckTest(ScheduleCase):
+    """schedule check compares saved numbers; the scans here are temporary homes."""
+
+    def scan_as(self, by, blocked=(), timed_out=False):
+        result, _ = self.scan()
+        result["timed_out"] = timed_out
+        result["not_measured"] = [{"rel": rel, "reason": "privacy"} for rel in blocked]
+        self.tool.save_coverage(self.home, result, by)
+
+    def check(self):
+        return self.run_tool("schedule", "check")
+
+    def test_not_known_before_a_scheduled_run(self):
+        self.scan_as("terminal")
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("Full coverage: not known yet", out)
+
+    def test_yes_when_nothing_guarded_was_closed(self):
+        self.scan_as("terminal", ["Library/x"])
+        self.scan_as("launchd", ["Library/x"])
+        rc, out = self.check()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Full coverage: yes", out)
+
+    def test_no_names_the_guarded_folders_and_the_way_out(self):
+        self.scan_as("terminal")
+        self.scan_as("launchd", ["Documents", "Library/Mail"])
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("Full coverage: no: it could not open ~/Documents, ~/Library/Mail", out)
+        self.assertIn("2 more folders closed than in the last terminal scan", out)
+        self.assertIn("Disk Tool.app", out)
+
+    def test_no_when_more_is_closed_than_in_a_terminal(self):
+        self.scan_as("terminal", ["Library/x"])
+        self.scan_as("cron", ["Library/x", "Library/y"])
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("Full coverage: no: macOS kept 1 more", out)
+        self.assertIn("/usr/sbin/cron", out)
+
+    def test_a_cut_off_run_is_not_a_yes(self):
+        self.scan_as("launchd", timed_out=True)
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("Full coverage: not known", out)
+
+    def test_scans_record_who_ran_them_and_no_other_names(self):
+        self.write("Secret/a")
+        os.environ["DISK_TOOL_RUN_BY"] = "launchd"
+        rc, out = self.run_tool("watch", "--no-notify", "--min-free-gb", "0")
+        os.environ["DISK_TOOL_RUN_BY"] = "terminal"
+        self.run_tool("scan")
+        with open(self.tool.coverage_path(self.home)) as f:
+            text = f.read()
+        self.assertIn('"launchd"', text)
+        self.assertIn('"terminal"', text)
+        self.assertNotIn("Secret", text)
+        self.scan_as("launchd", ["Secret/inside"])
+        with open(self.tool.coverage_path(self.home)) as f:
+            self.assertNotIn("Secret", f.read())
+
+    def test_cron_is_found_among_the_parents(self):
+        os.environ["DISK_TOOL_RUN_BY"] = ""
+        class Done:
+            stdout = (f"{os.getppid()} 40 /bin/sh\n 40 30 /usr/sbin/cron\n 30 1 /usr/sbin/cron\n")
+        real = self.tool.subprocess.run
+        self.addCleanup(setattr, self.tool.subprocess, "run", real)
+        self.tool.subprocess.run = lambda *a, **k: Done
+        self.assertEqual(self.tool.run_by(), "cron")
+        Done.stdout = f"{os.getppid()} 1 /bin/zsh\n"
+        self.assertEqual(self.tool.run_by(), "terminal")

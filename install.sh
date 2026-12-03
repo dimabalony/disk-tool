@@ -22,6 +22,16 @@ if [ "$HERE" != "$DEST_REAL" ]; then
 fi
 
 if [ "${1:-}" = "--uninstall" ]; then
+  # Looks at files only. The agents would go on starting a tool that is gone.
+  for item in "$HOME/Applications/Disk Tool.app" \
+              "$HOME/Library/LaunchAgents/io.github.dimabalony.$NAME".*.plist; do
+    if [ -e "$item" ]; then
+      echo "$item is still there, so $NAME runs on a schedule. Turn that off first:" >&2
+      echo "  $DEST/bin/$NAME schedule off --yes" >&2
+      echo "Nothing removed." >&2
+      exit 1
+    fi
+  done
   if [ -L "$SKILL_LINK" ]; then
     rm "$SKILL_LINK"
     echo "removed the skill link $SKILL_LINK"

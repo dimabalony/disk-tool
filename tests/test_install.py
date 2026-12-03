@@ -46,6 +46,21 @@ class InstallTest(unittest.TestCase):
                      os.path.join(self.home, ".local/state/disk-tool")):
             self.assertFalse(os.path.lexists(path), path)
 
+    def test_uninstall_stops_while_launchd_agents_are_there(self):
+        agent = os.path.join(self.home, "Library/LaunchAgents",
+                             "io.github.dimabalony.disk-tool.watch.plist")
+        app = os.path.join(self.home, "Applications/Disk Tool.app")
+        os.makedirs(os.path.dirname(agent))
+        open(agent, "w").close()
+        result = self.run_sh(os.path.join(self.dest, "install.sh"), "--uninstall")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("schedule off --yes", result.stderr)
+        self.assertTrue(os.path.isdir(self.dest))
+        os.unlink(agent)
+        os.makedirs(app)
+        result = self.run_sh(os.path.join(self.dest, "install.sh"), "--uninstall")
+        self.assertEqual(result.returncode, 1)
+
     def test_refuses_to_run_from_another_folder(self):
         result = self.run_sh(os.path.join(ROOT, "install.sh"))
         self.assertEqual(result.returncode, 1)

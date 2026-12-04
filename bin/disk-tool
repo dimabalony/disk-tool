@@ -3735,6 +3735,7 @@ DOCKER_MAX_BYTES = 100 * MB  # a volume this big or bigger is never removed
 DOCKER_MAX_TEXT = f"{DOCKER_MAX_BYTES // MB} MB"
 DOCKER_BATCH = 50  # names per `docker volume rm` and per `docker volume inspect`
 _DOCKER_ANONYMOUS = re.compile(r"[0-9a-f]{64}")  # the name Docker gives a volume nobody named
+DOCKER_MARK = "com.docker.volume.anonymous"  # the label Docker puts on such a volume
 _DOCKER_SIZE = re.compile(r"(\d+(?:\.\d+)?)([kKMGTP]?B)")
 _DOCKER_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)")
 
@@ -3828,89 +3829,119 @@ def _docker_sizes(program):
     return {v.get("Name"): docker_size(v.get("Size")) for v in volumes if isinstance(v, dict)}
 
 
-def _docker_created(program, names):
-    """{name: epoch} for the names docker could say when it made them."""
-    created = {}
+def _docker_inspect(program, names):
+    """{name: (made, epoch or None; marked, bool)} for the names docker could describe.
+    marked: Docker's own label for a volume nobody named; a 64-hex name alone does not
+    prove that, since anyone may name a volume so."""
+    found = {}
     for i in range(0, len(names), DOCKER_BATCH):
         # a volume removed meanwhile makes docker exit 1, but it still prints the others
         _code, out, _err = _docker(program, ["volume", "inspect"] + names[i:i + DOCKER_BATCH],
                                    DOCKER_TIMEOUT)
         try:
-            found = json.loads(out) if out.strip() else []
+            rows = json.loads(out) if out.strip() else []
         except ValueError:
-            found = []
-        for v in found if isinstance(found, list) else []:
-            if isinstance(v, dict) and docker_time(v.get("CreatedAt")) is not None:
-                created[v.get("Name")] = docker_time(v.get("CreatedAt"))
-    return created
+            rows = []
+        for v in rows if isinstance(rows, list) else []:
+            if isinstance(v, dict) and isinstance(v.get("Name"), str):
+                labels = v.get("Labels")
+                found[v["Name"]] = (docker_time(v.get("CreatedAt")),
+                                    isinstance(labels, dict) and DOCKER_MARK in labels)
+    return found
+
+
+def _docker_judge(program, names, days, now):
+    """{name: (why it stays or None, bytes or None)} for unused volumes, read now: it may
+    go only when docker marks it as unnamed, its name is the 64-hex id Docker gave it, its
+    size is known and under DOCKER_MAX_BYTES, and it was made at least `days` ago.
+    Reasons: named, unknown (size or age), big, new."""
+    sizes = _docker_sizes(program)
+    judged, small = {}, []
+    for name in names:
+        size = sizes.get(name)
+        if not _DOCKER_ANONYMOUS.fullmatch(name):
+            judged[name] = ("named", size)
+        elif size is None:
+            judged[name] = ("unknown", None)
+        elif size >= DOCKER_MAX_BYTES:
+            judged[name] = ("big", size)
+        else:
+            small.append(name)
+    info = _docker_inspect(program, small)
+    for name in small:
+        made, marked = info.get(name, (None, False))
+        if name in info and not marked:
+            reason = "named"
+        elif made is None:
+            reason = "unknown"
+        elif days_since(made, now) < days:
+            reason = "new"
+        else:
+            reason = None
+        judged[name] = (reason, sizes[name])
+    return judged
+
+
+def _no_docker():
+    return DockerSkipped("docker was not found (looked on PATH, in /usr/local/bin, "
+                         "/opt/homebrew/bin and ~/.docker/bin)")
 
 
 def docker_volume_plan(days, now):
     """What the rule would remove: {"remove": {name: bytes}, "left": {...}}. Raises
-    DockerSkipped. A volume goes only when no container refers to it, its name is the
-    64-hex id Docker gave it, it was made at least `days` ago, and its size is known and
-    under DOCKER_MAX_BYTES."""
+    DockerSkipped. Only volumes no container refers to, judged by _docker_judge."""
     program = find_docker()
     if program is None:
-        raise DockerSkipped("docker was not found (looked on PATH, in /usr/local/bin, "
-                            "/opt/homebrew/bin and ~/.docker/bin)")
-    unused = _docker_unused(program)
+        raise _no_docker()
     left = {"named": [0, 0], "big": [0, 0], "new": [0, 0], "unknown": 0}
-    if not unused:
-        return {"remove": {}, "left": left}
-    sizes = _docker_sizes(program)
-    small = []
-    for name in unused:
-        size = sizes.get(name)
-        if not _DOCKER_ANONYMOUS.fullmatch(name):
-            left["named"][0] += 1
-            left["named"][1] += size or 0
-        elif size is None:
-            left["unknown"] += 1
-        elif size >= DOCKER_MAX_BYTES:
-            left["big"][0] += 1
-            left["big"][1] += size
-        else:
-            small.append(name)
-    created = _docker_created(program, small)
     remove = {}
-    for name in small:
-        if name not in created:
+    for name, (reason, size) in _docker_judge(program, _docker_unused(program), days,
+                                              now).items():
+        if reason is None:
+            remove[name] = size
+        elif reason == "unknown":
             left["unknown"] += 1
-        elif days_since(created[name], now) < days:
-            left["new"][0] += 1
-            left["new"][1] += sizes[name]
         else:
-            remove[name] = sizes[name]
+            left[reason][0] += 1
+            left[reason][1] += size or 0
     return {"remove": remove, "left": left}
 
 
-def docker_volume_remove(planned):
-    """Remove the dry run's volumes ({name: bytes}) that are still unused right now.
-    Returns {"removed": {name: bytes}, "not_unused", "refused", "not_known", "not_tried",
-    "stopped"}. Raises DockerSkipped when nothing could be checked."""
+def docker_volume_remove(planned, days, now):
+    """Remove the dry run's volumes (names) that pass every check again right now: still
+    unused, marked by Docker as unnamed, size known and under the limit, older than the
+    rule's days now. Returns {"removed": {name: bytes}, "not_unused", "now": {reason:
+    count}, "refused", "not_known", "not_tried", "stopped"}. Raises DockerSkipped when
+    nothing could be checked."""
     program = find_docker()
     if program is None:
-        raise DockerSkipped("docker was not found (looked on PATH, in /usr/local/bin, "
-                            "/opt/homebrew/bin and ~/.docker/bin)")
+        raise _no_docker()
     unused = set(_docker_unused(program))
-    ready = sorted(n for n in planned if n in unused and _DOCKER_ANONYMOUS.fullmatch(n))
-    result = {"removed": {}, "not_unused": len(planned) - len(ready), "refused": 0,
-              "not_known": 0, "not_tried": 0, "stopped": None}
-    for i in range(0, len(ready), DOCKER_BATCH):
-        batch = ready[i:i + DOCKER_BATCH]
+    still = sorted(n for n in planned if n in unused)
+    now_reasons, ready = {}, {}
+    if still:
+        for name, (reason, size) in _docker_judge(program, still, days, now).items():
+            if reason is None:
+                ready[name] = size
+            else:
+                now_reasons[reason] = now_reasons.get(reason, 0) + 1
+    result = {"removed": {}, "not_unused": len(planned) - len(still), "now": now_reasons,
+              "refused": 0, "not_known": 0, "not_tried": 0, "stopped": None}
+    names = sorted(ready)
+    for i in range(0, len(names), DOCKER_BATCH):
+        batch = names[i:i + DOCKER_BATCH]
         try:
             _code, out, _err = _docker(program, ["volume", "rm"] + batch,
                                        DOCKER_SLOW_TIMEOUT)
         except DockerSkipped as exc:  # some of this batch may be gone, which is not known
             result["stopped"] = str(exc)
             result["not_known"] = len(batch)
-            result["not_tried"] = len(ready) - i - len(batch)
+            result["not_tried"] = len(names) - i - len(batch)
             break
         gone = set(out.split())  # docker prints each name it removed
         for name in batch:
             if name in gone:
-                result["removed"][name] = planned[name]
+                result["removed"][name] = ready[name]
             else:
                 result["refused"] += 1
     return result
@@ -4028,7 +4059,9 @@ def cmd_clean(args, home):
             docker = {"skipped": "your policy does not clean them any more; none removed"}
         else:
             try:
-                docker = dict(docker_volume_remove(volumes), skipped=None)
+                docker = dict(docker_volume_remove(volumes, docker_rule["older_than_days"],
+                                                   _now()),
+                              days=docker_rule["older_than_days"], skipped=None)
             except DockerSkipped as exc:
                 docker = {"skipped": str(exc)}
     os.unlink(plan_file)
@@ -4078,6 +4111,13 @@ def _report_docker_apply(docker, gone):
     stayed = []
     if docker["not_unused"]:
         stayed.append(f"{docker['not_unused']} in use or gone since the dry run")
+    now = docker["now"]
+    for key, words in (("named", "not marked by Docker as unnamed"),
+                       ("big", f"of {DOCKER_MAX_TEXT} or more now"),
+                       ("unknown", "of unknown size or age now"),
+                       ("new", f"newer than {docker['days']} days, the rule now")):
+        if now.get(key):
+            stayed.append(f"{now[key]:,} {words}")
     if docker["refused"]:
         stayed.append(f"{docker['refused']} docker refused (a container uses it now, or it "
                       "is gone)")
@@ -5291,13 +5331,14 @@ What it does
            Docker volumes: test containers can leave one unnamed volume per run inside
            Docker's disk image. With `{name} policy set docker-volumes clean` (7 days
            unless you say) clean lists, as one line, the volumes no container uses,
-           that Docker named itself (a 64-character id), older than the days and each
-           under {docker_max}, and `--apply` removes those with `docker volume rm`, each
-           checked again first. Named volumes and anything of {docker_max} or more are
-           never touched. It uses the docker command, whatever Docker it talks to; if
-           docker is missing, not running or does not answer, only this step is skipped.
-           The space is freed inside Docker's disk image; the Mac gets it back when
-           Docker shrinks the image.
+           that Docker named itself (a 64-character id and Docker's label for it),
+           older than the days and each under {docker_max}, and `--apply` removes those
+           with `docker volume rm`, each checked again first (still unused, labelled,
+           under {docker_max}, older than the days now). Named volumes and anything of
+           {docker_max} or more are never touched. It uses the docker command, whatever
+           Docker it talks to; if docker is missing, not running or does not answer,
+           only this step is skipped. The space is freed inside Docker's disk image;
+           the Mac gets it back when Docker shrinks the image.
   private  Folders whose contents must never be named, such as an employer's code or
            client work: `{name} private add ~/Developer/Acme`. For each one the
            report shows only its path and total size. Nothing inside it is listed,

@@ -69,10 +69,12 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      database containers can leave one unnamed volume per run, all inside Docker's disk
      image, which the tool never removes. The dry run then shows one line: how many volumes
      and how much, counting only volumes no container uses (running or stopped) that Docker
-     named itself (a 64-character id), made more than N days ago, and each under 100 MB.
+     named itself (a 64-character id and Docker's own label saying nobody named it), made
+     more than N days ago, and each under 100 MB.
      Named volumes and anything of 100 MB or more are never touched, and neither is a
-     volume whose size or age docker cannot say. `--apply` checks each one is still unused
-     and removes only the dry run's list with `docker volume rm`: never `prune`, never
+     volume whose size or age docker cannot say. `--apply` checks each one again (still
+     unused, still labelled, still under 100 MB, older than the rule's days now) and
+     removes only the dry run's list with `docker volume rm`: never `prune`, never
      `--force`. It runs the `docker` command, so it works with whatever Docker that talks
      to (Docker Desktop, Colima, ...); if docker is missing, not running or does not answer
      within a time limit, only this step is skipped and the rest of the clean goes on. The

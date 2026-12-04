@@ -44,7 +44,9 @@ FAKE = textwrap.dedent('''\
                                        "Links": "1" if v.get("used") else "0"}}
                                       for n, v in vols.items()]}}))
     elif key == "inspect":
-        found = [{{"Name": n, "CreatedAt": vols[n]["created"], "Driver": "local"}}
+        found = [{{"Name": n, "CreatedAt": vols[n]["created"], "Driver": "local",
+                   "Labels": ({{"com.docker.volume.anonymous": ""}} if vols[n]["anonymous"]
+                              else {{"com.example.owner": "tests"}})}}
                  for n in argv[2:] if n in vols]
         print(json.dumps(found, indent=4))
         missing = [n for n in argv[2:] if n not in vols]
@@ -106,11 +108,15 @@ class DockerVolumesTest(HomeTestCase):
             self.state = json.load(f)
         return self.state
 
-    def volume(self, name, days_ago=10, size="40MB", used=False):
+    def volume(self, name, days_ago=10, size="40MB", used=False, anonymous=None):
+        """anonymous: Docker's mark for a volume nobody named (the label
+        com.docker.volume.anonymous); by default on exactly for 64-hex names."""
         self.load()
         made = time.gmtime(self.tool._now() - days_ago * DAY)  # days before the tool's now
+        if anonymous is None:
+            anonymous = len(name) == 64 and all(c in "0123456789abcdef" for c in name)
         self.state["volumes"][name] = {"created": time.strftime("%Y-%m-%dT%H:%M:%SZ", made),
-                                       "size": size, "used": used}
+                                       "size": size, "used": used, "anonymous": anonymous}
         self.save()
 
     def calls(self):
@@ -192,6 +198,50 @@ class DockerVolumesTest(HomeTestCase):
         # the dry run only reads
         for argv in self.calls():
             self.assertIn(argv[:2], (["volume", "ls"], ["system", "df"], ["volume", "inspect"]))
+
+    def test_a_hex_name_someone_chose_is_never_removed(self):
+        self.volume(anon(1))
+        self.volume(anon(2), days_ago=30, anonymous=False)  # named by someone: no mark
+        self.turn_on()
+        rc, out = self.run_tool("clean")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(set(self.plan()["docker_volumes"]), {anon(1)})
+        self.assertIn("1 named (40.0 MB)", out)
+        # the mark is checked again right before removal
+        self.volume(anon(1), anonymous=False)
+        rc, out = self.run_tool("clean", "--apply")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(set(self.load()["volumes"]), {anon(1), anon(2)})
+        self.assertFalse([a for a in self.calls() if a[:2] == ["volume", "rm"]])
+        self.assertIn("1 not marked by Docker as unnamed", out)
+
+    def test_a_volume_that_grew_since_the_dry_run_stays(self):
+        self.volume(anon(1))
+        self.volume(anon(2))
+        self.volume(anon(3))
+        self.turn_on()
+        self.run_tool("clean")
+        self.assertEqual(len(self.plan()["docker_volumes"]), 3)
+        self.volume(anon(2), size="150MB")  # a short-lived container wrote into it
+        self.volume(anon(3), size="N/A")
+        rc, out = self.run_tool("clean", "--apply")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(set(self.load()["volumes"]), {anon(2), anon(3)})
+        self.assertIn("1 of 100 MB or more now", out)
+        self.assertIn("1 of unknown size or age now", out)
+        self.assertRegex(out, r"docker volume rm +40.0 MB  1 unused Docker volume\n")
+
+    def test_a_stricter_rule_after_the_dry_run_keeps_newer_volumes(self):
+        self.volume(anon(1), days_ago=10)
+        self.volume(anon(2), days_ago=20)
+        self.turn_on()
+        self.run_tool("clean")
+        self.assertEqual(len(self.plan()["docker_volumes"]), 2)
+        self.run_tool("policy", "set", "docker-volumes", "clean", "--older-than-days", "15")
+        rc, out = self.run_tool("clean", "--apply")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(set(self.load()["volumes"]), {anon(1)})
+        self.assertIn("1 newer than 15 days, the rule now", out)
 
     def test_the_days_come_from_the_rule(self):
         self.volume(anon(1), days_ago=10)

@@ -2737,9 +2737,9 @@ def scrub_saved(home, folder):
         seen["items"] = {rel: e for rel, e in seen["items"].items()
                          if not rel.startswith(folder + "/")}
         _write_json(first_seen_path(home), seen)
-    plan = os.path.join(state, "clean-plan.json")
-    if os.path.exists(plan):
-        os.unlink(plan)
+    for by in RUN_BY_TEXT:
+        if os.path.exists(_plan_file(home, by)):
+            os.unlink(_plan_file(home, by))
 
 
 def cmd_private(args, home):
@@ -3641,8 +3641,11 @@ def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, poli
     return out
 
 
-def _plan_file(home):
-    return os.path.join(state_dir(home), "clean-plan.json")
+def _plan_file(home, by="terminal"):
+    """The dry run's list. A scheduled run keeps its own, so a dry run in a terminal
+    between its dry run and its apply cannot change what it removes."""
+    return os.path.join(state_dir(home), "clean-plan.json" if by == "terminal"
+                        else f"clean-plan-{by}.json")
 
 
 def _trash_dest(trash, name):
@@ -3710,7 +3713,7 @@ def cmd_clean(args, home):
     only = [p.rstrip("/") for p in only]
     rows, recent = build_plan(home, scan, policy, only, args.time_limit, args.stall_limit,
                               fresh=args.apply)
-    plan_file = _plan_file(home)
+    plan_file = _plan_file(home, run_by())
     if not args.apply:
         # A worktree goes only with the commit and upstream this dry run approved.
         _write_json(plan_file, {"home": home, "created_epoch": _now(),
@@ -3975,10 +3978,13 @@ def cron_line(home, args, others, job, minute, hour, day):
     extra = f" --home {shlex.quote(home)}" if args.home_given else ""
     usual = {"XDG_CONFIG_HOME": os.path.join(home, ".config"),
              "XDG_STATE_HOME": os.path.join(home, ".local", "state")}
+    def set_there(key):
+        return any(re.match(rf"\s*[\"']?{key}[\"']?\s*=", line) for line in others)
     places = "".join(f"{key}={shlex.quote(value)} "
                      for key, value in schedule_places(home).items()
-                     if value != usual[key]
-                     or any(re.match(rf"\s*[\"']?{key}[\"']?\s*=", line) for line in others))
+                     if value != usual[key] or set_there(key))
+    if set_there("HOME"):  # cron gives it to every job: the run must use this home
+        places = f"HOME={shlex.quote(home)} " + places
     chain = " && ".join(f"{places}{tool} {step}{extra} >/dev/null 2>&1"
                         for step in JOB_STEPS[job])
     if re.search(r"[\x00-\x1f]", chain):
@@ -4501,9 +4507,12 @@ def _schedule_show(home, cron_ours, others, agents):
                   + ("" if _loaded(job) else " (NOT loaded: it does not run)"))
             print(f"    {agent_path(home, job)}")
     state = app_state(home)
-    if agents and state != "ours":
-        print(f"  The app is {'missing' if state == 'missing' else 'not the one schedule made'}"
-              f", so nothing runs: `{NAME} schedule on --via launchd --yes` rebuilds it.")
+    rebuild = f"`{NAME} schedule on --via launchd --yes` builds it again"
+    if agents and state == "missing":
+        print(f"  The app is missing, so nothing runs: {rebuild}.")
+    elif agents and state == "foreign":
+        print(f"  {app_path(home)} is not the one schedule made, so nothing runs: move it "
+              f"away, then {rebuild}.")
     elif state == "ours" and not agents:
         print(f"{app_path(home)} is there without an agent; `schedule off --yes` removes it.")
     if cron_ours:

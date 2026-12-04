@@ -6,6 +6,7 @@ import json
 import os
 import plistlib
 import shlex
+import shutil
 import stat
 import threading
 import time
@@ -633,6 +634,27 @@ class LaunchdTest(ScheduleCase):
             rc, out = self.run_tool("schedule", "show")
             self.assertEqual(rc, 0, out)
             self.assertIn("its file is missing or damaged", out, at)
+
+    def test_a_home_set_in_the_crontab_is_overridden(self):
+        self.crontab(["HOME=/elsewhere"] + OTHER)
+        self.on("--via", "cron")
+        [line] = self.ours()
+        self.assertIn(" HOME=" + shlex.quote(self.home) + " ", line)
+        self.assertEqual(self.crontab()[0], "HOME=/elsewhere")  # other lines stay
+        self.crontab(OTHER)
+        self.on("--via", "cron")
+        self.assertNotIn("HOME=", self.ours()[0])
+
+    def test_show_says_what_to_do_about_the_app(self):
+        self.on()
+        shutil.rmtree(self.app)
+        rc, out = self.run_tool("schedule", "show")
+        self.assertIn("The app is missing, so nothing runs: `disk-tool schedule on --via "
+                      "launchd --yes` builds it again", out)
+        os.makedirs(self.app)
+        rc, out = self.run_tool("schedule", "show")
+        self.assertIn(f"{self.app} is not the one schedule made, so nothing runs: move it "
+                      "away, then", out)
 
     def test_a_place_set_in_the_crontab_is_overridden(self):
         self.crontab(["XDG_STATE_HOME=/elsewhere"] + OTHER)

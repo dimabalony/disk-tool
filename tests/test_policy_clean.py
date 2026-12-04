@@ -99,6 +99,27 @@ class CleanTest(HomeTestCase):
         rc, out = self.run_tool("clean", "--apply")  # the dry run is used up
         self.assertEqual(rc, 1)
 
+    def test_a_scheduled_clean_applies_only_its_own_dry_run(self):
+        self.write("Library/Caches/com.example.one/blob", 300 * 1024)
+        self.run_tool("policy", "init")
+        self.run_tool("scan")
+        os.environ["DISK_TOOL_RUN_BY"] = "cron"  # HomeTestCase puts it back
+        self.assertEqual(self.run_tool("clean")[0], 0)
+        os.environ["DISK_TOOL_RUN_BY"] = "terminal"  # a dry run in a terminal meanwhile
+        self.write("Library/Caches/com.example.two/blob", 300 * 1024)
+        self.run_tool("scan")
+        rc, out = self.run_tool("clean")
+        self.assertIn("com.example.two", out)
+        os.environ["DISK_TOOL_RUN_BY"] = "cron"
+        rc, out = self.run_tool("clean", "--apply")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(self.exists("Library/Caches/com.example.one"))
+        self.assertTrue(self.exists("Library/Caches/com.example.two"))
+        os.environ["DISK_TOOL_RUN_BY"] = "terminal"
+        rc, out = self.run_tool("clean", "--apply")  # the terminal's own dry run
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(self.exists("Library/Caches/com.example.two"))
+
     def test_apply_removes_only_what_the_dry_run_showed(self):
         self.write("Library/Caches/com.example.one/blob")
         self.run_tool("policy", "init")

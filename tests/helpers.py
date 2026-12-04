@@ -22,6 +22,7 @@ def load_tool():
     loader.exec_module(module)
     for name in ("CRONTAB", "LAUNCHCTL", "CODESIGN", "CC"):
         setattr(module, name, "/nonexistent/" + name.lower())  # never the real programs
+    module.DOCKER_PLACES = ()  # never the real docker: tests set DISK_TOOL_DOCKER to a fake
     return module
 
 
@@ -40,6 +41,7 @@ class HomeTestCase(unittest.TestCase):
         env = {"XDG_CONFIG_HOME": None, "XDG_STATE_HOME": None, "DISK_TOOL_HOME": None,
                "DISK_TOOL_RUN_BY": "terminal", "DISK_TOOL_CRONTAB": None,
                "DISK_TOOL_LAUNCHCTL": None, "DISK_TOOL_CODESIGN": None, "DISK_TOOL_CC": None,
+               "DISK_TOOL_DOCKER": "/nonexistent/docker",
                "DISK_TOOL_LAUNCH_AGENTS": None, "DISK_TOOL_APPLICATIONS": None,
                "GIT_CONFIG_GLOBAL": gitconfig, "GIT_CONFIG_NOSYSTEM": "1"}
         for key, value in env.items():

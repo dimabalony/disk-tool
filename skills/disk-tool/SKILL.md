@@ -95,6 +95,14 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    skips that rule and the days (a keep rule and the git checks still hold): use it only
    for a worktree the user named. A listed worktree is removed with `git worktree
    remove`, not moved to the Trash: say so. Never remove a worktree yourself.
+   Unused Docker volumes are off until the user turns them on: `disk-tool policy set
+   docker-volumes clean` (7 days by default). Then the list has one line for them: volumes
+   no container uses, named by Docker itself (a 64-character id), older than the days and
+   each under 100 MB; named volumes and anything of 100 MB or more are never touched. Say
+   that their space is freed inside Docker's disk image, and the Mac gets it back only when
+   Docker shrinks it. A "Docker volumes: skipped" line means docker was missing, not
+   running or slow; the rest of the clean is not affected. Never run `docker` yourself to
+   remove volumes.
 6. Run `disk-tool clean --apply` only after the user says yes to that list. A yes earlier in
    the conversation, or to a different list, does not count. Then report what was freed and
    that items in the Trash free their space when the Trash is emptied.

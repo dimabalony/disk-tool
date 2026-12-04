@@ -64,6 +64,20 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
    - `clean --path <item>` is your own pick: it skips the *unused for N days* wait and
      works on an *ask* item, so a worktree needs no `git-worktree` rule then. A *keep*
      rule still holds, and so do every git check above.
+   - Docker volumes are off until you turn them on with `policy set docker-volumes clean`
+     (7 days unless you give `--older-than-days`). Test suites that start throwaway
+     database containers can leave one unnamed volume per run, all inside Docker's disk
+     image, which the tool never removes. The dry run then shows one line: how many volumes
+     and how much, counting only volumes no container uses (running or stopped) that Docker
+     named itself (a 64-character id), made more than N days ago, and each under 100 MB.
+     Named volumes and anything of 100 MB or more are never touched, and neither is a
+     volume whose size or age docker cannot say. `--apply` checks each one is still unused
+     and removes only the dry run's list with `docker volume rm`: never `prune`, never
+     `--force`. It runs the `docker` command, so it works with whatever Docker that talks
+     to (Docker Desktop, Colima, ...); if docker is missing, not running or does not answer
+     within a time limit, only this step is skipped and the rest of the clean goes on. The
+     space is freed inside Docker's disk image; your Mac gets it back only when Docker
+     shrinks the image, which may take a while.
 
 Folders macOS keeps private (Mail, Messages, some app data) show as *not measured*, never as
 empty. macOS may ask whether your terminal may open some of them; answer or ignore it. A
@@ -200,6 +214,10 @@ them and `private remove` undoes one. They live in `~/.config/disk-tool/private.
 - Look inside another account's folder, or remove anything outside your home folder.
 - Follow a link out of your home folder, or touch a git project with uncommitted or
   unpushed work.
+- Run `docker system prune`, `docker volume prune` or anything with `--force`. With the
+  `docker-volumes` rule on, it reads through the `docker` command (which talks to the Docker
+  it is set up for, normally the one on this Mac) and removes only listed volumes with
+  `docker volume rm`.
 - Run by itself unless you turn on `schedule`. Claude shows you the plan (`schedule on`)
   and runs the `--yes` form only after you say yes to that plan. Full Disk Access is
   always yours to give.

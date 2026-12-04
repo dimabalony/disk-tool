@@ -226,8 +226,9 @@ Requirements: macOS and `python3` 3.9 or newer (it comes with the Xcode Command 
 ```
 
 It removes the Claude skill link, your policy, the saved scans and the tool itself. If the
-tool runs on a schedule, first run `disk-tool schedule off --yes`; the uninstaller stops
-and says so while the app or its launchd agents are there.
+tool runs on a schedule, first run `~/.local/share/disk-tool/bin/disk-tool schedule off
+--yes`; the uninstaller stops and says so while its crontab lines, the app or its launchd
+agents are there, or when it cannot read your crontab.
 
 ## Adding to the catalog
 

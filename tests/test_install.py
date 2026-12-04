@@ -20,8 +20,17 @@ class InstallTest(unittest.TestCase):
         for name in ("bin", "skills"):
             shutil.copytree(os.path.join(ROOT, name), os.path.join(self.dest, name))
         shutil.copy(os.path.join(ROOT, "install.sh"), self.dest)
-        self.env = {"HOME": self.home, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        self.crontab = os.path.join(self.home, "fake-crontab")
+        self.table("crontab: no crontab for test", 1)
+        self.env = {"HOME": self.home, "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "DISK_TOOL_CRONTAB": self.crontab}  # never the real crontab
         self.link = os.path.join(self.home, ".claude/skills/disk-tool")
+
+    def table(self, text, code=0):
+        """What the fake `crontab -l` prints, and its exit code."""
+        with open(self.crontab, "w") as f:
+            f.write(f"#!/bin/sh\ncat <<'END'\n{text}\nEND\nexit {code}\n")
+        os.chmod(self.crontab, 0o700)
 
     def run_sh(self, script, *args):
         return subprocess.run(["sh", script] + list(args), env=self.env, capture_output=True,
@@ -64,6 +73,26 @@ class InstallTest(unittest.TestCase):
         result = self.run_sh(os.path.join(self.dest, "install.sh"), "--uninstall")
         self.assertEqual(result.returncode, 1)
         self.assertIn("schedule off --yes", result.stderr)
+
+    def test_uninstall_stops_while_the_crontab_runs_it(self):
+        script = os.path.join(self.dest, "install.sh")
+        for line in ("0 10 * * * /x/bin/disk-tool watch >/dev/null 2>&1 # disk-tool schedule",
+                     "0 10 * * * ~/.local/share/disk-tool/bin/disk-tool watch"):
+            self.table("MAILTO=\"\"\n" + line)
+            result = self.run_sh(script, "--uninstall")
+            self.assertEqual(result.returncode, 1, line)
+            self.assertIn("Your crontab still runs disk-tool", result.stderr)
+            self.assertIn(f"{self.dest}/bin/disk-tool schedule off --yes", result.stderr)
+            self.assertTrue(os.path.isdir(self.dest))
+        self.table("crontab: cannot open", 1)
+        result = self.run_sh(script, "--uninstall")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Could not read your crontab", result.stderr)
+        self.assertTrue(os.path.isdir(self.dest))
+        self.table("# 0 10 * * * /x/bin/disk-tool watch\n*/5 * * * * /usr/local/bin/backup")
+        result = self.run_sh(script, "--uninstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(os.path.exists(self.dest))
 
     def test_a_foreign_app_or_agent_does_not_stop_uninstall_and_stays(self):
         info = os.path.join(self.home, "Applications/Disk Tool.app/Contents/Info.plist")

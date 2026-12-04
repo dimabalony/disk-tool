@@ -22,8 +22,9 @@ if [ "$HERE" != "$DEST_REAL" ]; then
 fi
 
 if [ "${1:-}" = "--uninstall" ]; then
-  # Looks at files only. The agents would go on starting a tool that is gone. An app with
-  # that name counts only when its bundle id is this tool's; any other one is left alone.
+  # Looks at files and the crontab only. The agents would go on starting a tool that is
+  # gone. An app with that name counts only when its bundle id is this tool's; any other
+  # one is left alone.
   BUNDLE_ID="io.github.dimabalony.$NAME"
   APP="$HOME/Applications/Disk Tool.app"
   if [ -L "$APP" ] ||
@@ -43,6 +44,27 @@ if [ "${1:-}" = "--uninstall" ]; then
       exit 1
     fi
   done
+  # cron, the default: a line of this tool's (its tag, or one added by hand) would go on
+  # starting a tool that is gone. The crontab is only read.
+  CRONTAB="${DISK_TOOL_CRONTAB:-/usr/bin/crontab}"
+  if TABLE=$("$CRONTAB" -l 2>&1); then
+    if printf '%s\n' "$TABLE" | grep -v '^[[:space:]]*#' |
+       grep -Eq "# $NAME schedule[[:space:]]*\$|bin/$NAME[[:space:]]+(watch|scan|clean)"; then
+      echo "Your crontab still runs $NAME, so it runs on a schedule. Turn that off first:" >&2
+      echo "  $DEST/bin/$NAME schedule off --yes" >&2
+      echo "Nothing removed." >&2
+      exit 1
+    fi
+  else
+    case "$TABLE" in
+      *"no crontab"*) ;;
+      *) echo "Could not read your crontab ($TABLE), so it is not known whether $NAME" >&2
+         echo "runs on a schedule. If it does, turn that off first:" >&2
+         echo "  $DEST/bin/$NAME schedule off --yes" >&2
+         echo "Nothing removed." >&2
+         exit 1 ;;
+    esac
+  fi
   if [ -L "$SKILL_LINK" ]; then
     rm "$SKILL_LINK"
     echo "removed the skill link $SKILL_LINK"

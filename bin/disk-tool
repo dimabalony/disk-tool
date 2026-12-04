@@ -4401,16 +4401,24 @@ def _no_interrupts():
             signal.signal(s, handler)
 
 
-def _restore(home, crontab, agents, undo):
+def _restore(home, crontab, planned, agents, undo):
     """Put back what was touched. Returns what could not be put back."""
     def put_crontab():
-        if read_crontab() != crontab:
-            write_crontab(crontab)
+        try:
+            now = read_crontab()
+        except PolicyError:
+            now = None  # the write may have gone in: put the old table back anyway
+        if now == crontab:
+            return
+        # lines someone else added since stay; ours and the ones we removed go back
+        added = [line for line in now or [] if line not in planned and line not in crontab]
+        write_crontab(crontab + added)
     steps = [lambda: unpark_app(home, undo)]  # first: the agents start the app
-    if undo["crontab"]:  # else a change someone else made meanwhile would be lost
-        steps.append(put_crontab)
     if undo["agents"]:
         steps.append(lambda: set_agents(home, agents))
+    if undo["crontab"]:  # else a change someone else made meanwhile would be lost
+        # what was turned on goes off before the other comes back
+        steps.insert(1 if any(_is_ours(line) for line in planned) else 2, put_crontab)
     problems = []
     for step in steps:
         try:
@@ -4427,26 +4435,36 @@ def apply_schedule(home, current, cron_plan, plists, source, drop_app):
     step fails, what was touched goes back to how it was. source: the launcher to build."""
     before = agents_now(home)
     wanted = {job: (plists.get(job), job in plists) for job in JOB_STEPS}
+    for job, (data, loaded) in before.items():
+        if loaded and data is None and wanted[job] != before[job] and wanted[job][1]:
+            raise PolicyError(f"{agent_label(job)} is loaded, but its file "
+                              f"{agent_path(home, job)} is gone or unreadable, so a failed "
+                              f"change could not start it again. Nothing changed. `{NAME} "
+                              "schedule off --yes` removes it; then turn the schedule on.")
     # what was touched, each set before the step itself
     undo = {"parked": None, "app_new": False, "crontab": False, "agents": False}
     try:
-        # what is turned on goes in and is checked first; only then does the other one go
+        # the app is built first: a failed build changes nothing. Then what goes off goes
+        # first, so the two never run at the same moment; a failure puts it back.
         if source is not None:
             build_app(home, source, undo)
-        if plists:
-            undo["agents"] = True
-            set_agents(home, wanted)
-        if cron_plan != current:
-            undo["crontab"] = True
-            write_crontab(cron_plan)
         if not plists:
             undo["agents"] = True
             set_agents(home, wanted)
-            if drop_app:
-                park_app(home, undo)
+        if cron_plan != current:
+            if read_crontab() != current:
+                raise PolicyError("the crontab changed while this ran; run the command "
+                                  "again to see the plan for it")
+            undo["crontab"] = True
+            write_crontab(cron_plan)
+        if plists:
+            undo["agents"] = True
+            set_agents(home, wanted)
+        if drop_app:
+            park_app(home, undo)
     except (PolicyError, OSError, KeyboardInterrupt) as exc:
         with _no_interrupts():
-            problems = _restore(home, current, before, undo)
+            problems = _restore(home, current, cron_plan, before, undo)
         end = ("Could not put everything back: " + "; ".join(problems) + f". `{NAME} "
                "schedule show` says what is there." if problems else
                "Everything is as it was before: the crontab, the launchd agents and the app.")

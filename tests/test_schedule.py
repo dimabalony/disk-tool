@@ -397,8 +397,7 @@ class LaunchdTest(ScheduleCase):
         """A crontab program whose first write fails ('refuse') or does not stick ('lose')."""
         once = os.path.join(self.tmp.name, "crontab-failed")
         path = os.path.join(self.tmp.name, "bad-crontab")
-        lost = ("echo refused >&2; exit 1" if how == "refuse"
-                else f"cat > /dev/null; echo '# other' > {shlex.quote(self.file)}; exit 0")
+        lost = "echo refused >&2; exit 1" if how == "refuse" else "cat > /dev/null; exit 0"
         with open(path, "w") as f:
             f.write(f"#!/bin/sh\nif [ \"$1\" = - ] && [ ! -f {shlex.quote(once)} ]; then\n"
                     f"  : > {shlex.quote(once)}; {lost}\nfi\n"
@@ -466,11 +465,86 @@ class LaunchdTest(ScheduleCase):
 
     def test_a_failure_before_the_crontab_leaves_the_crontab_alone(self):
         self.crontab(OTHER)
-        self.fake("cc", f"#!/bin/sh\necho '# added meanwhile' >> {self.file}\nexit 1\n")
+        self.fake("cc", f"#!/bin/sh\necho '# added meanwhile' >> {shlex.quote(self.file)}\n"
+                        "exit 1\n")
         rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--yes")
         self.assertEqual(rc, 2, out)
         self.assertEqual(self.crontab(), OTHER + ["# added meanwhile"])
         self.assertEqual(self.writes(), 0)
+
+    def test_a_crontab_changed_during_the_build_is_not_overwritten(self):
+        self.crontab(OTHER + [HAND_LINE])
+        self.fake("cc", FAKE_CC + f"echo '# added meanwhile' >> {shlex.quote(self.file)}\n")
+        rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("the crontab changed", out)
+        self.assertIn("Everything is as it was before", out)
+        self.assertEqual(self.crontab(), OTHER + [HAND_LINE, "# added meanwhile"])
+        self.assertEqual(self.writes(), 0)
+        self.assertEqual(os.listdir(self.apps), [])
+        self.assertEqual(os.listdir(self.loaded), [])
+
+    def test_undoing_keeps_a_crontab_line_added_meanwhile(self):
+        self.crontab(OTHER)
+        self.on("--via", "cron")
+        before = self.crontab()
+        self.fake("launchctl", FAKE_LAUNCHCTL.replace(
+            "  bootstrap) ",
+            f"  bootstrap) echo '# added meanwhile' >> {shlex.quote(self.file)}; exit 5; "))
+        rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(self.crontab(), before + ["# added meanwhile"])
+        self.assertEqual(os.listdir(self.loaded), [])
+        self.assertEqual(os.listdir(self.apps), [])
+
+    def test_a_crontab_that_cannot_be_read_back_is_still_put_back(self):
+        self.crontab(OTHER)
+        self.on()
+        broken = os.path.join(self.tmp.name, "unreadable-crontab")
+        with open(broken, "w") as f:  # writes work; every read after the first write fails
+            f.write(f"#!/bin/sh\nif [ \"$1\" = -l ] && [ -f {shlex.quote(broken + '.wrote')} ]"
+                    "; then echo 'cannot read' >&2; exit 1; fi\n"
+                    f"[ \"$1\" = - ] && : > {shlex.quote(broken + '.wrote')}\n"
+                    f"exec {shlex.quote(os.environ[ENV])} \"$@\"\n")
+        os.chmod(broken, stat.S_IRWXU)
+        os.environ[ENV] = broken
+        rc, out = self.run_tool("schedule", "on", "--via", "cron", "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(self.crontab(), OTHER)  # no cron line next to the agent
+        self.assertEqual(os.listdir(self.loaded), ["io.github.dimabalony.disk-tool.watch"])
+
+    def test_a_switch_never_has_both_on_at_once(self):
+        both = []
+        real_write, real_load = self.tool.write_crontab, self.tool._load
+
+        def write(lines):
+            if any(line.endswith(self.tool.SCHEDULE_TAG) for line in lines) and \
+                    os.listdir(self.loaded):
+                both.append("cron line written while an agent is loaded")
+            real_write(lines)
+
+        def load(home, job):
+            if self.ours():
+                both.append(f"{job} loaded while the crontab has a line")
+            real_load(home, job)
+        self.tool.write_crontab, self.tool._load = write, load
+        self.crontab(OTHER)
+        for via in ("cron", "launchd", "cron", "launchd"):
+            self.on("--via", via)
+        self.assertEqual(both, [])
+
+    def test_a_loaded_agent_without_its_file_is_not_replaced(self):
+        self.on()
+        os.unlink(self.tool.agent_path(self.home, "watch"))
+        rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--watch-at", "07:30",
+                                "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("loaded, but its file", out)
+        self.assertEqual(os.listdir(self.loaded), ["io.github.dimabalony.disk-tool.watch"])
+        self.assertFalse(os.path.exists(self.tool.agent_path(self.home, "watch")))
+        rc, out = self.run_tool("schedule", "off", "--yes")  # the way out still works
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(os.listdir(self.loaded), [])
 
     def test_a_stop_at_any_moment_of_the_app_swap_is_undone(self):
         self.on()

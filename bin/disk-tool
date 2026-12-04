@@ -15,6 +15,7 @@ import fcntl
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import plistlib
 import re
@@ -1844,14 +1845,14 @@ def scan_and_save(args, home, progress):
     """One scan as `scan` and `watch` run it: measure, compare with the saved scan, save.
     Returns (previous scan or None, this scan, changes between them)."""
     prev, earlier = latest_scan(home), previous_scan(home)
-    by, config = run_origin(home)
+    by, config, dispatched = run_origin(home)
     result = scan_home(home, args.time_limit, args.stall_limit, progress=progress,
                        root=outside_root(args.home is not None or ENV_HOME in os.environ))
     changes = diff_scans(prev, result)
     save_scan(home, result)  # previous.json now holds prev; `earlier` is read already
     update_first_seen(home, prev, result, earlier)
     try:
-        save_coverage(home, result, by, config)
+        save_coverage(home, result, by, config, dispatched)
     except Exception as exc:  # a side record is never worth a finished scan
         print(f"{NAME}: the scan is saved, but not its numbers for `{NAME} schedule check`: "
               f"{exc}", file=sys.stderr)
@@ -4617,6 +4618,7 @@ def _schedule(args, home):
         return 0
 
     apply_schedule(home, current, cron_plan, plists, source if build else None, drop_app)
+    note_schedule_changed(home)
     print("Done; launchd has the agents." if via == "launchd" else
           "Done; the crontab reads back as planned." if via else "Done.")
     for line in lines:
@@ -4680,18 +4682,80 @@ def schedule_config(home, by):
     return hashlib.sha256(repr(parts).encode()).hexdigest() if parts else None
 
 
+def _etime_seconds(text):
+    """Seconds from ps's elapsed time, [[dd-]hh:]mm:ss, or None."""
+    m = re.match(r"^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$", text)
+    if not m:
+        return None
+    days, hours, minutes, seconds = (int(g or 0) for g in m.groups())
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+
+
+def dispatched_at(by):
+    """When launchd or cron started this run: when the launcher started, or cron's own
+    process for this job. A schedule change after that is not the schedule this run came
+    from. None when it cannot be told."""
+    try:
+        done = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,etime=,comm="],
+                              capture_output=True, text=True, errors="replace", timeout=10,
+                              stdin=subprocess.DEVNULL)
+        rows = [line.split(None, 3) for line in done.stdout.splitlines()]
+        procs = {int(r[0]): (int(r[1]), r[2], r[3]) for r in rows if len(r) == 4}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    want = LAUNCHER if by == "launchd" else "cron"
+    pid, seen = os.getppid(), set()
+    while pid in procs and pid not in seen:
+        seen.add(pid)
+        ppid, elapsed, program = procs[pid]
+        if os.path.basename(program) == want:
+            seconds = _etime_seconds(elapsed)
+            # ps rounds down to the second: count it as started a second earlier
+            return None if seconds is None else time.time() - seconds - 1
+        pid = ppid
+    return None
+
+
 def run_origin(home):
-    """(what started this run, the fingerprint of its schedule or None). Never raises."""
+    """(what started this run, the fingerprint of its schedule or None, when launchd or
+    cron started it or None). Without that time the fingerprint is None: the run is not
+    tied to a schedule. Never raises."""
     by = "terminal"
     try:
         by = run_by()
-        return by, None if by == "terminal" else schedule_config(home, by)
+        if by == "terminal":
+            return by, None, None
+        at = dispatched_at(by)
+        return by, None if at is None else schedule_config(home, by), at
     except Exception:
-        return by, None
+        return by, None, None
 
 
 def coverage_path(home, by):
     return os.path.join(state_dir(home), f"coverage-{by}.json")
+
+
+def _changed_path(home):
+    return os.path.join(state_dir(home), "schedule-changed.json")
+
+
+def note_schedule_changed(home):
+    """A schedule change went in: runs started before now no longer count for it, even when
+    the schedule is changed back to what it was."""
+    try:
+        _write_json(_changed_path(home), {"at_epoch": time.time()})
+    except OSError as exc:
+        print(f"Could not note the time of this change ({exc}); `{NAME} schedule check` may "
+              "count a run from before it.")
+
+
+def schedule_changed_at(home):
+    try:
+        data = _read_json(_changed_path(home))
+    except (OSError, ValueError):
+        return None
+    t = data.get("at_epoch") if isinstance(data, dict) else None
+    return t if type(t) in (int, float) and math.isfinite(t) else None
 
 
 def _access_proven(home):
@@ -4709,13 +4773,15 @@ def _access_proven(home):
         return False
 
 
-def save_coverage(home, result, by, config):
+def save_coverage(home, result, by, config, dispatched=None):
     """Keep, per way of running, how much the last scan could not open. Counts and the
     fixed GUARDED names only, so nothing inside a private folder can be in here. One file
-    per way and a temporary name of its own: scans at the same time lose nothing."""
+    per way and a temporary name of its own: scans at the same time lose nothing, and a
+    scan that started earlier than the saved one does not replace it."""
     rows = [r for r in result["not_measured"] if r["reason"] in CLOSED_REASONS]
     rels = set()
-    for r in rows:
+    # a guarded folder it had no permission for was not seen either, whatever the cause
+    for r in rows + [r for r in result["not_measured"] if r["reason"] == "permission"]:
         rels |= {_join(r["rel"], n) for n in r["names"]} if r.get("names") else {r["rel"]}
     # closed: the folder itself, a folder around it, or something inside it
     closed = [g for g in GUARDED if any(g == rel or g.startswith(rel + "/")
@@ -4723,17 +4789,34 @@ def save_coverage(home, result, by, config):
     record = {"at_epoch": result["scanned_at_epoch"], "complete": result["complete"],
               "closed": closed, "closed_count": sum(r.get("count", 1) for r in rows),
               "full_disk_access": by != "terminal" and _access_proven(home),
-              "config": config}
+              "config": config, "dispatched_epoch": dispatched}
     path = coverage_path(home, by)
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".coverage-", dir=os.path.dirname(path))
+    lock = os.open(os.path.dirname(path), os.O_RDONLY)
     try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(record, f, indent=2)
-        os.replace(tmp, path)
-    except BaseException:
-        os.unlink(tmp)
-        raise
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        saved = load_coverage(home, by)
+        if saved and saved["at_epoch"] > record["at_epoch"]:
+            return
+        fd, tmp = tempfile.mkstemp(prefix=".coverage-", dir=os.path.dirname(path))
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(record, f, indent=2)
+            os.replace(tmp, path)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+    finally:
+        os.close(lock)
+
+
+def _shows(t):
+    """A time `schedule check` can print."""
+    try:
+        when(t)
+    except (OverflowError, ValueError, OSError):
+        return False
+    return True
 
 
 def load_coverage(home, by):
@@ -4743,6 +4826,7 @@ def load_coverage(home, by):
     except (OSError, ValueError):
         return None
     good = (isinstance(r, dict) and type(r.get("at_epoch")) in (int, float)
+            and math.isfinite(r["at_epoch"]) and _shows(r["at_epoch"])
             and type(r.get("closed_count")) is int and type(r.get("complete")) is bool
             and type(r.get("full_disk_access")) is bool and isinstance(r.get("closed"), list)
             and all(g in GUARDED for g in r["closed"]))
@@ -4778,8 +4862,13 @@ def schedule_check(home):
         if by == "cron" or any(_loaded(job) for job in JOB_STEPS):
             active[by] = schedule_config(home, by)
     records = {by: load_coverage(home, by) for by in RUN_BY_TEXT}
+    changed = schedule_changed_at(home)
+
+    def started_since(r):
+        at = r.get("dispatched_epoch")
+        return changed is None or (type(at) in (int, float) and at >= changed)
     runs = [(r["at_epoch"], by) for by, r in records.items()
-            if r and active.get(by) and r.get("config") == active[by]]
+            if r and active.get(by) and r.get("config") == active[by] and started_since(r)]
 
     def line(by, what):
         n = records[by]["closed_count"]

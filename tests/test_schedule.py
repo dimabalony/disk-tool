@@ -2,11 +2,13 @@
 other lines. Every test uses fake programs (crontab, launchctl,
 codesign, cc) and temporary folders; the real ones are never run."""
 
+import json
 import os
 import plistlib
 import shlex
 import stat
 import threading
+import time
 
 from helpers import TOOL, HomeTestCase
 
@@ -675,15 +677,16 @@ class LaunchdTest(ScheduleCase):
 class CheckTest(ScheduleCase):
     """schedule check compares saved numbers; the scans here are temporary homes."""
 
-    def scan_as(self, by, blocked=(), complete=True):
-        """Record a scan, with `by` as the schedule that is on now."""
+    def scan_as(self, by, blocked=(), complete=True, reason="privacy"):
+        """Record a scan, with `by` as the schedule that is on now and started it now."""
         if by != "terminal" and self.tool.schedule_config(self.home, by) is None:
             self.on("--via", by)
         result, _ = self.scan()
         result["complete"] = complete
-        result["not_measured"] = [{"rel": rel, "reason": "privacy"} for rel in blocked]
+        result["not_measured"] = [{"rel": rel, "reason": reason} for rel in blocked]
         config = None if by == "terminal" else self.tool.schedule_config(self.home, by)
-        self.tool.save_coverage(self.home, result, by, config)
+        self.tool.save_coverage(self.home, result, by, config,
+                                None if by == "terminal" else time.time())
 
     def on(self, *more):
         rc, out = self.run_tool("schedule", "on", *more, "--yes")
@@ -834,6 +837,7 @@ class CheckTest(ScheduleCase):
         self.write("Secret/a")
         os.environ["DISK_TOOL_RUN_BY"] = "launchd"
         rc, out = self.run_tool("watch", "--no-notify", "--min-free-gb", "0")
+        self.assertTrue(os.path.exists(self.tool.coverage_path(self.home, "launchd")), out)
         os.environ["DISK_TOOL_RUN_BY"] = "terminal"
         self.run_tool("scan")
         self.scan_as("launchd", ["Secret/inside"])
@@ -851,3 +855,83 @@ class CheckTest(ScheduleCase):
         self.assertEqual(self.tool.run_by(), "cron")
         Done.stdout = f"{os.getppid()} 1 /bin/zsh\n"
         self.assertEqual(self.tool.run_by(), "terminal")
+
+    def test_a_guarded_folder_without_permission_is_not_full_coverage(self):
+        self.scan_as("terminal")
+        self.scan_as("launchd", ["Documents"], reason="permission")
+        rc, out = self.check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("Full coverage: no: it could not fully read ~/Documents", out)
+
+    def test_a_time_that_cannot_be_shown_makes_a_damaged_record(self):
+        self.scan_as("launchd")
+        path = self.tool.coverage_path(self.home, "launchd")
+        with open(path) as f:
+            record = json.load(f)
+        for bad in (1e100, 10 ** 30, float("nan"), float("inf")):
+            with open(path, "w") as f:
+                json.dump(dict(record, at_epoch=bad), f)
+            self.assertIsNone(self.tool.load_coverage(self.home, "launchd"), bad)
+            rc, out = self.check()
+            self.assertEqual(rc, 1, out)
+            self.assertIn("has not finished a run yet", out)
+
+    def test_an_older_scan_does_not_replace_a_newer_record(self):
+        self.on()
+        config = self.tool.schedule_config(self.home, "cron")
+        old, _ = self.scan()
+        new = dict(old, scanned_at_epoch=old["scanned_at_epoch"] + 60)
+        self.tool.save_coverage(self.home, new, "cron", config, time.time())
+        self.tool.save_coverage(self.home, old, "cron", "the schedule before", time.time())
+        self.assertEqual(self.tool.load_coverage(self.home, "cron")["config"], config)
+        self.assertEqual(self.check()[0], 0)
+
+    def test_a_schedule_set_back_as_it_was_needs_a_new_run(self):
+        self.scan_as("cron")
+        self.assertEqual(self.check()[0], 0)
+        self.on("--watch-at", "07:30")
+        self.on()  # 10:00 again: the same lines the run above came from
+        rc, out = self.check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("has not finished a run yet", out)
+        self.scan_as("cron")
+        self.assertEqual(self.check()[0], 0)
+        self.run_tool("schedule", "off", "--yes")
+        self.on()
+        self.assertIn("has not finished a run yet", self.check()[1])
+        rc, out = self.run_tool("schedule", "on", "--yes")  # no change: the run still counts
+        self.scan_as("cron")
+        self.on()
+        self.assertEqual(self.check()[0], 0)
+
+    def test_a_run_started_before_a_change_does_not_count_for_it(self):
+        self.on()
+        started = time.time() - 30  # cron started it, then the schedule changed
+        self.on("--watch-at", "07:30")
+        result, _ = self.scan()
+        self.tool.save_coverage(self.home, result, "cron",
+                                self.tool.schedule_config(self.home, "cron"), started)
+        rc, out = self.check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("has not finished a run yet", out)
+        os.environ["DISK_TOOL_RUN_BY"] = "launchd"  # but this test is not the launcher
+        self.assertEqual(self.tool.run_origin(self.home), ("launchd", None, None))
+
+    def test_the_start_is_the_launchers_or_cron_jobs(self):
+        class Done:
+            stdout = ""
+        real = self.tool.subprocess.run
+        self.addCleanup(setattr, self.tool.subprocess, "run", real)
+        self.tool.subprocess.run = lambda *a, **k: Done
+        me = os.getppid()
+        Done.stdout = (f"{me} 40 01:05 /Users/x/Applications/Disk Tool.app/Contents/MacOS/"
+                       "disk-tool-launcher\n 40 1 3-00:00:00 /sbin/launchd\n")
+        self.assertAlmostEqual(self.tool.dispatched_at("launchd"), time.time() - 66, delta=2)
+        Done.stdout = (f"{me} 40 00:03 /bin/sh\n 40 30 1-02:00:05 /usr/sbin/cron\n"
+                       " 30 1 9-00:00:00 /usr/sbin/cron\n")
+        self.assertAlmostEqual(self.tool.dispatched_at("cron"), time.time() - 93606,
+                               delta=2)
+        self.assertIsNone(self.tool.dispatched_at("launchd"))
+        Done.stdout = f"{me} 1 00:03 /bin/zsh\n"
+        self.assertIsNone(self.tool.dispatched_at("cron"))
+        self.assertIsNone(self.tool._etime_seconds("soon"))

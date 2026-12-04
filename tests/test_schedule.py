@@ -201,6 +201,26 @@ class CronTest(ScheduleCase):
         self.run_tool("schedule", "off", "--yes")
         self.assertEqual(self.crontab(), OTHER[:3] + ["# " + HAND_LINE])
 
+    def test_the_printed_command_does_only_the_plan_that_was_shown(self):
+        self.crontab(OTHER)
+        rc, out = self.run_tool("schedule", "on")
+        command = out.split("To do it: disk-tool ")[1].splitlines()[0]
+        argv = shlex.split(command)
+        self.assertEqual(argv[-3:-1], ["--yes", "--plan"])
+        rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--yes")  # meanwhile
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_tool(*argv)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("This is not the plan you confirmed", out)
+        self.assertEqual(self.crontab(), OTHER)  # the launchd schedule was not removed
+        self.assertEqual(len(os.listdir(self.loaded)), 1)
+        command = out.split("To do it: disk-tool ")[1].splitlines()[0]
+        self.assertEqual(command.count("--plan"), 1)
+        rc, out = self.run_tool(*shlex.split(command))  # the plan shown just now
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.ours()), 1)
+        self.assertEqual(os.listdir(self.loaded), [])
+
     def test_bad_times_are_refused_before_anything_changes(self):
         for value in ("25:00", "7", "10:60", "ten"):
             rc, out = self.run_tool("schedule", "on", "--watch-at", value, "--yes")

@@ -125,7 +125,9 @@ gone), and warns them before the disk is full.
      already runs as them could change the tool's file and use that access too;
    - `--via cron` (the default) with Full Disk Access for `/usr/sbin/cron`: warn them that every line in
      every crontab on the Mac gets the access too.
-3. Only after they say yes to that plan, run the same command with `--yes`. A yes earlier in
+3. Only after they say yes to that plan, run the command the plan printed (it ends with
+   `--yes --plan <id>`, so it does only that plan; if the schedule changed in between it
+   changes nothing and prints the new plan: show it and ask again). A yes earlier in
    the conversation, or to a different plan, does not count: if any option changes, show the
    new plan and ask again. `schedule off` works the same way: the plan, their yes, `--yes`.
 4. Giving Full Disk Access is their step; never try to do it for them. Read them the step

@@ -4609,13 +4609,20 @@ def _schedule(args, home):
     if via == "cron" or ours:
         print(f"  {len(others)} other line{'s' if len(others) != 1 else ''} stay as "
               "they are.")
-    if not args.yes:
+    # what this plan starts from and does: a confirmation names it, so a schedule changed
+    # in between (another terminal) is shown again instead of changed unseen
+    plan_id = hashlib.sha256(repr((current, agents_now(home), state, build, cron_plan,
+                                   sorted(plists.items()), drop_app)).encode()).hexdigest()[:12]
+    if not args.yes or (args.plan and args.plan != plan_id):
         given = sys.argv[1:] if args.argv is None else args.argv
-        print(f"Nothing changed. To do it: {NAME} {' '.join(shlex.quote(a) for a in given)} "
-              "--yes")
+        given = [a for i, a in enumerate(given) if a not in ("--yes", "--plan")
+                 and not a.startswith("--plan=") and (i == 0 or given[i - 1] != "--plan")]
+        print(("This is not the plan you confirmed: the schedule changed since. "
+               if args.yes else "") + f"Nothing changed. To do it: {NAME} "
+              f"{' '.join(shlex.quote(a) for a in given)} --yes --plan {plan_id}")
         if turn_on:
             print(CRON_FDA if via == "cron" else access_step(home, build and state == "ours"))
-        return 0
+        return 1 if args.yes else 0
 
     apply_schedule(home, current, cron_plan, plists, source if build else None, drop_app)
     note_schedule_changed(home)
@@ -4966,7 +4973,8 @@ What it does
            alone. --via launchd (new, being verified) builds {app} in
            ~/Applications and launchd agents that start it; a run missed while the Mac
            slept happens when it wakes. Turning one on removes the other; if any step
-           fails, everything goes back to how it was. The runs use the rules and scans of
+           fails, it puts everything back, or says what it could not put back
+           (`schedule show` then says what is there). The runs use the rules and scans of
            the terminal you ran it in (XDG_CONFIG_HOME, XDG_STATE_HOME).
            `schedule show` lists them, `schedule off --yes` removes them.
            How much the runs may see is your choice:
@@ -5152,11 +5160,15 @@ def main(argv=None):
                    help=f"day of the weekly clean (default {SCHEDULE_CLEAN_DAY})")
     q.add_argument("--clean-at", default=SCHEDULE_CLEAN_AT, metavar="HH:MM",
                    help=f"time of the weekly clean (default {SCHEDULE_CLEAN_AT})")
+    plan_help = ("with --yes: do it only if the plan is still the one shown with this id "
+                 "(the plan prints it)")
     q.add_argument("--yes", action="store_true", help="really do it")
+    q.add_argument("--plan", metavar="ID", help=plan_help)
     psub.add_parser("check", parents=[common],
                     help="did the last scheduled run see everything? (reads only)")
     q = psub.add_parser("off", parents=[common], help="remove what schedule added")
     q.add_argument("--yes", action="store_true", help="really do it")
+    q.add_argument("--plan", metavar="ID", help=plan_help)
 
     args = parser.parse_args(argv)
     args.argv = list(argv) if argv is not None else None

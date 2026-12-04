@@ -90,7 +90,9 @@ By default that is a daily `watch` at 10:00 (`--watch-at HH:MM`), from your cron
 `--clean weekly` adds a weekly clean (`--clean-day sun..sat`, `--clean-at HH:MM`; Sunday
 11:00 by default): a scan, then the dry run, then `clean --apply` of exactly that list, each
 only if the step before worked. It needs a saved policy. `schedule show` lists what is
-scheduled, `schedule off --yes` removes it.
+scheduled, `schedule off --yes` removes it. The plan ends with the command that does it,
+with `--yes --plan <id>`: that command does only the plan you saw, and if the schedule
+changed in between it changes nothing and shows the new plan.
 
 Scheduled runs use the same rules and saved scans as the terminal you ran `schedule on` in.
 If `XDG_CONFIG_HOME` or `XDG_STATE_HOME` moves them, the crontab lines or the launchd
@@ -98,9 +100,13 @@ agents name those folders (crontab lines also when the crontab sets the variable
 run `schedule on --yes` again after you change either. The launcher passes on nothing else
 that is set around it.
 
-Changing the schedule is all or nothing: if a step fails, or the crontab does not read back
-as written, the crontab, the agents and the app go back to how they were, and it says so.
-Only one change runs at a time.
+Changing the schedule is all or nothing as far as it can be: if a step fails, or the
+crontab does not read back as written, it puts the crontab, the agents and the app back to
+how they were (keeping crontab lines something else added meanwhile) and says so. If putting
+back fails too, for example when launchd refuses to load the old agent again, it says
+"Could not put everything back" and what is left; `disk-tool schedule show` then says what
+is scheduled. Only one change runs at a time, and the old schedule goes off before the new
+one goes on, so the two never both run.
 
 There are two ways to run it. Turning one on removes the other, so nothing runs twice.
 

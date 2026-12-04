@@ -941,9 +941,8 @@ class CheckTest(ScheduleCase):
         self.run_tool("schedule", "off", "--yes")
         self.on()
         self.assertIn("has not finished a run yet", self.check()[1])
-        rc, out = self.run_tool("schedule", "on", "--yes")  # no change: the run still counts
         self.scan_as("cron")
-        self.on()
+        self.on()  # no change: the run still counts
         self.assertEqual(self.check()[0], 0)
 
     def test_a_run_started_before_a_change_does_not_count_for_it(self):

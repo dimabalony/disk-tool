@@ -48,8 +48,12 @@ if [ "${1:-}" = "--uninstall" ]; then
   # starting a tool that is gone. The crontab is only read.
   CRONTAB="${DISK_TOOL_CRONTAB:-/usr/bin/crontab}"
   if TABLE=$("$CRONTAB" -l 2>&1); then
-    if printf '%s\n' "$TABLE" | grep -v '^[[:space:]]*#' |
-       grep -Eq "# $NAME schedule[[:space:]]*\$|bin/$NAME[[:space:]]+(watch|scan|clean)"; then
+    # tagged, or the tool itself as the command after the five time fields (as the tool's
+    # own _HAND_LINE): words inside another command's arguments do not count
+    S='[[:space:]]' W='[^[:space:]]'
+    if printf '%s\n' "$TABLE" | grep -v "^$S*#" | grep -Eq \
+       -e "# $NAME schedule$S*\$" \
+       -e "^$S*($W+$S+){5}($W*/)?bin/$NAME$S+(watch|scan|clean)([^[:alnum:]_]|\$)"; then
       echo "Your crontab still runs $NAME, so it runs on a schedule. Turn that off first:" >&2
       echo "  $DEST/bin/$NAME schedule off --yes" >&2
       echo "Nothing removed." >&2

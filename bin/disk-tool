@@ -4420,18 +4420,26 @@ def _restore(home, crontab, planned, agents, undo):
         # lines someone else added since stay; ours and the ones we removed go back
         added = [line for line in now or [] if line not in planned and line not in crontab]
         write_crontab(crontab + added)
-    steps = [lambda: unpark_app(home, undo)]  # first: the agents start the app
+    # (step, the way of running it puts back, does it turn that way on)
+    steps = [(lambda: unpark_app(home, undo), None, False)]  # first: the agents start the app
     if undo["agents"]:
-        steps.append(lambda: set_agents(home, agents))
+        steps.append((lambda: set_agents(home, agents), "launchd",
+                      any(loaded for _data, loaded in agents.values())))
     if undo["crontab"]:  # else a change someone else made meanwhile would be lost
         # what was turned on goes off before the other comes back
-        steps.insert(1 if any(_is_ours(line) for line in planned) else 2, put_crontab)
-    problems = []
-    for step in steps:
+        steps.insert(1 if any(_is_ours(line) for line in planned) else 2,
+                     (put_crontab, "cron", any(_is_ours(line) for line in crontab)))
+    problems, stuck = [], None
+    for step, way, turns_on in steps:
+        if turns_on and stuck:
+            problems.append(f"{way} was not turned back on, because {stuck} may still be on "
+                            "and the two must not both run")
+            continue
         try:
             step()
         except (PolicyError, OSError) as exc:
             problems.append(str(exc))
+            stuck = stuck or way
     if undo["parked"] and os.path.lexists(undo["parked"]):
         problems.append(f"the app from before is in {undo['parked']}")
     return problems

@@ -534,7 +534,51 @@ class LaunchdTest(ScheduleCase):
         rc, out = self.run_tool("schedule", "on", "--via", "cron", "--yes")
         self.assertEqual(rc, 2, out)
         self.assertEqual(self.crontab(), OTHER)  # no cron line next to the agent
+        # it cannot see that the cron line went, so launchd stays off: never both
+        self.assertEqual(os.listdir(self.loaded), [])
+        self.assertIn("launchd was not turned back on", out)
+
+    def test_undo_turns_launchd_back_on_only_when_cron_went_off(self):
+        self.crontab(OTHER)
+        self.on()
+        real = os.environ[ENV]
+        count = os.path.join(self.tmp.name, "crontab-writes")
+        flaky = os.path.join(self.tmp.name, "flaky-crontab")
+        with open(flaky, "w") as f:  # the first write goes in but reads back with one
+            f.write("#!/bin/sh\n"     # line more; every later write is refused
+                    f"if [ \"$1\" = - ]; then\n"
+                    f"  if [ -f {shlex.quote(count)} ]; then echo refused >&2; exit 1; fi\n"
+                    f"  : > {shlex.quote(count)}\n"
+                    f"elif [ \"$1\" = -l ] && [ -f {shlex.quote(count)} ]; then\n"
+                    f"  {shlex.quote(real)} -l; echo '# x'; exit 0\n"
+                    "fi\n"
+                    f"exec {shlex.quote(real)} \"$@\"\n")
+        os.chmod(flaky, stat.S_IRWXU)
+        os.environ[ENV] = flaky
+        rc, out = self.run_tool("schedule", "on", "--via", "cron", "--yes")
+        os.environ[ENV] = real
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Could not put everything back", out)
+        self.assertIn("launchd was not turned back on", out)
+        self.assertEqual(len(self.ours()), 1)  # cron could not be turned off again...
+        self.assertEqual(os.listdir(self.loaded), [])  # ...so launchd stays off
+
+    def test_undo_turns_cron_back_on_only_when_launchd_went_off(self):
+        self.tool.BOOTOUT_WAIT = 0.1
+        self.crontab(OTHER)
+        self.on("--via", "cron")
+        loaded = 'bootstrap) name=$(basename "$3" .plist)'
+        self.fake("launchctl", FAKE_LAUNCHCTL  # loads, but says it failed; never unloads
+                  .replace(": > {dir}/\"$name\" ;;", ": > {dir}/\"$name\"; exit 5 ;;")
+                  .replace('bootout) rm {dir}/"${{2##*/}}" ;;', "bootout) exit 5 ;;"))
+        self.assertIn(loaded, FAKE_LAUNCHCTL)
+        rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Could not put everything back", out)
+        self.assertIn("cron was not turned back on", out)
         self.assertEqual(os.listdir(self.loaded), ["io.github.dimabalony.disk-tool.watch"])
+        self.assertEqual(self.ours(), [])  # launchd could not be turned off: cron stays off
+        self.assertEqual(self.crontab(), OTHER)
 
     def test_a_switch_never_has_both_on_at_once(self):
         both = []

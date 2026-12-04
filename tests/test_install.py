@@ -77,7 +77,8 @@ class InstallTest(unittest.TestCase):
     def test_uninstall_stops_while_the_crontab_runs_it(self):
         script = os.path.join(self.dest, "install.sh")
         for line in ("0 10 * * * /x/bin/disk-tool watch >/dev/null 2>&1 # disk-tool schedule",
-                     "0 10 * * * ~/.local/share/disk-tool/bin/disk-tool watch"):
+                     "0 10 * * * ~/.local/share/disk-tool/bin/disk-tool watch",
+                     "  30\t2 * * 1 bin/disk-tool clean --apply >/dev/null"):
             self.table("MAILTO=\"\"\n" + line)
             result = self.run_sh(script, "--uninstall")
             self.assertEqual(result.returncode, 1, line)
@@ -89,7 +90,10 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("Could not read your crontab", result.stderr)
         self.assertTrue(os.path.isdir(self.dest))
-        self.table("# 0 10 * * * /x/bin/disk-tool watch\n*/5 * * * * /usr/local/bin/backup")
+        self.table("# 0 10 * * * /x/bin/disk-tool watch\n*/5 * * * * /usr/local/bin/backup\n"
+                   "0 2 * * * echo 'bin/disk-tool watch'\n"  # words in an argument only
+                   "0 3 * * * /x/bin/disk-tool watchers\n"
+                   "0 4 * * * /x/bin/disk-tool explain watch")
         result = self.run_sh(script, "--uninstall")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(os.path.exists(self.dest))

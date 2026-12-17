@@ -71,8 +71,8 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      and how much, counting only volumes no container uses (running or stopped) that Docker
      named itself (a 64-character id and Docker's own label saying nobody named it), made
      more than N days ago, and each under 100 MB.
-     Named volumes and anything of 100 MB or more are never touched, and neither is a
-     volume whose size or age docker cannot say. `--apply` checks each one again (still
+     This rule skips named volumes, anything of 100 MB or more and any volume whose
+     size or age docker cannot say. `--apply` checks each one again (still
      unused, still labelled, still under 100 MB, older than the rule's days now) and
      removes only the dry run's list with `docker volume rm`: never `prune`, never
      `--force`. It runs the `docker` command, so it works with whatever Docker that talks
@@ -80,6 +80,18 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      within a time limit, only this step is skipped and the rest of the clean goes on. The
      space is freed inside Docker's disk image; your Mac gets it back only when Docker
      shrinks the image, which may take a while.
+   - A test run that stops early can leave a database container behind. Even stopped,
+     it keeps its volume in use. Turn on `policy set docker-testcontainers clean` to
+     list containers that finished **more than 1 day ago** (change the wait with
+     `--older-than-days`). For a container that never started, the wait begins at
+     creation. This rule is off by default, even if you clean the whole `dev` kind.
+     It matches **any** container with the exact label `org.testcontainers=true`,
+     state `exited`, `dead` or `created` and restart policy `no`, regardless of image.
+     It runs only over a local Docker socket. If Docker is remote, missing, stopped
+     or slow, the rest of the clean goes on. The dry run shows ids without counting
+     their space. `--apply` checks each listed id again right before `docker rm -v`.
+     This deletes the container and its own anonymous volumes **of any size**, even
+     with `docker-volumes` off. Named volumes stay. Neither rule runs with `--path`.
 
 Folders macOS keeps private (Mail, Messages, some app data) show as *not measured*, never as
 empty. macOS may ask whether your terminal may open some of them; answer or ignore it. A
@@ -219,7 +231,8 @@ them and `private remove` undoes one. They live in `~/.config/disk-tool/private.
 - Run `docker system prune`, `docker volume prune` or anything with `--force`. With the
   `docker-volumes` rule on, it reads through the `docker` command (which talks to the Docker
   it is set up for, normally the one on this Mac) and removes only listed volumes with
-  `docker volume rm`.
+  `docker volume rm`. The separate `docker-testcontainers` rule uses `docker rm -v`
+  only for listed local test containers.
 - Run by itself unless you turn on `schedule`. Claude shows you the plan (`schedule on`)
   and runs the `--yes` form only after you say yes to that plan. Full Disk Access is
   always yours to give.

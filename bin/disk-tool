@@ -316,8 +316,13 @@ DOCKER_VOLUMES = E("docker-volumes", "dev", "(docker volumes)", "no",
                    "Unused Docker volumes nobody named (Docker gave them a 64-character id), "
                    "as test containers leave behind. Removed with `docker volume rm` when no "
                    "container uses them, they are older than the rule's days and each is "
-                   "under 100 MB. Named volumes and bigger ones are never touched.",
+                   "under 100 MB. This rule skips named volumes and bigger ones.",
                    opt_in=True, default_days=7)
+DOCKER_TESTCONTAINERS = E("docker-testcontainers", "dev", "(test containers)", "no",
+                          "Stopped local containers labelled org.testcontainers=true with "
+                          "restart policy no. Removed with their anonymous volumes by "
+                          "`docker rm -v` after more than one day by default.",
+                          opt_in=True, default_days=1)
 
 UNKNOWN = E("unknown", "unknown", "*", "no",
             "Not in the catalog. Look at it and decide yourself.")
@@ -325,7 +330,7 @@ PRIVATE = E("private", "private", "*", "no",
             "Private folder: only its total size is measured; nothing inside is listed.")
 
 ENTRIES = {e.id: e for e in CATALOG + [p.entry for p in PROJECT_FOLDERS]
-           + [WORKTREE, DOCKER_VOLUMES, UNKNOWN, PRIVATE]}
+           + [WORKTREE, DOCKER_VOLUMES, DOCKER_TESTCONTAINERS, UNKNOWN, PRIVATE]}
 
 _BY_KEY = {}
 for _e in CATALOG:
@@ -2297,8 +2302,10 @@ def rule_for(policy, entry, rel=None):
     return rule
 
 
-def _rule_text(rule):
+def _rule_text(rule, item_id=None):
     if rule["action"] == "clean":
+        if item_id == DOCKER_TESTCONTAINERS.id:
+            return f"clean when stopped over {_days_text(rule['older_than_days'])}"
         return f"clean when unused {rule['older_than_days']} days"
     return rule["action"]
 
@@ -2347,7 +2354,7 @@ def rel_id(home, rel):
 def _where(entry):
     """Where an entry's items are: a path under home, or (docker volumes) for what only
     the docker command reaches."""
-    return entry.pattern if entry is DOCKER_VOLUMES else "~/" + entry.pattern
+    return entry.pattern if entry in (DOCKER_VOLUMES, DOCKER_TESTCONTAINERS) else "~/" + entry.pattern
 
 
 def cmd_policy(args, home):
@@ -2398,7 +2405,7 @@ def cmd_policy(args, home):
         validate_policy(policy)
         _write_json(path, policy)
         note = " (the file did not exist, so it starts from the defaults)" if created else ""
-        print(f"{target}: {_rule_text(rule)}. Saved to {path}{note}.")
+        print(f"{target}: {_rule_text(rule, target)}. Saved to {path}{note}.")
         return 0
     # show
     policy = load_policy(home, required=False)
@@ -2421,7 +2428,7 @@ def cmd_policy(args, home):
     for item_id, rule in policy.get("items", {}).items():
         entry = ENTRIES.get(item_id)
         where = _where(entry) if entry else "(not in the catalog)"
-        print(f"  {item_id:<22} {_rule_text(rule):<28} {where}")
+        print(f"  {item_id:<22} {_rule_text(rule, item_id):<28} {where}")
     private = load_private(home)
     paths = {rel: rule for rel, rule in policy.get("paths", {}).items()
              if _inside(rel, private) in (None, rel)}
@@ -3731,7 +3738,7 @@ ENV_DOCKER = NAME.upper().replace("-", "_") + "_DOCKER"  # tests: a fake docker
 DOCKER_PLACES = ("/usr/local/bin/docker", "/opt/homebrew/bin/docker", "~/.docker/bin/docker")
 DOCKER_TIMEOUT = 60  # seconds one docker call may take
 DOCKER_SLOW_TIMEOUT = 300  # `system df -v` adds up every volume (half a minute for 1,300)
-DOCKER_MAX_BYTES = 100 * MB  # a volume this big or bigger is never removed
+DOCKER_MAX_BYTES = 100 * MB  # upper limit for the standalone volume rule
 DOCKER_MAX_TEXT = f"{DOCKER_MAX_BYTES // MB} MB"
 DOCKER_BATCH = 50  # names per `docker volume rm` and per `docker volume inspect`
 _DOCKER_ANONYMOUS = re.compile(r"[0-9a-f]{64}")  # the name Docker gives a volume nobody named
@@ -3961,7 +3968,7 @@ def _docker_left_text(left, days):
     count = sum(left[k][0] for k in ("named", "big", "new")) + left["unknown"]
     return (f"left alone {count:,} unused volume{'s' if count != 1 else ''}: "
             + ", ".join(parts) + ". Named volumes and volumes of "
-            f"{DOCKER_MAX_TEXT} or more are never removed")
+            f"{DOCKER_MAX_TEXT} or more are never removed by the volume rule")
 
 
 def _volumes_text(count):
@@ -3971,6 +3978,129 @@ def _volumes_text(count):
 DOCKER_IMAGE_NOTE = ("is freed inside Docker's disk image, not on the Mac yet: macOS gets it "
                      "back only when Docker shrinks its disk image, which may take a while; "
                      "the free space above does not show it")
+
+
+# ------------------------------------------------------------------- stopped test containers
+
+# Ask only for the fields we need. A full inspect includes the container's environment.
+_TEST_FIELDS = ('{"id":{{json .Id}},"label":{{json (index .Config.Labels "org.testcontainers")}},'
+                '"status":{{json .State.Status}},"running":{{json .State.Running}},'
+                '"paused":{{json .State.Paused}},"restarting":{{json .State.Restarting}},'
+                '"restart":{{json .HostConfig.RestartPolicy.Name}},"created":{{json .Created}},'
+                '"started":{{json .State.StartedAt}},"finished":{{json .State.FinishedAt}}}')
+_NEVER = "0001-01-01T00:00:00Z"  # Docker's zero time
+
+
+def _local_docker():
+    """Pin all calls to one local socket even if the active context changes."""
+    program = find_docker()
+    if not program:
+        raise _no_docker()
+    code, out, err = _docker(program, ["context", "inspect", "--format",
+                                       "{{.Endpoints.docker.Host}}"], DOCKER_TIMEOUT)
+    if code:
+        raise _docker_failed(err, code)
+    host = out.strip()
+    if (not host.startswith("unix:///") or "\n" in host
+            or (os.environ.get("DOCKER_HOST") and os.environ["DOCKER_HOST"] != host)):
+        raise DockerSkipped("only local Docker over a Unix socket is supported")
+
+    def call(args):
+        return _docker(program, ["--host", host] + args, DOCKER_TIMEOUT)
+
+    return call
+
+
+def _test_container_reason(row, days, now):
+    """Why it stays, or None if it can go."""
+    if row.get("label") != "true" or row.get("restart") != "no":
+        return "wrong label or restart policy"
+    if (row.get("status") not in ("exited", "dead", "created")
+            or any(row.get(k) is not False for k in ("running", "paused", "restarting"))):
+        return "not stopped"
+    when = row.get("finished")
+    if when == _NEVER and row.get("started") == _NEVER:
+        when = row.get("created")
+    match = _DOCKER_TIME.fullmatch(when) if isinstance(when, str) else None
+    if not match:
+        return "unknown age"
+    # Docker gives nanoseconds. Keep the fraction for the strict cutoff.
+    try:
+        stamp = datetime.datetime.strptime(match[1] + match[2], "%Y-%m-%dT%H:%M:%S%z")
+        seconds = stamp.timestamp() + float(when[match.end(1):match.start(2)] or 0)
+    except (ValueError, OverflowError, OSError):
+        return "unknown age"
+    if seconds <= 0:
+        return "unknown age"
+    if now - seconds <= days * 86400:
+        return f"stopped for {_days_text(days)} or less"
+    return None
+
+
+def _check_test_containers(call, ids, days):
+    code, out, err = call(["inspect", "--type", "container", "--format", _TEST_FIELDS] + ids)
+    if code and "No such container" not in err and "No such object" not in err:
+        raise _docker_failed(err, code)
+    reasons = dict.fromkeys(ids, "gone or unreadable")
+    for line in out.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            raise DockerSkipped("docker printed container details this tool cannot read")
+        if isinstance(row, dict) and row.get("id") in ids:
+            reasons[row["id"]] = _test_container_reason(row, days, _now())
+    return reasons
+
+
+def _container_ids(values):
+    return list(dict.fromkeys(v for v in values
+                              if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)))
+
+
+def docker_testcontainer_plan(days):
+    call = _local_docker()
+    code, out, err = call(["ps", "-aq", "--no-trunc", "--filter", "label=org.testcontainers=true"])
+    if code:
+        raise _docker_failed(err, code)
+    ids = _container_ids(out.splitlines())
+    checks = {}
+    for i in range(0, len(ids), DOCKER_BATCH):
+        checks.update(_check_test_containers(call, ids[i:i + DOCKER_BATCH], days))
+    return {"remove": [cid for cid, reason in checks.items() if reason is None],
+            "left_alone": collections.Counter(reason for reason in checks.values() if reason)}
+
+
+def docker_testcontainer_remove(ids, days):
+    call = _local_docker()
+    result = {"removed": 0, "changed": 0, "refused": 0, "skipped": None}
+    for i, cid in enumerate(ids):
+        try:
+            reason = _check_test_containers(call, [cid], days)[cid]
+        except DockerSkipped as exc:
+            result["skipped"] = f"{len(ids) - i} not tried because {exc}"
+            break
+        if reason:
+            result["changed"] += 1
+            continue
+        try:
+            code, out, _err = call(["rm", "-v", cid])
+        except DockerSkipped as exc:
+            result["skipped"] = (f"one may or may not be gone and {len(ids) - i - 1} "
+                                 f"were not tried because {exc}")
+            break
+        if not code and out.strip() == cid:
+            result["removed"] += 1
+        else:
+            result["refused"] += 1
+    return result
+
+
+def _days_text(days):
+    return f"{days} day{'s' if days != 1 else ''}"
+
+
+def _containers_text(count):
+    return f"{count:,} stopped test container{'s' if count != 1 else ''}"
 
 
 def cmd_clean(args, home):
@@ -3986,6 +4116,7 @@ def cmd_clean(args, home):
                               fresh=args.apply)
     plan_file = _plan_file(home, run_by())
     docker_rule = rule_for(policy, DOCKER_VOLUMES)
+    test_rule = rule_for(policy, DOCKER_TESTCONTAINERS)
     if not args.apply:
         docker = None
         if docker_rule["action"] == "clean" and not only:  # --path: only what you named
@@ -4001,8 +4132,18 @@ def cmd_clean(args, home):
                               for r in rows if r["remove"] and r["id"] == WORKTREE.id}}
         if docker and docker["remove"]:
             plan["docker_volumes"] = docker["remove"]  # exact names, and their sizes
+        containers = None
+        if test_rule["action"] == "clean" and not only:
+            days = test_rule["older_than_days"]
+            try:
+                containers = dict(docker_testcontainer_plan(days), older_than_days=days,
+                                  skipped=None)
+            except DockerSkipped as exc:
+                containers = {"remove": [], "older_than_days": days, "skipped": str(exc)}
+            if containers["remove"]:
+                plan["docker_testcontainers"] = containers["remove"]
         _write_json(plan_file, plan)
-        return _report_plan(args, scan, rows, recent, docker)
+        return _report_plan(args, scan, rows, recent, docker, containers)
     saved = _read_json(plan_file)
     if (not saved or saved.get("home") != home
             or _now() - saved.get("created_epoch", 0) > PLAN_MAX_AGE):
@@ -4064,8 +4205,20 @@ def cmd_clean(args, home):
                               days=docker_rule["older_than_days"], skipped=None)
             except DockerSkipped as exc:
                 docker = {"skipped": str(exc)}
+    planned = saved.get("docker_testcontainers")
+    ids = _container_ids(planned) if isinstance(planned, list) else []
+    containers = None
+    if ids:
+        if only or test_rule["action"] != "clean":
+            containers = {"skipped": "this run names paths or the rule is off"}
+        else:
+            try:
+                containers = docker_testcontainer_remove(ids, test_rule["older_than_days"])
+            except DockerSkipped as exc:
+                containers = {"skipped": str(exc)}
     os.unlink(plan_file)
     gone_volumes = (docker or {}).get("removed") or {}
+    gone_containers = (containers or {}).get("removed", 0)
     free_after = shutil.disk_usage(home).free
     in_trash = sum(r["bytes"] for r in done if r["done"] == "moved to the Trash")
     if args.json:
@@ -4074,10 +4227,11 @@ def cmd_clean(args, home):
                           removed_bytes=sum(gone_volumes.values()))
         print(json.dumps({"applied": True, "removed": done, "skipped": skipped,
                           "partly_removed": partly, "free_before": free_before, "free_after": free_after,
-                          "moved_to_trash_bytes": in_trash, "docker_volumes": docker},
+                          "moved_to_trash_bytes": in_trash, "docker_volumes": docker,
+                          "docker_testcontainers": containers},
                          indent=2, ensure_ascii=False))
         return 0
-    count = len(done) + (1 if gone_volumes else 0)
+    count = len(done) + bool(gone_volumes) + bool(gone_containers)
     if count:
         print(f"Removed {count} item{'s' if count != 1 else ''}:")
         for r in done:
@@ -4085,6 +4239,8 @@ def cmd_clean(args, home):
         if gone_volumes:
             print(f"  {'docker volume rm':<19} {fmt_bytes(sum(gone_volumes.values())):>9}  "
                   f"{_volumes_text(len(gone_volumes))}")
+        if gone_containers:
+            print(f"  {'docker rm -v':<19} {'unknown':>9}  {_containers_text(gone_containers)}")
     else:
         print("Removed nothing.")
     if skipped:
@@ -4101,6 +4257,12 @@ def cmd_clean(args, home):
         print(f"{fmt_bytes(in_trash)} is now in the Trash. Empty the Trash to get that space back.")
     if docker:
         _report_docker_apply(docker, gone_volumes)
+    if containers:
+        if containers.get("changed") or containers.get("refused"):
+            print(f"Test containers left alone: {containers['changed']} changed or gone, "
+                  f"{containers['refused']} refused by Docker.")
+        if containers["skipped"]:
+            print(f"Test containers: skipped, {containers['skipped']}.")
     return 0
 
 
@@ -4144,15 +4306,17 @@ def _why_text(r):
     return f"{text}; {r['comes_back']}"
 
 
-def _report_plan(args, scan, rows, recent, docker=None):
+def _report_plan(args, scan, rows, recent, docker=None, containers=None):
     keep = [r for r in rows if r["remove"]]
     left = [r for r in rows if not r["remove"]]
     total = sum(r["bytes"] for r in keep)
     volumes = docker["remove"] if docker else {}
+    ids = containers["remove"] if containers else []
     if args.json:
         print(json.dumps({"applied": False, "scan_from": scan["scanned_at"],
                           "remove": keep, "remove_bytes": total, "left_alone": left,
                           "used_recently": recent,
+                          "docker_testcontainers": containers,
                           "docker_volumes": None if docker is None else {
                               "older_than_days": docker["days"], "skipped": docker["skipped"],
                               "remove_count": len(volumes),
@@ -4163,16 +4327,24 @@ def _report_plan(args, scan, rows, recent, docker=None):
     print("Dry run: nothing is removed.")
     print(f"Based on the scan from {when(scan['scanned_at_epoch'])}.")
     print()
-    count = len(keep) + (1 if volumes else 0)
+    count = len(keep) + bool(volumes) + bool(ids)
     if count:
-        print(f"Would remove {count} item{'s' if count != 1 else ''}, "
-              f"{fmt_bytes(total + sum(volumes.values()))} in total:")
+        size = fmt_bytes(total + sum(volumes.values()))
+        amount = f"{size} in total"
+        if ids:
+            amount = (f"{size} plus " if keep or volumes else "") + "container space unmeasured"
+        print(f"Would remove {count} item{'s' if count != 1 else ''}, {amount}:")
         for r in keep:
             print(f"  {fmt_bytes(r['bytes']):>9}  {disp(r['rel'])}  ({_why_text(r)})")
         if volumes:
             print(f"  {fmt_bytes(sum(volumes.values())):>9}  {_volumes_text(len(volumes))}  "
                   f"(not used by any container, named by Docker itself, made over "
                   f"{docker['days']} days ago, each under {DOCKER_MAX_TEXT})")
+        if ids:
+            print(f"  {'unknown':>9}  {_containers_text(len(ids))} "
+                  f"(stopped over {_days_text(containers['older_than_days'])})")
+            for i in range(0, len(ids), 5):
+                print("             " + ", ".join(cid[:12] for cid in ids[i:i + 5]))
     else:
         print("Nothing to remove.")
     if left:
@@ -4189,6 +4361,14 @@ def _report_plan(args, scan, rows, recent, docker=None):
             print(f"Docker volumes: {_docker_left_text(docker['left'], docker['days'])}.")
         elif not volumes:
             print("Docker volumes: no unused ones.")
+    if containers:
+        if containers["skipped"]:
+            print(f"Test containers: skipped, {containers['skipped']}.")
+        elif containers["left_alone"]:
+            reasons = [f"{n} {why}" for why, n in containers["left_alone"].items()]
+            print("Test containers left alone: " + ", ".join(reasons) + ".")
+        elif not ids:
+            print("Test containers: none found.")
     if recent["count"]:
         print()
         print(f"{recent['count']} more item{'s' if recent['count'] != 1 else ''} "
@@ -4206,6 +4386,9 @@ def _report_plan(args, scan, rows, recent, docker=None):
             print("Docker volumes are removed with `docker volume rm` (never prune or force), "
                   "each checked again first; their space is freed inside Docker's disk "
                   "image, not on the Mac right away.")
+        if ids:
+            print("Each test container is checked again before `docker rm -v`. "
+                  "This deletes its anonymous volumes too. Named volumes stay.")
         if any(r.get("removed_with") for r in keep):
             print("Git worktrees are removed with `git worktree remove` instead, which "
                   "deletes them; their branches stay in the repository.")
@@ -5334,11 +5517,19 @@ What it does
            that Docker named itself (a 64-character id and Docker's label for it),
            older than the days and each under {docker_max}, and `--apply` removes those
            with `docker volume rm`, each checked again first (still unused, labelled,
-           under {docker_max}, older than the days now). Named volumes and anything of
-           {docker_max} or more are never touched. It uses the docker command, whatever
+           under {docker_max}, older than the days now). This rule skips named volumes
+           and anything of {docker_max} or more. It uses the docker command, whatever
            Docker it talks to; if docker is missing, not running or does not answer,
            only this step is skipped. The space is freed inside Docker's disk image;
            the Mac gets it back when Docker shrinks the image.
+           Stopped test containers are a separate opt-in. With
+           `{name} policy set docker-testcontainers clean`, clean lists local Docker
+           containers labelled exactly org.testcontainers=true, in state exited, dead
+           or created, with restart policy no. They must have finished more than 1 day
+           ago by default (created then if never started). Use --older-than-days to
+           change the wait. Apply checks each listed id again before `docker rm -v`.
+           This also removes its anonymous volumes of any size. Named volumes stay.
+           Remote, missing, stopped or slow Docker skips this step.
   private  Folders whose contents must never be named, such as an employer's code or
            client work: `{name} private add ~/Developer/Acme`. For each one the
            report shows only its path and total size. Nothing inside it is listed,
@@ -5392,8 +5583,8 @@ What it never does
     checks only read (`git status` does not even refresh the index); the one git
     command that changes anything is `git worktree remove`, for a listed worktree.
     It never removes Docker's disk image, and never runs `docker system prune`,
-    `docker volume prune` or anything with --force; the one docker command that
-    changes anything is `docker volume rm`, for listed volumes.
+    `docker volume prune` or anything with --force. Only `docker volume rm` for
+    listed volumes and `docker rm -v` for listed test containers change anything.
   - It never runs by itself: there is no background job unless you turn one on with
     `{name} schedule on --yes`.
 

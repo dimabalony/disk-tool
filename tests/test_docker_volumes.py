@@ -1,7 +1,7 @@
-"""The opt-in rule for unused, unnamed Docker volumes.
+"""The opt-in rule for unused, unnamed Docker volumes and the shared Docker fake.
 
 Every test talks to a fake `docker` (DISK_TOOL_DOCKER), never the real one. The fake keeps
-its volumes in a JSON file, logs every call, and can fail or hang on one command.
+its volumes and containers in a JSON file, logs every call, and can fail or hang.
 """
 
 import json
@@ -25,15 +25,40 @@ FAKE = textwrap.dedent('''\
     argv = sys.argv[1:]
     with open(STATE + ".calls", "a") as f:
         f.write(json.dumps(argv) + "\\n")
+    if argv[:2] == ["--host", "unix:///fake.sock"]:
+        argv = argv[2:]
     key = {{("volume", "ls"): "ls", ("system", "df"): "df", ("volume", "inspect"): "inspect",
-           ("volume", "rm"): "rm"}}.get(tuple(argv[:2]), "other")
+           ("volume", "rm"): "rm", ("context", "inspect"): "context",
+           ("rm", "-v"): "remove"}}.get(tuple(argv[:2]), argv[0])
     if key in state.get("hang", []):
         time.sleep(60)
     if key in state.get("fail", {{}}):
         sys.stderr.write(state["fail"][key] + "\\n")
         sys.exit(1)
     vols = state["volumes"]
-    if key == "ls":
+    containers = state.get("containers", {{}})
+    if key == "context":
+        print(state.get("host", "unix:///fake.sock"))
+    elif key == "ps":
+        # Include even stale matches to exercise the independent inspect checks.
+        for cid in containers:
+            print(cid)
+    elif argv[0] == "inspect":
+        for cid in argv[argv.index("--format") + 2:]:
+            if cid in containers:
+                print(json.dumps(containers[cid]))
+            else:
+                sys.stderr.write("Error: No such container: " + cid + "\\n")
+                sys.exit(1)
+    elif key == "remove":
+        cid, = argv[2:]
+        if cid in state.get("busy", []):
+            sys.exit(1)
+        del containers[cid]
+        with open(STATE, "w") as f:
+            json.dump(state, f)
+        print(cid)
+    elif key == "ls":
         dangling = "dangling=true" in argv
         for name, v in vols.items():
             if not dangling or not v.get("used"):
@@ -84,7 +109,7 @@ def anon(n):
     return f"{n:064x}"
 
 
-class DockerVolumesTest(HomeTestCase):
+class DockerTestCase(HomeTestCase):
     def setUp(self):
         super().setUp()
         self.shift_clock(40)  # files written now look 40 days old to the tool
@@ -97,6 +122,7 @@ class DockerVolumesTest(HomeTestCase):
         self.state = {"volumes": {}}
         self.save()
         os.environ["DISK_TOOL_DOCKER"] = self.fake  # HomeTestCase puts it back
+        self.addCleanup(self._restore_env, "DOCKER_HOST", os.environ.pop("DOCKER_HOST", None))
 
     # the fake's state
     def save(self):
@@ -130,15 +156,17 @@ class DockerVolumesTest(HomeTestCase):
         with open(os.path.join(self.home, ".local/state/disk-tool/clean-plan.json")) as f:
             return json.load(f)
 
+    def an_old_cache(self):
+        """A cache the default policy cleans, to see the rest of the clean go on."""
+        self.write("Library/Caches/com.example.old/blob", 300 * 1024)
+
+
+class DockerVolumesTest(DockerTestCase):
     def turn_on(self, *more):
         self.run_tool("policy", "init")
         rc, out = self.run_tool("policy", "set", "docker-volumes", "clean", *more)
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.run_tool("scan")[0], 0)
-
-    def an_old_cache(self):
-        """A cache the default policy cleans, to see the rest of the clean go on."""
-        self.write("Library/Caches/com.example.old/blob", 300 * 1024)
 
     # ------------------------------------------------------------------ the tests
 

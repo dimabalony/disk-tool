@@ -98,11 +98,20 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    Unused Docker volumes are off until the user turns them on: `disk-tool policy set
    docker-volumes clean` (7 days by default). Then the list has one line for them: volumes
    no container uses, named by Docker itself (a 64-character id), older than the days and
-   each under 100 MB; named volumes and anything of 100 MB or more are never touched. Say
+   each under 100 MB. This rule skips named volumes and anything of 100 MB or more. Say
    that their space is freed inside Docker's disk image, and the Mac gets it back only when
    Docker shrinks it. A "Docker volumes: skipped" line means docker was missing, not
    running or slow; the rest of the clean is not affected. Never run `docker` yourself to
    remove volumes.
+   Stopped test containers need a separate opt-in, `disk-tool policy set
+   docker-testcontainers clean`. Show the listed ids and explain that the rule covers
+   all local containers labelled exactly `org.testcontainers=true` with restart policy
+   `no` in state `exited`, `dead` or `created`. They must have finished more than a day
+   ago by default (use creation time if never started). The tool skips remote or
+   unavailable Docker. Explain before asking for approval that each listed id is
+   checked again before `docker rm -v`, which also deletes its anonymous volumes of
+   any size, even with the volume rule off. Named volumes stay. Container space is
+   outside the total. Never remove containers yourself.
 6. Run `disk-tool clean --apply` only after the user says yes to that list. A yes earlier in
    the conversation, or to a different list, does not count. Then report what was freed and
    that items in the Trash free their space when the Trash is emptied.

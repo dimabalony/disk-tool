@@ -127,12 +127,15 @@ crontab or a launchd file by hand:
 ```
 
 By default that is a daily `watch` at 10:00 (`--watch-at HH:MM`), from your crontab.
-`--clean weekly` adds a weekly clean (`--clean-day sun..sat`, `--clean-at HH:MM`; Sunday
-11:00 by default): a scan, then the dry run, then `clean --apply` of exactly that list, each
-only if the step before worked. It needs a saved policy. `schedule show` lists what is
-scheduled, `schedule off --yes` removes it. The plan ends with the command that does it,
-with `--yes --plan <id>`: that command does only the plan you saw, and if the schedule
-changed in between it changes nothing and shows the new plan.
+`--clean daily` adds a clean every day at 11:00 (`--clean-at HH:MM`), `--clean weekly` one a
+week (`--clean-day sun..sat`, Sunday by default). With `weekly` a thing can wait up to a week
+longer than its rule says. A scheduled clean is a scan, then the dry run, then
+`clean --apply` of exactly that list, each only if the step before worked. It needs a saved
+policy. Changing how often it cleans keeps the app described below and its access.
+
+`schedule show` lists what is scheduled, `schedule off --yes` removes it. The plan ends with
+the command that does it, with `--yes --plan <id>`: that command does only the plan you saw,
+and if the schedule changed in between it changes nothing and shows the new plan.
 
 Scheduled runs use the same rules and saved scans as the terminal you ran `schedule on` in.
 If `XDG_CONFIG_HOME` or `XDG_STATE_HOME` moves them, the crontab lines or the launchd
@@ -157,7 +160,7 @@ There are two ways to run it. Turning one on removes the other, so nothing runs 
   builds a small app, `~/Applications/Disk Tool.app`, and one or two launchd agents in
   `~/Library/LaunchAgents` that start it. The app is compiled on your Mac with `cc` (part of
   the Command Line Tools); its source is inside it, in `Contents/Resources/launcher.c`. It
-  can start only the watch and the weekly clean. A run missed while the Mac slept happens
+  can start only the watch and the clean. A run missed while the Mac slept happens
   when it wakes.
 
 ### How much the scheduled runs may see
@@ -219,7 +222,8 @@ earlier scan measured, `undecided` says how many, since what is in them is not l
 
 With `moved-to-trash` on, cleaning has two steps: a clean moves a thing to the Trash, and
 the first clean after 7 days there deletes it. Until then you can take it back out. After
-that it is gone. It needs a clean to run: by hand, or `schedule on --clean weekly`.
+that it is gone. It needs a clean to run: by hand,
+or `schedule on --clean daily`.
 
 The clean log is the only proof of what the tool moved. For each thing it holds the disk,
 the inode, when the thing was made and when it was moved, read from the thing itself. The
@@ -240,7 +244,7 @@ The older `trash` item is another rule: it covers everything in the Trash, by fi
 
 `clean --log` shows the last 10 cleans, newest last. Use `clean --log 25` for more
 or add `--json` for the plans and results. It only reads. Every `clean --apply`,
-including an existing weekly job after an update, records who started it, free space
+including an existing scheduled job after an update, records who started it, free space
 before and after, what went where, skips and failures. Items left alone are grouped
 by reason. Use `--json` for the full list. No schedule change is needed.
 “Did not finish” means the end was never recorded. A removal can finish just before
@@ -307,7 +311,7 @@ $T clean            # dry run: what the rules would remove
 $T clean --apply    # remove exactly that list
 $T clean --log      # what the last 10 cleans removed or left alone
 $T watch            # for a schedule: scan, log what changed, alert when space runs low
-$T schedule on      # the plan for a daily watch (--clean weekly adds a clean); --yes installs
+$T schedule on      # the plan for a daily watch (--clean daily adds a clean); --yes installs
 $T schedule check   # did the last scheduled run see everything?
 $T watch --log      # what changed on the disk, and when
 $T undecided        # what nothing decided yet, biggest first (--since 30d: only new)

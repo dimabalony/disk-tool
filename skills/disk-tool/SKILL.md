@@ -140,8 +140,10 @@ gone), and warns them before the disk is full.
 1. Run `disk-tool schedule on` (no `--yes`: it only prints the plan and changes nothing).
    The default is a daily `watch` at 10:00 (`--watch-at HH:MM` for another time), from their
    crontab, while the Mac is awake. If they also want cleaning on a schedule,
-   add `--clean weekly` (`--clean-day`, `--clean-at`): a scan, the dry run, then
-   `clean --apply` of that list, each only if the one before worked; it needs a saved policy.
+   add `--clean daily` (every day at 11:00, `--clean-at` for another time) or `--clean weekly`
+   (`--clean-day` too; things can then wait up to a week longer than their rule says): a scan,
+   the dry run, then `clean --apply` of that list, each only if the one before worked; it
+   needs a saved policy.
    `--via launchd` (new, being verified: say so) starts it through a small app of the
    tool's own instead; turning one on removes the other.
 2. Show them the plan: what runs when, the files it writes, and what it removes. Explain the

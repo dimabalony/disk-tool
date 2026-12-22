@@ -5220,19 +5220,23 @@ JOB_STEPS = {"watch": ("watch",), "clean": ("scan", "clean", "clean --apply")}
 
 def schedule_jobs(home, args):
     """The runs `schedule on` sets up: [(job, minute, hour, weekday or None, in words)]."""
+    if args.clean == "daily" and args.clean_day:
+        raise PolicyError("--clean daily runs every day, so it takes no --clean-day.")
     hour, minute = _clock(args.watch_at)
     jobs = [("watch", minute, hour, None,
              f"every day at {hour:02d}:{minute:02d}: `{NAME} watch` (scan, log what "
              "changed, alert when space runs low)")]
-    if args.clean == "weekly":
+    if args.clean != "off":
         if load_policy(home, required=False) is None:
             raise PolicyError("no policy is saved, so a scheduled clean would have no rules "
                               f"you agreed to; run `{NAME} policy init` first (see "
                               f"`{NAME} policy show`)")
         hour, minute = _clock(args.clean_at)
-        day = DAYS.index(args.clean_day)
+        day = (None if args.clean == "daily" else
+               DAYS.index(args.clean_day or SCHEDULE_CLEAN_DAY))
         jobs.append(("clean", minute, hour, day,
-                     f"every {DAY_NAMES[day]} at {hour:02d}:{minute:02d}: scan, then the "
+                     f"every {'day' if day is None else DAY_NAMES[day]} at "
+                     f"{hour:02d}:{minute:02d}: scan, then the "
                      "clean dry run, then `clean --apply` of exactly that list, each only "
                      "if the one before worked"))
     return jobs
@@ -5884,10 +5888,10 @@ def _schedule(args, home):
             if job in agents:
                 print(f"    launchctl bootout {_domain()}/{agent_label(job)} (if loaded)")
             print(f"    launchctl bootstrap {_domain()} {shlex.quote(path)}")
-    if turn_on and args.clean != "weekly":
+    if turn_on and args.clean == "off":
         had = "clean" in agents or any("clean --apply" in line for line, _ in ours)
         print("  no scheduled clean" + (" (removes the one there now)" if had
-                                        else " (`--clean weekly` adds one)"))
+                                        else " (`--clean daily` or `--clean weekly` adds one)"))
     for job in gone_agents:
         print(f"  removes: {agent_path(home, job)}")
         print(f"    launchctl bootout {_domain()}/{agent_label(job)} (if loaded)")
@@ -6284,8 +6288,9 @@ What it does
            gone. The program that runs it on a schedule needs Full Disk Access (see
            schedule), or the scheduled results cover less than a terminal scan.
   schedule `{name} schedule on` prints the plan: a daily watch at {watch_at} (--watch-at),
-           and with --clean weekly a weekly scan, dry run and clean --apply, each only if
-           the one before worked (needs a saved policy). Nothing changes until --yes.
+           and with --clean daily (every day at {clean_at}) or --clean weekly
+           (--clean-day) a scan, dry run and clean --apply, each only if the one before
+           worked (needs a saved policy). Nothing changes until --yes.
            --via cron (the default) writes lines marked "{tag}" into your
            crontab, replaces a line added by hand for this tool, and leaves the other lines
            alone. --via launchd (new, being verified) builds {app} in
@@ -6363,7 +6368,8 @@ def cmd_explain(args, home):
                          state=state_dir(home), changelog=change_log_path(home),
                          min_free=WATCH_MIN_FREE_GB, max_drop=WATCH_MAX_DROP_GB,
                          max_item=WATCH_MAX_ITEM_GROWTH_GB,
-                         watch_at=SCHEDULE_WATCH_AT, tag=SCHEDULE_TAG,
+                         watch_at=SCHEDULE_WATCH_AT, clean_at=SCHEDULE_CLEAN_AT,
+                         tag=SCHEDULE_TAG,
                          app=APP_NAME + ".app",
                          tool=tool_dir(), limit=_duration(DEFAULT_TIME_LIMIT),
                          stall=_duration(STALL_LIMIT),
@@ -6466,7 +6472,7 @@ def main(argv=None):
     p.add_argument("--json", action="store_true", help="print JSON (for agents)")
 
     p = sub.add_parser("schedule", parents=[common],
-                       help="run watch (and, if you ask, a weekly clean) on a schedule")
+                       help="run watch (and, if you ask, a clean) on a schedule")
     psub = p.add_subparsers(dest="schedule_cmd", metavar="show|on|off|check")
     psub.required = True
     psub.add_parser("show", parents=[common], help="what is scheduled now (reads only)")
@@ -6478,12 +6484,13 @@ def main(argv=None):
                         "can go to that app alone")
     q.add_argument("--watch-at", default=SCHEDULE_WATCH_AT, metavar="HH:MM",
                    help=f"time of the daily watch (default {SCHEDULE_WATCH_AT})")
-    q.add_argument("--clean", choices=("weekly", "off"), default="off",
-                   help="also scan and clean by your policy once a week (default off)")
-    q.add_argument("--clean-day", choices=DAYS, default=SCHEDULE_CLEAN_DAY,
+    q.add_argument("--clean", choices=("daily", "weekly", "off"), default="off",
+                   help="also scan and clean by your policy, every day or once a week "
+                        "(default off)")
+    q.add_argument("--clean-day", choices=DAYS,
                    help=f"day of the weekly clean (default {SCHEDULE_CLEAN_DAY})")
     q.add_argument("--clean-at", default=SCHEDULE_CLEAN_AT, metavar="HH:MM",
-                   help=f"time of the weekly clean (default {SCHEDULE_CLEAN_AT})")
+                   help=f"time of the clean (default {SCHEDULE_CLEAN_AT})")
     plan_help = ("with --yes: do it only if the plan is still the one shown with this id "
                  "(the plan prints it)")
     q.add_argument("--yes", action="store_true", help="really do it")

@@ -194,6 +194,42 @@ class CronTest(ScheduleCase):
         self.assertIn("no scheduled clean (removes the one there now)", out)
         self.assertIn("removes: " + clean, out)
 
+    def test_a_daily_clean(self):
+        self.crontab(OTHER)
+        self.run_tool("policy", "init")
+        self.run_tool("schedule", "on", "--clean", "weekly", "--yes")
+        weekly = self.ours()
+        rc, out = self.run_tool("schedule", "on", "--clean", "daily")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("every day at 11:00: scan, then the clean dry run", out)
+        self.assertNotIn("no scheduled clean", out)
+        rc, out = self.run_tool("schedule", "on", "--clean", "daily", "--yes")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("every day at 11:00: scan, clean dry run, clean --apply", out)
+        watch, clean = self.ours()  # the weekly line is replaced, not kept next to it
+        self.assertEqual(watch, weekly[0])
+        self.assertEqual(clean, weekly[1].replace("0 11 * * 0 ", "0 11 * * * ", 1))
+        self.assertEqual(self.crontab()[:len(OTHER)], OTHER)
+        rc, out = self.run_tool("schedule", "show")
+        self.assertIn("every day at 11:00: scan, clean dry run, clean --apply", out)
+        self.run_tool("schedule", "on", "--clean", "daily", "--clean-at", "23:05", "--yes")
+        self.assertTrue(self.ours()[1].startswith("5 23 * * * "))
+
+    def test_a_daily_clean_needs_a_policy_and_takes_no_day(self):
+        rc, out = self.run_tool("schedule", "on", "--clean", "daily", "--yes")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no policy is saved", out)
+        self.run_tool("policy", "init")
+        for via in ("cron", "launchd"):
+            for day in ("sat", "sun"):  # also the day that is the default for weekly
+                rc, out = self.run_tool("schedule", "on", "--via", via, "--clean", "daily",
+                                        "--clean-day", day, "--yes")
+                self.assertEqual(rc, 2, out)
+                self.assertEqual(out, "disk-tool: --clean daily runs every day, so it takes "
+                                      "no --clean-day.\n")
+        self.assertEqual(self.writes(), 0)
+        self.assertEqual(self.program_calls(), [])
+
     def test_off_removes_only_its_own_lines(self):
         self.crontab(OTHER)
         self.run_tool("schedule", "on", "--yes")
@@ -354,6 +390,42 @@ class LaunchdTest(ScheduleCase):
         self.assertIn("code == 0; i++", source)  # each only if the one before worked
         self.assertNotIn("execv", source)  # it must stay the responsible process
         self.assertEqual(self.tool._c_string('a"b\\\n'), '"a\\042b\\134\\012"')
+
+    def app_files(self):
+        """Every folder and file of the app: which one it is, when written, its bytes."""
+        found = {}
+        for root, dirs, files in os.walk(self.app):
+            for path in [root] + [os.path.join(root, name) for name in files]:
+                st = os.stat(path)
+                found[path] = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_mode,
+                               None if path == root else self.tool._read_bytes(path))
+        return found
+
+    def test_another_rhythm_of_the_clean_keeps_the_very_same_app(self):
+        self.run_tool("policy", "init")
+        self.on("--clean", "weekly")
+        app, watch = self.app_files(), self.plist("watch")
+        self.assertEqual(len(app), 7)  # 4 folders, 3 files
+        for more, at, words in (
+                (["daily"], {"Hour": 11, "Minute": 0}, "every day at 11:00"),
+                (["daily", "--clean-at", "12:30"], {"Hour": 12, "Minute": 30},
+                 "every day at 12:30"),
+                (["weekly"], {"Hour": 11, "Minute": 0, "Weekday": 0}, "every Sunday at 11:00")):
+            before = len(self.program_calls())
+            rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--clean", *more)
+            self.assertIn(f"keeps: {self.app} (unchanged, so its Full Disk Access stays)", out)
+            self.assertIn(words + ": scan, then the clean dry run", out)
+            out = self.on("--clean", *more)
+            self.assertNotIn("new build", out)
+            self.assertEqual(self.app_files(), app)
+            self.assertEqual(self.plist("clean")["StartCalendarInterval"], at)
+            self.assertEqual(self.plist("watch"), watch)
+            calls = self.program_calls()[before:]  # only the clean's agent, no cc or codesign
+            self.assertEqual([c.split()[:2] for c in calls],
+                             [["launchctl", "bootout"], ["launchctl", "bootstrap"]])
+            self.assertTrue(all("disk-tool.clean" in c for c in calls), calls)
+            rc, out = self.run_tool("schedule", "show")
+            self.assertIn(words + ": scan, clean dry run, clean --apply", out)
 
     def test_weekly_clean_needs_a_policy(self):
         rc, out = self.run_tool("schedule", "on", "--via", "launchd", "--clean", "weekly",

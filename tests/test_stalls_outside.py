@@ -3,7 +3,9 @@ of folders outside the home folder (against a fake root only)."""
 
 import json
 import os
+import sys
 import time
+from unittest.mock import patch
 
 from helpers import HomeTestCase
 
@@ -59,6 +61,33 @@ class StallBudgetTest(HomeTestCase):
         self.assertTrue(any(r["reason"] == "skipped-stall-budget" for r in rows), rows)
         self.assertLess(took, 3.5)
         self.assertFalse(result["complete"])
+
+    def helper(self, *lines):
+        """A stand-in for the Python the child processes run with."""
+        path = os.path.join(self.tmp.name, "python")
+        with open(path, "w") as f:
+            f.write("\n".join(("#!/bin/sh",) + lines) + "\n")
+        os.chmod(path, 0o755)
+        return patch.object(self.tool.sys, "executable", path)
+
+    def test_a_helper_slow_to_start_is_waited_for(self):
+        self.write("Library/Caches/com.example.app/blob")
+        with self.helper("sleep 1.5", f'exec "{sys.executable}" "$@"'):
+            result = self.tool.scan_home(self.home, 60, stall_limit=0.3)
+        self.assertTrue(result["complete"], result["incomplete_reason"])
+
+    def test_a_helper_that_never_starts_is_not_called_the_time_limit(self):
+        self.write("Library/Caches/com.example.app/blob")
+        self.tool.HELPER_START_LIMIT = 0.2
+        with self.helper("exec sleep 60"):
+            self.run_tool("scan")
+            result = self.tool.latest_scan(self.home)
+            found = self.tool.measure_many(self.home, [("Library", "Caches")], 60, 20)
+        self.assertFalse(result["complete"])
+        self.assertIn("helper process did not start", result["incomplete_reason"])
+        self.assertNotIn("time limit", result["incomplete_reason"])
+        self.assertIn("helper process did not start",
+                      self.tool._measure_reason(found["Library", "Caches"]))
 
 
 class ParallelWalkTest(HomeTestCase):

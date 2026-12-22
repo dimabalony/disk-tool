@@ -95,6 +95,22 @@ class HomeTestCase(unittest.TestCase):
                 os.utime(os.path.join(root, name), (t, t))
         os.utime(top, (t, t))
 
+    def close(self, path):
+        """Let nobody look at `path`, while the folder around it lists it as before."""
+        subprocess.run(["/bin/chmod", "+a", "everyone deny readattr", path], check=True)
+        self.addCleanup(subprocess.run, ["/bin/chmod", "-N", path])
+
+    def lsof(self, *folders, own=True, code=0):
+        """A fake lsof: this process and one more program per folder."""
+        path = os.path.join(self.tmp.name, "lsof")
+        lines = [f"p{n}\nfcwd\nn{folder}" for n, folder in enumerate(folders, 1)]
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\necho x >> \"$0.calls\"\n")
+            f.write("echo \"p$PPID\"; echo fcwd; echo n/\n" if own else "")
+            f.write("cat <<'EOF'\n" + "\n".join(lines) + f"\nEOF\nexit {code}\n")
+        os.chmod(path, 0o755)
+        self.tool.LSOF = path
+
     # running the tool in-process
     def run_tool(self, *argv):
         out, err = io.StringIO(), io.StringIO()

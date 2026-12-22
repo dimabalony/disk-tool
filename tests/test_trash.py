@@ -21,6 +21,7 @@ class TrashCase(HomeTestCase):
         super().setUp()
         self.log = Path(self.tool.state_dir(self.home), "cleans.jsonl")
         self.trash = Path(self.home, ".Trash")
+        self.lsof()
         self.ok("policy", "init")
         self.ok("policy", "set", "moved-to-trash", "clean")
 
@@ -105,6 +106,23 @@ class TrashRuleTest(TrashCase):
         self.move()
         self.clock(4)
         self.assertEqual(len(self.plan()["delete"]), 1)
+
+    def test_a_rule_for_one_thing_beats_the_general_one(self):
+        self.write("Library/Caches/com.example.other/blob", 200 * 1024)
+        self.move()
+        self.ok("scan")
+        thing = "~/.Trash/com.example.old"
+        self.ok("policy", "set", thing, "clean", "--older-than-days", "90")
+        self.assertEqual([r["rel"] for r in self.plan()["delete"]], [".Trash/com.example.other"])
+        self.ok("clean")
+        out = self.ok("clean", "--apply")
+        self.assertTrue((self.trash / "com.example.old").exists())
+        self.assertIn("the next from " + self.tool.when(time.time() + 90 * 86400)[:10], out)
+        self.ok("policy", "set", thing, "clean", "--older-than-days", "3")
+        self.clock(4)
+        self.ok("clean")
+        self.ok("clean", "--apply")
+        self.assertFalse((self.trash / "com.example.old").exists())
 
     def test_a_run_for_named_paths_deletes_nothing_from_the_trash(self):
         self.move()
@@ -266,6 +284,13 @@ class TrashProofTest(TrashCase):
             os.utime(self.trash / "com.example.old/sub/blob",
                      ns=(0, row["identity"]["changed"] + gap))
             self.assertEqual(len(self.plan()["delete"]), goes, gap)
+
+    def test_a_running_program_uses_it(self):
+        self.move()
+        self.lsof("/other" + str(self.trash / "com.example.old/sub/blob"))
+        self.assert_stays("a running program uses it")
+        self.lsof(own=False)
+        self.assert_stays("could not see which files running programs use")
 
     def test_a_hard_link_made_elsewhere_is_not_a_change(self):
         self.move()
@@ -453,7 +478,10 @@ class TrashApplyTest(TrashCase):
         def nested(path):
             with open(path / "sub/blob", "ab") as f:
                 f.write(b"a program still wrote here")
-        self.assertIn("something in it was written since", self.apply_with(nested, look=1))
+        out = self.apply_with(nested, look=1)
+        self.assertIn("something in it was written since", out)
+        self.assertIn("1 thing this tool may have moved to the Trash", out)
+        self.assertNotIn("the next from", out)  # no date for what the last look kept
         self.assertTrue((self.trash / "com.example.old/sub/blob").exists())
         shutil.rmtree(self.trash / "com.example.old")
         self.move()
@@ -464,6 +492,13 @@ class TrashApplyTest(TrashCase):
             os.utime(self.write(".Trash/com.example.old/letter.txt"), (0, 0))
         self.apply_with(another, look=1)
         self.assertTrue((self.trash / "com.example.old/letter.txt").exists())
+        shutil.rmtree(self.trash / "com.example.old")
+        self.move()
+        self.ok("clean")
+        self.tool.LOOK_MAX_AGE = -1
+        self.assertIn("a running program uses it",
+                      self.apply_with(lambda path: self.lsof(path / "sub/blob"), look=1))
+        self.assertTrue((self.trash / "com.example.old/sub/blob").exists())
 
     def test_the_rule_turned_off_between_list_and_apply(self):
         self.move()

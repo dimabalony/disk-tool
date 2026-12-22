@@ -3,6 +3,7 @@ on its own, and one a program uses, or with unsaved git work, stays."""
 
 import json
 import os
+import shutil
 import subprocess
 import unittest
 import uuid
@@ -26,17 +27,6 @@ class ChatScratchTest(HomeTestCase):
         rc, out = self.run_tool(*args)
         self.assertEqual(rc, 0, out)
         return out
-
-    def lsof(self, *folders, own=True, code=0):
-        """A fake lsof: this process and one more program per folder."""
-        path = os.path.join(self.tmp.name, "lsof")
-        lines = [f"p{n}\nfcwd\nn{folder}" for n, folder in enumerate(folders, 1)]
-        with open(path, "w") as f:
-            f.write("#!/bin/sh\necho x >> \"$0.calls\"\n")
-            f.write("echo \"p$PPID\"; echo fcwd; echo n/\n" if own else "")
-            f.write("cat <<'EOF'\n" + "\n".join(lines) + f"\nEOF\nexit {code}\n")
-        os.chmod(path, 0o755)
-        self.tool.LSOF = path
 
     def chat(self, name=IDLE, file="notes/report.txt"):
         self.write(f"{SCRATCH}/{name}/{file}", 100 * 1024)
@@ -205,6 +195,43 @@ class ChatScratchTest(HomeTestCase):
         self.assertIn("a running program uses it", self.apply_with(lambda: self.lsof(chat)))
         self.assertTrue(os.path.exists(chat))
 
+    def test_a_look_that_says_in_use_is_not_asked_again(self):
+        looks = iter([["/somewhere" + self.chat()[len(self.home):] + "/notes"]])
+        self.tool.LOOK_MAX_AGE = -1
+        with patch.object(self.tool, "files_in_use", lambda: next(looks, [])):
+            self.assertIn("a running program uses it", self.plan()[1].get(IDLE, "goes"))
+
+    def test_other_capitals_name_the_same_chat(self):
+        if not os.path.isdir(self.chat().upper()):
+            self.skipTest("the disk tells capitals apart")
+        self.chat(FRESH)
+        self.ok("scan")
+        self.ok("policy", "set", f"~/{SCRATCH}/{IDLE}".lower().replace("a", "A"), "keep")
+        remove, left = self.plan()
+        self.assertEqual(remove, {FRESH})
+        self.assertIn("your policy says keep", left[IDLE])
+        self.write("Library/Caches/com.example.old/blob", 100 * 1024)
+        self.ok("scan")
+        data = json.loads(self.ok("clean", "--json", "--path", "~/library/CACHES/com.Example.old"))
+        self.assertEqual([r["rel"] for r in data["remove"]], ["Library/Caches/com.example.old"])
+
+    def test_the_folder_around_the_chats_never_goes_as_a_whole(self):
+        chat = self.chat()
+        self.write("Library/Developer/Xcode/DerivedData/App/blob", 100 * 1024)
+        self.write("Library/Application Support/other/blob", 100 * 1024)
+        self.ok("scan")
+        self.ok("policy", "set", f"~/{SCRATCH}/{IDLE}", "keep")
+        for item in ("app-support", "library-other", "xcode-derived-data"):
+            self.ok("policy", "set", item, "clean", "--older-than-days", "1")
+        for named in ((), ("--path", os.path.dirname(SCRATCH), "--path", "Library/Developer")):
+            remove, left = self.plan(*named)
+            self.assertEqual(remove, set() if named else {"other", "App"})
+            self.assertIn("chat-scratch, which is only cleaned part by part", left["orca"])
+            self.assertIn("DerivedData, which is only cleaned part by part", left["Developer"])
+        self.ok("clean")
+        self.ok("clean", "--apply")
+        self.assertTrue(os.path.exists(chat + "/notes/report.txt"))
+
     def test_an_entry_that_cannot_be_looked_at_keeps_the_folder(self):
         chat = self.chat()
         os.chmod(chat + "/notes", 0o400)  # names can be listed, nothing more
@@ -307,15 +334,65 @@ class ChatScratchTest(HomeTestCase):
         self.ok("clean")
         self.assertIn("Removed 1 item", self.ok("clean", "--apply"))
 
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_a_worktree_elsewhere_keeps_its_repository(self):
+        folders = {}
+        for n, where in enumerate(("elsewhere", "same chat", "gone", "of a submodule")):
+            name = folders[where] = str(n) * 32
+            repo = self.clone(f"{name}/clone")
+            tree = (os.path.join(self.home, SCRATCH, name, "tree") if where == "same chat"
+                    else os.path.join(self.outside, f"tree {n}"))
+            if where == "of a submodule":
+                source = self.clone("../elsewhere/clone")
+                git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source,
+                    "sub")
+                git(repo, "commit", "-q", "-m", "with a submodule")
+                git(repo, "push", "-q", "origin", "main")
+                repo += "/sub"
+            git(repo, "worktree", "add", "-q", "--detach", tree)
+            if where == "gone":
+                shutil.rmtree(tree)
+        remove, left = self.plan()
+        self.assertEqual(remove, {folders["same chat"], folders["gone"]})
+        self.assertIn(f"git project ~/{SCRATCH}/{'0' * 32}/clone has a worktree outside this "
+                      "folder", left[folders["elsewhere"]])
+        self.assertIn("/sub has a worktree outside", left[folders["of a submodule"]])
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_git_is_asked_again_directly_before_the_move(self):
+        repo, chat = self.clone("../elsewhere/clone"), self.chat()
+        git(repo, "worktree", "add", "-q", "--detach", chat + "/work")
+        out = self.apply_with(lambda: git(chat + "/work", "commit", "-q", "--allow-empty",
+                                          "-m", "written outside the chat folder"))
+        self.assertIn("/work has commits on no branch", out)
+        self.assertTrue(os.path.exists(chat))
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_no_answer_from_git_is_not_called_unsaved_work(self):
+        self.clone(f"{IDLE}/clone")
+        ask = self.tool._git
+        for silent in ("log", "stash", "worktree"):
+            with patch.object(self.tool, "_git", lambda repo, *argv: None if argv[0] == silent
+                              else ask(repo, *argv)):
+                self.assertIn("could not be checked", self.plan()[1][IDLE], silent)
+
+    def test_one_closed_entry_keeps_only_itself(self):
+        self.close(self.chat())
+        self.chat(FRESH)
+        remove, left = self.plan()
+        self.assertEqual(remove, {FRESH})
+        self.assertIn("did not let the tool look at it", left[IDLE])
+
     def test_what_is_no_repository_does_not_count(self):
         self.write(f"{SCRATCH}/{'1' * 32}/some/copy/.git", 10)
         self.write(f"{SCRATCH}/{'2' * 32}/some/copy/.git/leftover", 10)
         self.write(f"{SCRATCH}/{'3' * 32}/some/copy/.git/objects/x", 10)  # maybe one, broken
         closed = self.write(f"{SCRATCH}/{'4' * 32}/some/copy/.git", 10)
         os.chmod(closed, 0)
+        os.symlink(self.outside, os.path.join(self.chat("5" * 32), ".git"))
         remove, left = self.plan()
         self.assertEqual(remove, {"1" * 32, "2" * 32})
-        for n in "34":
+        for n in "345":
             self.assertIn("could not be checked", left[n * 32])
 
     @unittest.skipUnless(HAS_GIT, "needs git")
@@ -362,7 +439,11 @@ class ChatScratchTest(HomeTestCase):
         with patch.dict(os.environ, seen), \
                 patch.object(self.tool.subprocess, "run") as run:
             self.tool._git_proc(clean, "status")
-        self.assertFalse(set(seen) & set(run.call_args.kwargs["env"]))
+        env = run.call_args.kwargs["env"]
+        self.assertFalse(set(seen) & set(env))
+        self.assertEqual((env["GIT_ALLOW_PROTOCOL"], env["GIT_NO_LAZY_FETCH"]), ("", "1"))
+        with patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}):
+            self.assertIsNone(self.tool._git(clean, "ls-remote", "file://" + clean))
 
     @unittest.skipUnless(HAS_GIT, "needs git")
     def test_a_new_file_shows_whatever_the_user_set(self):

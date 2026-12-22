@@ -172,8 +172,8 @@ class MeasuringTest(HomeTestCase):
         for rel in ("Library/Caches/com.example.listed", "Documents", "Work/Secret"):
             self.assertTrue(items[rel]["partial"], rel)
         rows = {r["rel"]: r for r in result["not_measured"]}
-        self.assertEqual(rows["Documents/deep/er/listed"],
-                         {"rel": "Documents/deep/er/listed", "reason": "permission",
+        self.assertEqual(rows["Documents/deep/er/listed/blob"],
+                         {"rel": "Documents/deep/er/listed/blob", "reason": "permission",
                           "part_of": "Documents"})
         self.assertTrue(result["projects"]["Developer/app"]["partial"])
         self.assertIsNone(self.tool.project_activity(self.home, "Developer/app", 60, 20, []))
@@ -181,6 +181,24 @@ class MeasuringTest(HomeTestCase):
         self.assertTrue(found["Documents", "deep"]["unreadable"])
         outside = self.tool.scan_outside(self.home, self.home, 60, 20)
         self.assertEqual([m["not_measured"] for m in outside["locations"]], [1])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_one_closed_entry_does_not_hide_the_rest(self):
+        for name in ("com.example.closed", "com.example.open"):
+            self.write(f"Library/Caches/{name}/blob", 200 * KB)
+        self.close(os.path.join(self.home, "Library/Caches/com.example.closed"))
+        self.close(self.write("Closed/blob"))
+        self.close(os.path.join(self.home, "Closed"))  # directly under home
+        self.shift_clock(40)
+        self.run_tool("policy", "init")
+        result, items = self.scan()
+        self.assertEqual({r["rel"] for r in result["not_measured"]},
+                         {"Closed", "Library/Caches/com.example.closed"})
+        self.assertTrue(items["Library/Caches"]["partial"])
+        self.run_tool("scan")
+        rc, out = self.run_tool("clean", "--json")
+        self.assertEqual([r["rel"] for r in json.loads(out)["remove"]],
+                         ["Library/Caches/com.example.open"])
 
     def test_time_limit_reports_incomplete(self):
         for i in range(50):

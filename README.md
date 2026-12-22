@@ -99,10 +99,12 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      changed for the days. It stays while a running program uses it (works in it, or has a
      file in it open), and when a git project in it has uncommitted, unpushed or stashed
      work. A repository with commits and no remote counts as unpushed, and so do commits on
-     no branch (detached HEAD) and a bare repository with any commit. Repositories below a
+     no branch (detached HEAD) and a bare repository with any commit. A repository with a
+     worktree outside the folder stays too, as that needs it there. Repositories below a
      `pytest-of-*` folder are left over from test runs and do not count, whatever is in
-     them. The check does not count commits that only the reflog or a tag still names, nor
-     files git ignores: those go with the folder. If the tool cannot see which files
+     them. The check does not count commits that only the reflog or a tag still names, own
+     commits in a submodule that was switched off (`git submodule deinit`), nor files git
+     ignores: those go with the folder. If the tool cannot see which files
      programs use, it leaves all chat folders. One that cannot be moved to the Trash stays
      too.
    - **What the tool moved to the Trash** takes up space until the Trash is emptied. With
@@ -237,12 +239,15 @@ tool compares them for the dry run, for `--apply`, and once more right before it
 These always stay, and the dry run says why for each one the log names:
 
 - anything you put in the Trash yourself, also under the same name, or took out and put back;
-- anything that changed or was written into since the move;
+- anything that changed or was written into since the move, or that a running program uses;
 - a link, a private folder, anything with another disk in it or that macOS kept closed (a
   scheduled run may need Full Disk Access to look into the Trash);
 - what a version before this one moved, or a clean that was stopped before it wrote it down;
 - everything, while the clean log is damaged or cannot be read. The next `clean --apply`
   with the rule on removes the damaged lines, and what only they named stays.
+
+A rule for one thing there comes first, with its own days:
+`policy set ~/.Trash/name clean --older-than-days 90`, or `keep`.
 
 The older `trash` item is another rule: it covers everything in the Trash, by file age.
 

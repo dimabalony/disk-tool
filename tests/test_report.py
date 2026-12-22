@@ -66,7 +66,7 @@ class ReportTest(HomeTestCase):
             self.assertFalse(items[rel]["partial"], rel)
         self.tool.LIST_MIN_BYTES = 0
         rc, out = self.run_tool("scan", "--time-limit", "3")
-        self.assertIn("Not reached before the time limit", out)
+        self.assertIn("Not reached before the scan ended", out)
         self.assertIn("~/Library/Mobile Documents (not started)", out)
         self.assertIn("at least", out)
 

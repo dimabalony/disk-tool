@@ -5,6 +5,7 @@ import io
 import json
 import os
 import stat
+from unittest.mock import patch
 
 from helpers import HomeTestCase
 
@@ -152,13 +153,19 @@ class PrivateTest(HomeTestCase):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
             json.dump({"folders": ["developer/acme"]}, f)
-        self.assert_no_secrets(self.run_tool("scan", "--json")[1], "the scan after")
-        self.assertIn("~/Developer/Acme", self.run_tool("private", "list")[1])
-        self.assertIn("~/Developer/Acme is private:", self.private_add("~/Developer/Acme"))
-        self.assertEqual(self.saved(), ["Developer/Acme"])
-        for name in ("latest.json", "previous.json"):  # what the scan before had named
-            with open(os.path.join(self.home, ".local/state/disk-tool", name)) as f:
-                self.assert_no_secrets(f.read(), name)
+        with patch.object(self.tool, "_as_on_disk", side_effect=AssertionError("looked")):
+            self.run_tool("scan")  # only `add` and `remove` look at the disk for it
+        for how, left in (("add", ["Developer/Acme"]), ("remove", [])):
+            with open(path, "w") as f:
+                json.dump({"folders": ["developer/acme"]}, f)
+            self.run_tool("scan")
+            rc, out = self.run_tool("private", how, "~/Developer/Acme")
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn("already", out)
+            self.assertEqual(self.saved(), left)
+            for name in ("latest.json", "previous.json"):  # what the scans had named
+                with open(os.path.join(self.home, ".local/state/disk-tool", name)) as f:
+                    self.assert_no_secrets(f.read(), name)
 
     def test_a_folder_inside_that_never_answers_names_only_the_private_folder(self):
         self.build()

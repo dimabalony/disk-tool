@@ -103,6 +103,8 @@ class WorktreeTest(HomeTestCase):
         self.assertEqual(rc, 0, out)
         applied = json.loads(out)
         self.assertEqual([r["rel"] for r in applied["removed"]], remove)
+        self.assertIn("git worktree remove: worktree ~/Developer/done",
+                      self.run_tool("clean", "--log")[1])
         self.assertEqual(applied["removed"][0]["done"], "git worktree remove")
         self.assertFalse(os.path.exists(done))
         listed = subprocess.run(["git", "-C", self.app, "worktree", "list"],
@@ -435,6 +437,9 @@ class WorktreeTest(HomeTestCase):
         self.assertIn("Removed nothing.", out)
         self.assertIn("Skipped:", out)
         self.assertIn("not planned for removal any more", out)
+        run, = json.loads(self.run_tool("clean", "--log", "1", "--json")[1])
+        self.assertEqual([(r["name"], r["kind"]) for r in run["results"]],
+                         [("~/Developer/done", "worktree"), ("~/Developer/gone", "worktree")])
 
     def test_relative_paths_worktree(self):
         self.run_tool("policy", "set", "git-worktree", "clean")

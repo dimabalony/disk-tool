@@ -2,6 +2,7 @@
 other lines. Every test uses fake programs (crontab, launchctl,
 codesign, cc) and temporary folders; the real ones are never run."""
 
+import hashlib
 import json
 import os
 import plistlib
@@ -10,6 +11,7 @@ import shutil
 import stat
 import threading
 import time
+from types import SimpleNamespace
 
 from helpers import TOOL, HomeTestCase
 
@@ -50,6 +52,23 @@ FAIL = """#!/bin/sh
 echo "no luck" >&2
 exit 1
 """
+
+
+class ScheduleBytesTest(HomeTestCase):
+    def test_updating_the_tool_keeps_existing_schedules_and_app(self):
+        # Fixed paths so only changes to the generated files affect the fingerprints.
+        t, home = self.tool, "/example/home"
+        t.__file__ = "/example/bin/disk-tool"
+        args = SimpleNamespace(home_given=False)
+        files = [t.launcher_source(home, args).encode(), plistlib.dumps(t.app_info())]
+        for job in (("watch", 0, 10, None), ("clean", 0, 11, 0)):
+            files.append(t.agent_plist(home, *job) + t.cron_line(home, args, [], *job).encode())
+        self.assertEqual([hashlib.sha256(data).hexdigest() for data in files], [
+            "d84298b83f868f419650db1ff828e98173f27a1292916e06440f17193d2c3ff0",
+            "a6222a289343acd91c98e8ce521fabc547b9a808a477ef7b88ee14771102532f",
+            "d72c9459a6beccf8d7218365c05b89a6bcbb48a4d1c1e2a57a8bc0ea9efe8403",
+            "4fb52c78b9516aa3c0e21407448d277d632e7f9fba8e0c874982ae93925b7807",
+        ])
 
 
 class ScheduleCase(HomeTestCase):

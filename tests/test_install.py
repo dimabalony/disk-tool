@@ -50,7 +50,9 @@ class InstallTest(unittest.TestCase):
 
         os.makedirs(os.path.join(self.home, ".config/disk-tool"))
         os.makedirs(os.path.join(self.home, ".local/state/disk-tool"))
+        open(os.path.join(self.home, ".local/state/disk-tool/cleans.jsonl"), "w").close()
         gone = self.run_sh(script, "--uninstall")
+        self.assertIn("cleans.jsonl", gone.stdout)
         self.assertEqual(gone.returncode, 0, gone.stderr)
         for path in (self.link, self.dest, os.path.join(self.home, ".config/disk-tool"),
                      os.path.join(self.home, ".local/state/disk-tool")):

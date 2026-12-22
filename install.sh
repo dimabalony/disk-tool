@@ -77,6 +77,9 @@ if [ "${1:-}" = "--uninstall" ]; then
   fi
   for dir in "$CONFIG" "$STATE"; do
     if [ -d "$dir" ]; then
+      if [ "$dir" = "$STATE" ] && [ -f "$dir/cleans.jsonl" ]; then
+        echo "removing the clean log $dir/cleans.jsonl"
+      fi
       rm -rf "$dir"
       echo "removed $dir"
     fi

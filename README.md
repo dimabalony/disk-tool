@@ -113,7 +113,8 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
 Folders macOS keeps private (Mail, Messages, some app data) show as *not measured*, never as
 empty. macOS may ask whether your terminal may open some of them; answer or ignore it. A
 folder macOS holds for more than 20 seconds is skipped, and a whole scan stops after 10
-minutes with what it has and names what it did not reach, so it never hangs.
+minutes (an hour when a schedule started it) with what it has and names what it did not
+reach, so it never hangs.
 
 Outside your home folder it only adds up sizes, read-only, of /Applications, /Library,
 /Users/Shared, /private/var, /opt and /usr/local, names other accounts on the Mac without

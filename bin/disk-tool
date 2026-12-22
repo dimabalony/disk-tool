@@ -40,6 +40,7 @@ ENV_HOME = NAME.upper().replace("-", "_") + "_HOME"  # measure another folder in
 
 MB = 1000 * 1000
 DEFAULT_TIME_LIMIT = 600  # seconds a scan may run before it reports what it has
+SCHEDULED_TIME_LIMIT = 3600  # the same for a run a schedule started: nobody waits for it
 STALL_LIMIT = 20  # seconds one folder may keep macOS silent before it is skipped
 SIBLING_STALL_LIMIT = 5  # the same, for folders next to one that already stalled
 STALLS_PER_PARENT = 3  # after this many stalls in one folder, skip the rest of it
@@ -6049,6 +6050,8 @@ def _schedule(args, home):
             if job in agents:
                 print(f"    launchctl bootout {_domain()}/{agent_label(job)} (if loaded)")
             print(f"    launchctl bootstrap {_domain()} {shlex.quote(path)}")
+    if turn_on:
+        print(f"  each step stops after {_duration(SCHEDULED_TIME_LIMIT)} at most")
     if turn_on and args.clean == "off":
         had = "clean" in agents or any("clean --apply" in line for line, _ in ours)
         print("  no scheduled clean" + (" (removes the one there now)" if had
@@ -6521,10 +6524,10 @@ Privacy prompts and time limits
   Access (System Settings > Privacy & Security).
 
 A scan takes a few minutes, prints which folder it is in every few seconds (never file
-names), and stops after {limit} at most, reporting what it measured and what it did
-not reach. The disk line splits the used space into your home folder, the folders
-outside it listed in the report, and the rest it could not measure (other accounts,
-system data your account may not read).
+names), and stops after {limit} at most ({scheduled} when a schedule started it),
+reporting what it measured and what it did not reach. The disk line splits the used
+space into your home folder, the folders outside it listed in the report, and the rest it
+could not measure (other accounts, system data your account may not read).
 """
 
 
@@ -6537,6 +6540,7 @@ def cmd_explain(args, home):
                          tag=SCHEDULE_TAG,
                          app=APP_NAME + ".app",
                          tool=tool_dir(), limit=_duration(DEFAULT_TIME_LIMIT),
+                         scheduled=_duration(SCHEDULED_TIME_LIMIT),
                          stall=_duration(STALL_LIMIT),
                          sibling=_duration(SIBLING_STALL_LIMIT),
                          budget=_duration(STALL_BUDGET), docker_max=DOCKER_MAX_TEXT))
@@ -6562,8 +6566,9 @@ def main(argv=None):
 
     p = sub.add_parser("scan", parents=[common], help="measure the home folder")
     p.add_argument("--json", action="store_true", help="print JSON (for agents)")
-    p.add_argument("--time-limit", type=float, default=DEFAULT_TIME_LIMIT, metavar="SECONDS",
-                   help=f"stop and report after this long (default {DEFAULT_TIME_LIMIT})")
+    p.add_argument("--time-limit", type=float, metavar="SECONDS",
+                   help=f"stop and report after this long (default {DEFAULT_TIME_LIMIT}; "
+                        f"{SCHEDULED_TIME_LIMIT} when a schedule started it)")
     p.add_argument("--stall-limit", type=float, default=STALL_LIMIT, metavar="SECONDS",
                    help="skip a folder macOS does not answer for this long (default "
                         f"{STALL_LIMIT}; a privacy prompt can hold a folder forever)")
@@ -6604,7 +6609,7 @@ def main(argv=None):
                    help="only this item from the last scan (repeatable), whatever its rule "
                         "except keep")
     p.add_argument("--json", action="store_true")
-    p.add_argument("--time-limit", type=float, default=DEFAULT_TIME_LIMIT, metavar="SECONDS")
+    p.add_argument("--time-limit", type=float, metavar="SECONDS")
     p.add_argument("--stall-limit", type=float, default=STALL_LIMIT, metavar="SECONDS",
                    help="skip a folder macOS does not answer for this long (default "
                         f"{STALL_LIMIT}; a privacy prompt can hold a folder forever)")
@@ -6624,8 +6629,9 @@ def main(argv=None):
                                       f"this (default {WATCH_MAX_ITEM_GROWTH_GB})")
     p.add_argument("--no-notify", action="store_true",
                    help="no macOS notification on an alert (the exit code is still 3)")
-    p.add_argument("--time-limit", type=float, default=DEFAULT_TIME_LIMIT, metavar="SECONDS",
-                   help=f"stop and report after this long (default {DEFAULT_TIME_LIMIT})")
+    p.add_argument("--time-limit", type=float, metavar="SECONDS",
+                   help=f"stop and report after this long (default {DEFAULT_TIME_LIMIT}; "
+                        f"{SCHEDULED_TIME_LIMIT} when a schedule started it)")
     p.add_argument("--stall-limit", type=float, default=STALL_LIMIT, metavar="SECONDS",
                    help="skip a folder macOS does not answer for this long (default "
                         f"{STALL_LIMIT}; a privacy prompt can hold a folder forever)")
@@ -6668,6 +6674,8 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     args.argv = list(argv) if argv is not None else None
+    if getattr(args, "time_limit", 0) is None:
+        args.time_limit = DEFAULT_TIME_LIMIT if run_by() == "terminal" else SCHEDULED_TIME_LIMIT
     home = resolve_home(args.home)
     handler = {"scan": cmd_scan, "explain": cmd_explain, "policy": cmd_policy,
                "clean": cmd_clean, "private": cmd_private, "watch": cmd_watch,

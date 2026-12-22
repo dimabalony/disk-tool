@@ -12,6 +12,7 @@ import stat
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from helpers import TOOL, HomeTestCase
 
@@ -145,6 +146,26 @@ class CronTest(ScheduleCase):
         self.assertIn("add /usr/sbin/cron", out)
         self.assertEqual(self.writes(), 0)
         self.assertEqual(self.crontab(), OTHER)
+
+    def test_a_scheduled_run_may_take_an_hour(self):
+        self.run_tool("policy", "init")
+        self.assertIn("each step stops after 60 min at most",
+                      self.run_tool("schedule", "on", "--clean", "daily")[1])
+        self.run_tool("scan")
+        limits = []
+
+        def stop(*args, **_more):
+            limits.append(next(a for a in args if type(a) in (int, float)))
+            raise self.tool.PolicyError("seen")
+        for by, limit in (("terminal", 600), ("cron", 3600), ("launchd", 3600)):
+            with patch.object(self.tool, "scan_home", stop), \
+                    patch.object(self.tool, "build_plan", stop), \
+                    patch.dict(os.environ, {"DISK_TOOL_RUN_BY": by}):
+                for args in (("scan",), ("watch",), ("clean",), ("clean", "--apply")):
+                    self.run_tool(*args)
+                    self.run_tool(*args, "--time-limit", "7")
+            self.assertEqual(limits, [limit, 7] * 4, by)
+            limits.clear()
 
     def test_on_yes_installs_keeps_other_lines_and_is_idempotent(self):
         self.crontab(OTHER)

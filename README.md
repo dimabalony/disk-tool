@@ -92,6 +92,10 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      their space. `--apply` checks each listed id again right before `docker rm -v`.
      This deletes the container and its own anonymous volumes **of any size**, even
      with `docker-volumes` off. Named volumes stay. Neither rule runs with `--path`.
+   - **What the tool moved to the Trash** takes up space until the Trash is emptied. With
+     `policy set moved-to-trash clean` a later clean **deletes it for good**, 7 days after
+     the move (`--older-than-days` changes that). The dry run lists these apart, under
+     "Would delete for good from the Trash". See [below](#the-second-step-deletes-for-good).
 
 Folders macOS keeps private (Mail, Messages, some app data) show as *not measured*, never as
 empty. macOS may ask whether your terminal may open some of them; answer or ignore it. A
@@ -203,6 +207,27 @@ item you keep still shows in a watch alert when it grows past the limit. The ale
 last line says how many items are undecided. When the last scan could not read folders an
 earlier scan measured, `undecided` says how many, since what is in them is not listed.
 
+## The second step deletes for good
+
+With `moved-to-trash` on, cleaning has two steps: a clean moves a thing to the Trash, and
+the first clean after 7 days there deletes it. Until then you can take it back out. After
+that it is gone. It needs a clean to run: by hand, or `schedule on --clean weekly`.
+
+The clean log is the only proof of what the tool moved. For each thing it holds the disk,
+the inode, when the thing was made and when it was moved, read from the thing itself. The
+tool compares them for the dry run, for `--apply`, and once more right before it deletes.
+These always stay, and the dry run says why for each one the log names:
+
+- anything you put in the Trash yourself, also under the same name, or took out and put back;
+- anything that changed or was written into since the move;
+- a link, a private folder, anything with another disk in it or that macOS kept closed (a
+  scheduled run may need Full Disk Access to look into the Trash);
+- what a version before this one moved, or a clean that was stopped before it wrote it down;
+- everything, while the clean log is damaged or cannot be read. The next `clean --apply`
+  with the rule on removes the damaged lines, and what only they named stays.
+
+The older `trash` item is another rule: it covers everything in the Trash, by file age.
+
 ## Clean history
 
 `clean --log` shows the last 10 cleans, newest last. Use `clean --log 25` for more
@@ -219,7 +244,8 @@ removed it. “Not known” means the tool could not confirm what happened.
 
 The state folder holds the scan history in `changes.jsonl` and the clean log in
 `~/.local/state/disk-tool/cleans.jsonl` (owner only, up to 200 runs or 5 MB).
-The newest run is always kept whole, even if it alone exceeds 5 MB.
+The newest run is always kept whole, even if it alone exceeds 5 MB. Of older runs it
+keeps what still waits in the Trash, so `moved-to-trash` can find it.
 The tool writes before cleaning and after each item or batch. If it cannot start
 the log, cleaning stops. On a full disk it warns and keeps the lines in memory,
 retrying as it goes. If space never returns those lines can be lost.
@@ -254,6 +280,8 @@ them and `private remove` undoes one. They live in `~/.config/disk-tool/private.
   it is set up for, normally the one on this Mac) and removes only listed volumes with
   `docker volume rm`. The separate `docker-testcontainers` rule uses `docker rm -v`
   only for listed local test containers.
+- Delete from the Trash what it did not put there, unless you turn on `trash` or name the
+  item.
 - Run by itself unless you turn on `schedule`. Claude shows you the plan (`schedule on`)
   and runs the `--yes` form only after you say yes to that plan. Full Disk Access is
   always yours to give.

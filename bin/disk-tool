@@ -9,6 +9,7 @@ Run `explain` for the plain-words version.
 import argparse
 import collections
 import contextlib
+import ctypes
 import datetime
 import errno
 import fcntl
@@ -24,11 +25,13 @@ import shutil
 import stat
 import selectors
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections import namedtuple
 
 NAME = "disk-tool"  # the product name lives here and only here
@@ -324,13 +327,21 @@ DOCKER_TESTCONTAINERS = E("docker-testcontainers", "dev", "(test containers)", "
                           "`docker rm -v` after more than one day by default.",
                           opt_in=True, default_days=1)
 
+# What this tool itself moved to the Trash, deleted for good some days after the move. Off
+# until the policy names it, never through its kind (see trash_plan).
+TRASHED = E("moved-to-trash", "temp", "(moved to the Trash by this tool)", "no",
+            "What this tool itself moved to the Trash, deleted for good once it has been there "
+            "for the rule's days. Only the very thing the clean log names: never what you put "
+            "in the Trash, and nothing that changed or was replaced since.",
+            opt_in=True, default_days=7)
+
 UNKNOWN = E("unknown", "unknown", "*", "no",
             "Not in the catalog. Look at it and decide yourself.")
 PRIVATE = E("private", "private", "*", "no",
             "Private folder: only its total size is measured; nothing inside is listed.")
 
 ENTRIES = {e.id: e for e in CATALOG + [p.entry for p in PROJECT_FOLDERS]
-           + [WORKTREE, DOCKER_VOLUMES, DOCKER_TESTCONTAINERS, UNKNOWN, PRIVATE]}
+           + [WORKTREE, DOCKER_VOLUMES, DOCKER_TESTCONTAINERS, TRASHED, UNKNOWN, PRIVATE]}
 
 _BY_KEY = {}
 for _e in CATALOG:
@@ -763,7 +774,7 @@ def walker_main(base):
     for line in sys.stdin:
         job = json.loads(line)
         lim, skip_slow, match = job.get("lim"), job.get("skip_slow", True), job.get("match")
-        prune = job.get("prune")
+        prune, written = job.get("prune"), job.get("written")
         describe = {tuple(r) for r in job.get("describe", ())}
         private = {tuple(r) for r in job.get("private", ())}
         for root in (tuple(r) for r in job["roots"]):
@@ -806,7 +817,8 @@ def walker_main(base):
                             except OSError:
                                 continue
                             size = st.st_blocks * 512
-                            newest = st.st_mtime if st.st_mtime > st.st_ctime else st.st_ctime
+                            newest = (st.st_mtime if written or st.st_mtime > st.st_ctime
+                                      else st.st_ctime)
                             if match and de.name == ".git":
                                 msg["g"] = 1
                                 if stat.S_ISREG(st.st_mode) and _is_worktree_link(de.path, st):
@@ -878,10 +890,11 @@ class _Walker:
         self.lim, self.skip_slow = None, True
         sel.register(self.fd, selectors.EVENT_READ, self)
 
-    def start(self, roots, lim, skip_slow, describe, match, private=(), prune=False):
+    def start(self, roots, lim, skip_slow, describe, match, private=(), prune=False,
+              written=False):
         job = {"roots": [list(r) for r in roots], "lim": lim, "skip_slow": skip_slow,
                "describe": [list(r) for r in roots if r in describe], "match": match,
-               "private": [list(r) for r in private], "prune": prune}
+               "private": [list(r) for r in private], "prune": prune, "written": written}
         data = (json.dumps(job) + "\n").encode()
         while data:
             data = data[os.write(self.proc.stdin.fileno(), data):]
@@ -899,9 +912,10 @@ class _Walker:
 
 def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_slow=True,
          match=False, first_lim=None, workers=None, on_no_answer=None, on_skipped=None,
-         on_progress=None, private=(), prune=False):
+         on_progress=None, private=(), prune=False, written=False):
     """Walk folders under `base` in child processes; never touch the file system here.
     prune: only subfolders on_listing returns are walked (children skip not_activity ones).
+    written: "newest" is the last write only, not a new hard link or other permissions.
 
     roots: {rel: ctx}. on_listing(rel, ctx, msg) returns {name: ctx} for subfolders.
     on_no_answer(rel, ctx, why, waited): a folder a child got stuck on ("no-answer") or
@@ -949,11 +963,12 @@ def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_
             batch = [rel]
             while normal and len(batch) < UNITS_PER_JOB and normal[0][1] == lim:
                 batch.append(normal.popleft()[0])
-            w.start(batch, lim, skip_slow, describe, match, private, prune)
+            w.start(batch, lim, skip_slow, describe, match, private, prune, written)
         if guarded and not any(w.busy for w in walkers):  # last, one at a time
             nxt = min(guarded, key=lambda unit: (_guarded(unit[0]), unit[0]))
             guarded.remove(nxt)
-            idle_walker().start([nxt[0]], None, skip_slow, describe, match, private, prune)
+            idle_walker().start([nxt[0]], None, skip_slow, describe, match, private, prune,
+                                written)
 
     def skip(parent, why, test):
         dropped = []
@@ -2306,6 +2321,8 @@ def _rule_text(rule, item_id=None):
     if rule["action"] == "clean":
         if item_id == DOCKER_TESTCONTAINERS.id:
             return f"clean when stopped over {_days_text(rule['older_than_days'])}"
+        if item_id == TRASHED.id:
+            return f"clean when in the Trash {_days_text(rule['older_than_days'])}"
         return f"clean when unused {rule['older_than_days']} days"
     return rule["action"]
 
@@ -2352,9 +2369,9 @@ def rel_id(home, rel):
 
 
 def _where(entry):
-    """Where an entry's items are: a path under home, or (docker volumes) for what only
-    the docker command reaches."""
-    return entry.pattern if entry in (DOCKER_VOLUMES, DOCKER_TESTCONTAINERS) else "~/" + entry.pattern
+    """Where an entry's items are: a path under home, or (docker volumes) for what no
+    path names."""
+    return entry.pattern if entry.pattern.startswith("(") else "~/" + entry.pattern
 
 
 def cmd_policy(args, home):
@@ -2826,10 +2843,11 @@ def unit_of(container, parents, rel):
     return None if unit in parents else container + unit
 
 
-def measure_many(home, rels, time_limit, stall_limit, units=None, private=()):
+def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), written=False):
     """Size, newest change and git folders of items, read by the child walker. For a
     container (units: {rel: unit parents}), also the same per unit, under "units".
-    private: folders ("a/b") only totalled, never listed; "private" marks what holds one."""
+    private: folders ("a/b") only totalled, never listed; "private" marks what holds one.
+    written: as for walk."""
     units = {r: {tuple(q.split("/")) if q else () for q in qs}
              for r, qs in (units or {}).items()}
     deadline = time.monotonic() + time_limit
@@ -2908,7 +2926,8 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=()):
                                    max(0.0, deadline - time.monotonic()), stall_limit,
                                    describe=True, skip_slow=False, on_no_answer=on_no_answer,
                                    on_skipped=on_skipped,
-                                   private={tuple(f.split("/")) for f in private})
+                                   private={tuple(f.split("/")) for f in private},
+                                   written=written)
         if timed_out:
             for r in batch + todo:
                 res[r]["timeout"] = True
@@ -3714,21 +3733,59 @@ def _delete(path):
         os.unlink(path)
 
 
+def _volume_id(path):
+    """The UUID of the volume `path` is on, or None. (st_dev is no proof: macOS may number
+    the disks differently after a restart.)"""
+    attributes = struct.pack("=HHIIIII", 5, 0, 0, 0x80040000, 0, 0, 0)  # ATTR_VOL_UUID
+    buf = ctypes.create_string_buffer(20)  # a length, then the UUID
+    try:
+        failed = ctypes.CDLL(None).getattrlist(os.fsencode(path), attributes, buf,
+                                               ctypes.c_size_t(20), ctypes.c_ulong(1))
+    except (OSError, AttributeError):
+        return None
+    return None if failed or buf.raw[4:] == bytes(16) else str(uuid.UUID(bytes=buf.raw[4:]))
+
+
+def thing_identity(path):
+    """What tells the thing at `path` from every other, read from the thing itself, or None:
+    its volume, its inode, when it was made, and "changed" (ctime), which moves on whenever
+    it is renamed, moved, or something is added to or removed from it."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    volume = _volume_id(path)
+    return volume and {"volume": volume, "inode": st.st_ino, "born": st.st_birthtime,
+                       "changed": st.st_ctime_ns}
+
+
+def _same_thing(a, b):
+    return all(a[k] == b[k] for k in ("volume", "inode", "born"))
+
+
 def remove_item(home, path, rel, record):
-    """Move to the Trash when possible, otherwise delete. Returns what happened."""
+    """Move to the Trash when possible, otherwise delete. Returns what happened. record gets
+    where it is in the Trash and, when that is certain, its identity there."""
     reason = check_path(home, path)
     if reason:
         return None, reason
     if rel.split("/")[0] != ".Trash":
         trash = os.path.join(home, ".Trash")
+        before = thing_identity(path)
         try:
             os.makedirs(trash, mode=0o700, exist_ok=True)
             dest = _trash_dest(trash, os.path.basename(path))
             os.rename(path, dest)
-            record["trash"] = disp(os.path.relpath(dest, home))
-            return "moved to the Trash", None
         except OSError:
             pass
+        else:
+            record["trash"] = disp(os.path.relpath(dest, home))
+            moved = thing_identity(dest)
+            # a disk that does not note the move could not show a later one either
+            if before and moved and _same_thing(before, moved) and (
+                    moved["changed"] > before["changed"]):
+                record["identity"] = moved
+            return "moved to the Trash", None
     try:
         _delete(path)
     except OSError as exc:
@@ -4232,15 +4289,24 @@ class CleanLog:
                 print("Disk still full. The clean log may be incomplete.", file=sys.stderr)
 
 
+def _valid_identity(i):
+    return (isinstance(i, dict) and isinstance(i.get("volume"), str)
+            and isinstance(i.get("born"), float) and isinstance(i.get("inode"), int)
+            and isinstance(i.get("changed"), int) and 0 < i["changed"] < 2**63)
+
+
 def _valid_item(row):
     size = row.get("bytes")
     return (isinstance(row.get("name"), str) and isinstance(row.get("kind"), str)
             and (size is None or isinstance(size, int) and 0 <= size < 2**64)
+            and ("identity" not in row or _valid_identity(row["identity"]))
             and all(isinstance(row.get(k, ""), str) for k in
-                    ("status", "container", "container_name", "image", "trash")))
+                    ("status", "container", "container_name", "image", "trash", "was", "moved")))
 
 
-def _clean_events(path):
+def _clean_events(path, damaged=None):
+    """{run id: its events}. damaged: a list that gets the damaged lines, instead of a
+    message for each."""
     runs = {}
     if not os.path.exists(path):
         return runs
@@ -4266,40 +4332,59 @@ def _clean_events(path):
                 else:
                     raise ValueError
             except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
-                print("Skipped a damaged line in the clean log.", file=sys.stderr)
+                if damaged is None:
+                    print("Skipped a damaged line in the clean log.", file=sys.stderr)
+                else:
+                    damaged.append(line)
     return runs
 
 
 def _hide_paths(items, folders):
     for r in items:
-        if r["kind"] in ("path", "worktree", "private folder"):
+        if r["kind"] in ("path", "worktree", "private folder", "trash item"):
             rel = r["name"][2:]
-            folder = _inside(rel, folders)
+            folder = _inside(rel, folders) or _inside(r.get("was", "~/")[2:], folders)
             if folder and (r["kind"] != "private folder" or rel != folder):
                 continue
         if "trash" in r and _inside(r["trash"][2:], folders):
             del r["trash"]
+            r.pop("identity", None)
         if any(disp(f) + "/" in r.get("status", "") for f in folders):
             r["status"] = "skipped (private folder)"
         yield r
 
 
-def trim_clean_log(home, folder=None):
+def _only_waiting(home, events):
+    """An old run cut down to what may still wait in the Trash; [] when nothing does."""
+    left = []
+    for e in events[1:]:
+        items = [r for r in e["items"] if r.get("identity") and r.get("trash")
+                 and trash_problem(home, r["trash"], r) not in (GONE, REPLACED)]
+        if items or e["event"] == "end":
+            left.append(dict(e, items=items))
+    return [dict(events[0], items=[])] + left if any(e["items"] for e in left) else []
+
+
+def trim_clean_log(home, folder=None, repair=False):
+    """Keep the newest runs whole, up to the limits, and of the older ones what still waits
+    in the Trash. folder: hide what was in it. repair: drop damaged lines, and say so."""
     path = clean_log_path(home)
     if not os.path.exists(path):
         return
-    runs = _clean_events(path)
-    if not folder and len(runs) <= CLEAN_LOG_RUNS and os.stat(path).st_size <= CLEAN_LOG_BYTES:
+    damaged = [] if repair else None
+    runs = _clean_events(path, damaged)
+    if not (folder or damaged or len(runs) > CLEAN_LOG_RUNS
+            or os.stat(path).st_size > CLEAN_LOG_BYTES):
         return
     kept, size = [], 0
-    for events in reversed(list(runs.values())[-CLEAN_LOG_RUNS:]):
+    for n, events in enumerate(reversed(list(runs.values()))):
         if folder:
             for e in events:
                 e["items"] = list(_hide_paths(e["items"], [folder]))
         data = b"".join(map(_clean_line, events))
         size += len(data)
-        if kept and size > CLEAN_LOG_BYTES:  # always keep the newest run whole
-            break
+        if n and (n >= CLEAN_LOG_RUNS or size > CLEAN_LOG_BYTES):  # the newest stays whole
+            data = b"".join(map(_clean_line, _only_waiting(home, events)))
         kept.append(data)
     with tempfile.NamedTemporaryFile(dir=state_dir(home), delete=False) as tmp:
         try:
@@ -4310,6 +4395,10 @@ def trim_clean_log(home, folder=None):
         finally:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp.name)
+    if damaged:
+        print(f"Removed {len(damaged)} damaged line{'s' if len(damaged) != 1 else ''} from the "
+              "clean log. What only they named stays in the Trash until you empty it.",
+              file=sys.stderr)
 
 
 def _clean_log_lines(run):
@@ -4329,7 +4418,8 @@ def _clean_log_lines(run):
         # Keep failures and uncertain outcomes next to the individual names.
         uncertain = status in ("planned, result not known", "not known", "removal not known",
                                "docker did not confirm removal", "could not remove it")
-        if (kind in ("path", "worktree", "volume", "container") and not r.get("removed")
+        if (kind in ("path", "worktree", "volume", "container", "trash item")
+                and not r.get("removed")
                 and not uncertain and not status.startswith("git worktree remove")):
             reason = status.removeprefix("dry run: ").removeprefix("skipped, ")
             left[reason].append(r.get("bytes"))
@@ -4337,6 +4427,8 @@ def _clean_log_lines(run):
         if status == "docker did not confirm removal":
             status = "removal not confirmed by Docker"
         dest = " -> " + r["trash"] if r.get("trash") else ""
+        if "was" in r:
+            dest = f", was {r['was']}, moved to the Trash {r.get('moved', 'some time ago')}"
         detail = (f" {r['container_name']} ({r.get('image', 'unknown')})"
                   if "container_name" in r else "")
         prefix = "" if kind == "private folder" else status + ": "
@@ -4380,6 +4472,217 @@ def show_clean_log(args, home):
     return 0
 
 
+# ----------------------------------------------------------------------------- the Trash again
+# The rule `moved-to-trash` (off until the policy names it) deletes for good what a clean
+# moved to the Trash some days ago. The clean log is the only proof, and it must name the very
+# thing that is there now; a name alone proves nothing. Any doubt leaves the thing there.
+
+GONE, REPLACED = "already gone", "another thing with this name is there now"
+NOT_SHOWN = "macOS did not let the tool look at it"
+
+
+class TrashSkipped(Exception):
+    """Why the rule can do nothing this time, in a few words."""
+
+
+def trashed_things(home, private):
+    """{"~/.Trash/name": row}: what the clean log says a clean moved there, the latest per
+    place. A log that is damaged anywhere proves nothing at all."""
+    damaged, things = [], {}
+    try:
+        runs = _clean_events(clean_log_path(home), damaged)
+    except (OSError, PolicyError):
+        raise TrashSkipped("the clean log cannot be read, so nothing proves what the tool moved")
+    if damaged:
+        raise TrashSkipped("the clean log has a damaged line, so it proves nothing this time; "
+                           "the next `clean --apply` with this rule on repairs it")
+    for events in runs.values():
+        planned, *results = [list(_hide_paths(e["items"], private)) for e in events]
+        open_ends = {r["name"]: r for r in planned if r["kind"] == "path"}
+        for r in (r for items in results for r in items if r["kind"] == "path"):
+            open_ends.pop(r["name"], None)
+            if r.get("trash"):
+                things[r["trash"]] = r
+        for name, r in open_ends.items():  # a killed clean: moved or not, nobody knows
+            if not name.startswith("~/.Trash/"):
+                things.setdefault("~/.Trash/" + os.path.basename(name), dict(r, open_end=True))
+    return things
+
+
+def trash_problem(home, place, thing, private=()):
+    """Why what is at `place` ("~/.Trash/name") is not, for certain, the thing this row of
+    the clean log says the tool moved there, or must stay anyway. None when it may go."""
+    parts = place.split("/")
+    if parts[:2] != ["~", ".Trash"] or len(parts) != 3 or parts[2] in ("", ".", ".."):
+        return "it is not directly in the Trash"
+    path = os.path.join(home, ".Trash", parts[2])
+    try:
+        reason = check_path(home, path)
+    except OSError:
+        reason = NOT_SHOWN
+    if reason:
+        return reason
+    if thing.get("open_end"):
+        return "a clean stopped before it recorded whether it moved this"
+    known, now = thing.get("identity"), thing_identity(path)
+    if not known:
+        return f"an older version of {NAME} moved it, or the move could not be proven"
+    if now is None:
+        return NOT_SHOWN
+    if not _same_thing(now, known):
+        return REPLACED
+    if now["changed"] != known["changed"]:
+        return "it changed, or was taken out and put back, since the tool moved it"
+    return (_private_problem(home, path, private, "it")
+            or _private_problem(home, os.path.join(home, thing["name"][2:]), private,
+                                "where it came from"))
+
+
+def trash_state(home, private):
+    """(rows proven to wait in the Trash, rows that stay there with the reason)."""
+    waiting, stays = [], []
+    for place, thing in sorted(trashed_things(home, private).items()):
+        reason = trash_problem(home, place, thing, private)
+        if reason == GONE:
+            continue
+        row = {"rel": place[2:], "name": thing["name"], "bytes": thing.get("bytes") or 0}
+        if reason:
+            stays.append(dict(row, reason=reason))
+        else:
+            waiting.append(dict(row, identity=thing["identity"],
+                                moved=thing["identity"]["changed"] / 1e9))
+    return waiting, stays
+
+
+def trash_plan(home, days, policy, private, others, time_limit, stall_limit):
+    """What the rule would delete for good now, and what stays with the reason. others:
+    what this clean removes from the Trash through another rule."""
+    try:
+        waiting, stays = trash_state(home, private)
+    except TrashSkipped as exc:
+        return {"older_than_days": days, "skipped": str(exc), "delete": [], "left_alone": []}
+    paths, due = policy.get("paths") or {}, []
+    for row in waiting:
+        there, origin = (paths.get(r, {}).get("action") for r in (row["rel"], row["name"][2:]))
+        if there in ("keep", "ask") or origin == "keep":
+            stays.append(dict(row, reason=f"your policy says {there or origin}"))
+        elif row["rel"] not in others and days_since(row["moved"]) >= days:
+            due.append(row)
+    measured = measure_many(home, [tuple(r["rel"].split("/")) for r in due], time_limit,
+                            stall_limit, private=private, written=True)
+    delete = []
+    for row in due:
+        m = measured[tuple(row["rel"].split("/"))]
+        reason = _measure_reason(m)
+        if reason is None and m["unreadable"]:
+            reason = "could not look inside all of it"
+        elif reason is None and m["mount"]:
+            reason = "another disk is mounted inside it"
+        elif reason is None and m["newest"] > row["moved"] + 0.001:  # floats: not to the ns
+            reason = "something in it was written since the tool moved it"
+        if reason is None:
+            delete.append(dict(row, bytes=m["bytes"]))
+        elif reason != GONE:
+            stays.append(dict(row, reason=reason))
+    return {"older_than_days": days, "skipped": None, "delete": delete, "left_alone": stays}
+
+
+def planned_trash(saved):
+    """The dry run's list of what to delete for good, without anything malformed."""
+    rows = saved.get("trash")
+    return [r for r in (rows if isinstance(rows, list) else ()) if isinstance(r, dict)
+            and isinstance(r.get("rel"), str) and isinstance(r.get("name"), str)
+            and isinstance(r.get("bytes"), int) and isinstance(r.get("moved"), float)
+            and _valid_identity(r.get("identity"))]
+
+
+def _trash_item(row, **more):
+    """A row of the clean log for something deleted from the Trash."""
+    return dict(kind="trash item", name=disp(row["rel"]), bytes=row["bytes"], was=row["name"],
+                moved=iso(row["moved"]), **more)
+
+
+def delete_from_trash(home, planned, plan, private, log):
+    """Delete for good what the dry run listed and `plan`, made again just now, still
+    allows. Each thing's identity is read once more directly before."""
+    now = {r["rel"]: r for r in plan["delete"]}
+    left = {r["rel"]: r["reason"] for r in plan["left_alone"]}
+    done, skipped = [], []
+    for row in planned:
+        fresh = now.get(row["rel"])
+        if fresh is None:
+            reason = plan["skipped"] or left.get(row["rel"], GONE + ", or not due any more")
+        elif fresh["identity"] != row["identity"]:
+            reason = "it is not the thing the dry run listed"
+        else:
+            reason = trash_problem(home, disp(row["rel"]), fresh, private)
+        if reason is None:
+            try:
+                _delete(os.path.join(home, *row["rel"].split("/")))
+            except OSError as exc:
+                reason = f"could not remove it: {exc.strerror or exc}"
+        item = _trash_item(row, status=reason.split(":", 1)[0] if reason else
+                           "deleted for good", removed=reason is None)
+        log.write("result", list(_hide_paths([item], private)))
+        if reason:
+            skipped.append(dict(row, reason=reason))
+        else:
+            done.append(row)
+    return done, skipped
+
+
+def _things(rows):
+    return f"{len(rows):,} thing{'s' if len(rows) != 1 else ''}"
+
+
+def _report_trash_plan(plan):
+    """The dry run's part about the Trash."""
+    days = _days_text(plan["older_than_days"])
+    if plan["skipped"]:
+        print(f"Trash: nothing is deleted from it, {plan['skipped']}.")
+    if plan["delete"]:
+        print(f"Would delete for good from the Trash {_things(plan['delete'])}, "
+              f"{fmt_bytes(sum(r['bytes'] for r in plan['delete']))}, that this tool moved "
+              f"there {days} ago or earlier:")
+        for r in plan["delete"]:
+            print(f"  {fmt_bytes(r['bytes']):>9}  {disp(r['rel'])}  (was {r['name']}, moved "
+                  f"{when(r['moved'])})")
+    if plan["left_alone"]:
+        print("Stays in the Trash until you empty it:")
+        for r in plan["left_alone"]:
+            print(f"  {disp(r['rel'])}: {r['reason']}")
+
+
+def _report_waiting(home, private, days, in_trash, plan):
+    """After a clean: what waits in the Trash and when it goes. days: None with the rule off.
+    plan: this run's trash_plan, which looked inside each thing that was due."""
+    try:
+        waiting, stays = trash_state(home, private)
+    except TrashSkipped:
+        waiting, stays = [], []  # only this clean's own numbers are known
+    held = {r["rel"] for r in plan["left_alone"]} if plan else ()
+    stays += [r for r in waiting if r["rel"] in held]
+    waiting = [r for r in waiting if r["rel"] not in held]
+    if stays and days is not None:
+        print(f"{_things(stays)} this tool may have moved to the Trash "
+              f"({fmt_bytes(sum(r['bytes'] for r in stays))}) will not be deleted by it; "
+              f"`{NAME} clean` says why. Empty the Trash to get that space back.")
+    total = max(in_trash, sum(r["bytes"] for r in waiting))
+    if not total:
+        return
+    text = f"{fmt_bytes(total)} that this tool moved waits in the Trash"
+    if in_trash and in_trash != total:
+        text += f" ({fmt_bytes(in_trash)} of it from this clean)"
+    if days is None or not waiting:
+        print(f"{text} and takes up space until you empty the Trash."
+              + (f" (`{NAME} policy set {TRASHED.id} clean` lets later cleans delete it.)"
+                 if days is None else ""))
+        return
+    first = when(min(r["moved"] for r in waiting) + days * 86400)[:10]
+    print(f"{text}. A clean deletes each thing for good after {_days_text(days)} there, the "
+          f"next from {first}. To have the space now, empty the Trash.")
+
+
 def _docker_problem(message):
     # Docker errors may include socket paths or arbitrary output from the daemon.
     for why in ("docker was not found", "Docker is not running", "docker did not answer",
@@ -4414,6 +4717,14 @@ def cmd_clean(args, home):
     plan_file = _plan_file(home, by)
     docker_rule = rule_for(policy, DOCKER_VOLUMES)
     test_rule = rule_for(policy, DOCKER_TESTCONTAINERS)
+    trash_rule = rule_for(policy, TRASHED)
+    trash_days = trash_rule["older_than_days"] if trash_rule["action"] == "clean" else None
+    private = sorted(set(load_private(home)) | set(scan.get("private", [])))
+    trash = None
+    if trash_days is not None and not only:
+        trash = trash_plan(home, trash_days, policy, private,
+                           {r["rel"] for r in rows if r["remove"]}, args.time_limit,
+                           args.stall_limit)
     if not args.apply:
         notes, docker = [], None
         if docker_rule["action"] == "clean" and not only:  # --path: only what you named
@@ -4442,10 +4753,12 @@ def cmd_clean(args, home):
         for kind, rule in (("volumes", docker), ("test containers", containers)):
             if rule and rule["skipped"]:
                 notes.append(dict(kind=kind, name="Docker", status=_docker_problem(rule["skipped"])))
+        if trash and trash["delete"]:
+            plan["trash"] = trash["delete"]
         if notes:
             plan["notes"] = notes
         _write_json(plan_file, plan)
-        return _report_plan(args, scan, rows, recent, docker, containers)
+        return _report_plan(args, scan, rows, recent, docker, containers, trash)
     saved = _read_json(plan_file)
     if (not saved or saved.get("home") != home
             or _now() - saved.get("created_epoch", 0) > PLAN_MAX_AGE):
@@ -4455,7 +4768,6 @@ def cmd_clean(args, home):
     shown = set(saved.get("remove", []))
     approved = saved.get("worktrees")
     approved = approved if isinstance(approved, dict) else {}
-    private = sorted(set(load_private(home)) | set(scan.get("private", [])))
     free_before = shutil.disk_usage(home).free
     volumes = saved.get("docker_volumes")
     volumes = ({n: b for n, b in volumes.items() if isinstance(n, str) and isinstance(b, int)}
@@ -4467,8 +4779,10 @@ def cmd_clean(args, home):
                  bytes=sizes.get(rel)) for rel in sorted(shown)]
     volume_plan = [dict(kind="volume", name=n, bytes=b) for n, b in volumes.items()]
     container_plan = [dict(kind="container", name=n) for n in ids]
+    trash_planned = planned_trash(saved)
     log = CleanLog(home)
-    log.write("start", list(_hide_paths(plan, private)) + volume_plan + container_plan,
+    log.write("start", list(_hide_paths(plan + [_trash_item(r) for r in trash_planned], private))
+              + volume_plan + container_plan,
               started=iso(_now()), by=by, free_before=free_before)
     left = [dict(kind=r["kind"], name=r["name"], status="dry run: " + r["status"],
                  bytes=r.get("bytes")) for r in saved.get("notes", [])
@@ -4492,6 +4806,11 @@ def cmd_clean(args, home):
                     name=disp(row["rel"]), bytes=row["bytes"], status=how or reason,
                     removed=bool(how), **(extra or {}))
         log.write("result", list(_hide_paths([item], private)))
+
+    # The Trash first: on a full disk that makes room for the rest, and for the log.
+    off = {"skipped": "this run names paths (--path) or the rule is off", "delete": [],
+           "left_alone": []}
+    deleted, not_deleted = delete_from_trash(home, trash_planned, trash or off, private, log)
 
     done, skipped, partly = [], [], []
     for row in rows:
@@ -4568,7 +4887,7 @@ def cmd_clean(args, home):
     free_after = shutil.disk_usage(home).free
     log.write("end", free_after=free_after)
     try:
-        trim_clean_log(home)
+        trim_clean_log(home, repair=trash is not None)
     except OSError as exc:
         print(f"Could not trim the clean log: {exc.strerror}", file=sys.stderr)
     in_trash = sum(r["bytes"] for r in done if r["done"] == "moved to the Trash")
@@ -4579,7 +4898,10 @@ def cmd_clean(args, home):
         print(json.dumps({"applied": True, "removed": done, "skipped": skipped,
                           "partly_removed": partly, "free_before": free_before, "free_after": free_after,
                           "moved_to_trash_bytes": in_trash, "docker_volumes": docker,
-                          "docker_testcontainers": containers},
+                          "docker_testcontainers": containers,
+                          "trash": trash and {"skipped": trash["skipped"], "deleted": deleted,
+                                              "not_deleted": not_deleted,
+                                              "left_alone": trash["left_alone"]}},
                          indent=2, ensure_ascii=False))
         return 0
     count = len(done) + bool(gone_volumes) + bool(gone_containers)
@@ -4592,8 +4914,12 @@ def cmd_clean(args, home):
                   f"{_volumes_text(len(gone_volumes))}")
         if gone_containers:
             print(f"  {'docker rm -v':<19} {'unknown':>9}  {_containers_text(gone_containers)}")
-    else:
+    elif not deleted:
         print("Removed nothing.")
+    if deleted:
+        print(f"Deleted for good from the Trash: {_things(deleted)}, "
+              f"{fmt_bytes(sum(r['bytes'] for r in deleted))}.")
+    skipped += not_deleted
     if skipped:
         print("Skipped:")
         for r in skipped:
@@ -4602,10 +4928,9 @@ def cmd_clean(args, home):
         print("Partly removed (look at these yourself; git may have deleted some of it):")
         for r in partly:
             print(f"  {disp(r['rel'])}: {r['reason']}")
-    print(f"Free space: {fmt_bytes(free_before)} -> {fmt_bytes(free_after)} "
-          f"({fmt_bytes(free_after - free_before, sign=True)}).")
-    if in_trash:
-        print(f"{fmt_bytes(in_trash)} is now in the Trash. Empty the Trash to get that space back.")
+    print(f"Free space now: {fmt_bytes(free_after)} (before: {fmt_bytes(free_before)}, "
+          f"{fmt_bytes(free_after - free_before, sign=True)}).")
+    _report_waiting(home, private, trash_days, in_trash, trash)
     if docker:
         _report_docker_apply(docker, gone_volumes)
     if containers:
@@ -4657,7 +4982,7 @@ def _why_text(r):
     return f"{text}; {r['comes_back']}"
 
 
-def _report_plan(args, scan, rows, recent, docker=None, containers=None):
+def _report_plan(args, scan, rows, recent, docker=None, containers=None, trash=None):
     keep = [r for r in rows if r["remove"]]
     left = [r for r in rows if not r["remove"]]
     total = sum(r["bytes"] for r in keep)
@@ -4668,6 +4993,7 @@ def _report_plan(args, scan, rows, recent, docker=None, containers=None):
                           "remove": keep, "remove_bytes": total, "left_alone": left,
                           "used_recently": recent,
                           "docker_testcontainers": containers,
+                          "trash": trash,
                           "docker_volumes": None if docker is None else {
                               "older_than_days": docker["days"], "skipped": docker["skipped"],
                               "remove_count": len(volumes),
@@ -4697,7 +5023,12 @@ def _report_plan(args, scan, rows, recent, docker=None, containers=None):
             for i in range(0, len(ids), 5):
                 print("             " + ", ".join(cid[:12] for cid in ids[i:i + 5]))
     else:
-        print("Nothing to remove.")
+        print("Nothing to remove." if not (trash and trash["delete"]) else
+              "Nothing else to remove.")
+    if trash and (trash["delete"] or trash["left_alone"] or trash["skipped"]):
+        print()
+        _report_trash_plan(trash)
+        count += len(trash["delete"])
     if left:
         print()
         print("Left alone:")
@@ -4733,6 +5064,9 @@ def _report_plan(args, scan, rows, recent, docker=None, containers=None):
         print(f"To remove exactly the {count} above: {NAME} clean{extra} --apply")
         if keep:
             print("Items go to the Trash (items already in the Trash are deleted).")
+        if trash and trash["delete"]:
+            print("What is deleted for good from the Trash does not come back. Each thing is "
+                  "checked once more first.")
         if volumes:
             print("Docker volumes are removed with `docker volume rm` (never prune or force), "
                   "each checked again first; their space is freed inside Docker's disk "
@@ -5881,6 +6215,10 @@ What it does
            change the wait. Apply checks each listed id again before `docker rm -v`.
            This also removes its anonymous volumes of any size. Named volumes stay.
            Remote, missing, stopped or slow Docker skips this step.
+           What this tool moved to the Trash: with `{name} policy set moved-to-trash clean`
+           a clean deletes it for good 7 days after the move (unless you say). Only the
+           very thing the clean log names, checked by its identity on the disk, never by
+           name alone. What you put in the Trash, and what changed since, stays.
   private  Folders whose contents must never be named, such as an employer's code or
            client work: `{name} private add ~/Developer/Acme`. For each one the
            report shows only its path and total size. Nothing inside it is listed,
@@ -5951,8 +6289,8 @@ How cleaning works
   2. `{name} clean --apply` removes only that list, checking each item again first and
      skipping anything that changed (also a project used since, a Kotlin version a
      catalog names now, a worktree's git state); what it cannot check again stays.
-     Items go to the Trash when possible: empty the Trash to get the space back. Items
-     already in the Trash are deleted.
+     Items go to the Trash when possible: empty the Trash to get the space back, or turn
+     on moved-to-trash (above). Items already in the Trash are deleted.
 
 Privacy prompts and time limits
   macOS may ask whether your terminal may access Documents, Desktop or other apps' data.

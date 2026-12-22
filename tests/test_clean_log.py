@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -205,6 +206,7 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
         self.plan_cache()
         self.ok("clean", "--apply")
         first = self.events()[0]["run_id"]
+        shutil.rmtree(Path(self.home, ".Trash"))  # what waits there is kept (test_trash)
         self.tool.CLEAN_LOG_BYTES = 1
         self.plan_cache()
         self.ok("clean", "--apply")

@@ -1,0 +1,508 @@
+"""The opt-in rule that deletes for good what the tool itself moved to the Trash: only the
+very thing the clean log names, and never anything else that happens to be there."""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+from helpers import HomeTestCase
+
+OLD = "Library/Caches/com.example.old"
+
+
+class TrashCase(HomeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.log = Path(self.tool.state_dir(self.home), "cleans.jsonl")
+        self.trash = Path(self.home, ".Trash")
+        self.ok("policy", "init")
+        self.ok("policy", "set", "moved-to-trash", "clean")
+
+    def ok(self, *args):
+        rc, out = self.run_tool(*args)
+        self.assertEqual(rc, 0, out)
+        return out
+
+    def clock(self, days):
+        """Days since now, which is also when the moves of these tests really happen."""
+        self.tool._now = lambda: time.time() + days * 86400
+
+    def move(self, rel=OLD):
+        """An old cache the tool cleans now: moved to the Trash and recorded."""
+        self.write(rel + "/sub/blob", 200 * 1024)
+        self.clock(40)
+        self.ok("scan")
+        self.ok("clean")
+        self.ok("clean", "--apply")
+        self.assertTrue((self.trash / os.path.basename(rel) / "sub/blob").exists())
+        self.clock(8)
+
+    def plan(self):
+        return json.loads(self.ok("clean", "--json"))["trash"]
+
+    def assert_stays(self, reason, name="com.example.old"):
+        """The dry run names the thing with this reason, and --apply leaves it."""
+        plan = self.plan()
+        self.assertEqual(plan["delete"], [])
+        self.assertIn(reason, {r["rel"]: r["reason"] for r in plan["left_alone"]}
+                      .get(".Trash/" + name, "not listed"))
+        self.assertIn(reason, self.ok("clean"))
+        self.ok("clean", "--apply")
+        self.assertTrue(os.path.lexists(self.trash / name))
+
+    def events(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def edit_log(self, change):
+        events = self.events()
+        for e in events:
+            for r in e["items"]:
+                change(r)
+        self.log.write_text("".join(json.dumps(e) + "\n" for e in events))
+
+
+class TrashRuleTest(TrashCase):
+    def test_deleted_for_good_after_the_days_and_not_before(self):
+        self.move()
+        self.clock(6)
+        self.assertEqual(self.plan()["delete"], [])
+        self.assertNotIn("for good from the Trash", self.ok("clean"))
+        self.clock(8)
+        out = self.ok("clean")
+        self.assertIn("Would delete for good from the Trash 1 thing", out)
+        self.assertIn("~/.Trash/com.example.old  (was ~/" + OLD, out)
+        self.assertTrue((self.trash / "com.example.old").exists())
+        out = self.ok("clean", "--apply")
+        self.assertIn("Deleted for good from the Trash: 1 thing", out)
+        self.assertFalse((self.trash / "com.example.old").exists())
+        run = json.loads(self.ok("clean", "--log", "--json"))[-1]
+        row, = [r for r in run["results"] if r["kind"] == "trash item"]
+        self.assertEqual((row["name"], row["was"], row["status"], row["removed"]),
+                         ("~/.Trash/com.example.old", "~/" + OLD, "deleted for good", True))
+        self.assertTrue(row["moved"].startswith("20"))
+        self.assertIn("deleted for good: trash item ~/.Trash/com.example.old",
+                      self.ok("clean", "--log"))
+        self.assertEqual(self.plan()["left_alone"], [])
+
+    def test_off_until_the_policy_names_it(self):
+        self.ok("policy", "init", "--force")
+        self.ok("policy", "set", "temp", "clean")
+        self.move()
+        self.clock(20)
+        self.assertIsNone(self.plan())
+        self.ok("clean", "--apply")
+        self.assertTrue((self.trash / "com.example.old").exists())
+
+    def test_the_days_can_be_changed(self):
+        self.assertIn("7 days", self.ok("policy", "set", "moved-to-trash", "clean"))
+        self.ok("policy", "set", "moved-to-trash", "clean", "--older-than-days", "3")
+        self.move()
+        self.clock(4)
+        self.assertEqual(len(self.plan()["delete"]), 1)
+
+    def test_a_run_for_named_paths_deletes_nothing_from_the_trash(self):
+        self.move()
+        self.ok("clean")
+        self.ok("scan")
+        out = self.ok("clean", "--path", ".Trash/com.example.old", "--json")
+        self.assertIsNone(json.loads(out)["trash"])
+
+    def test_only_what_the_dry_run_listed(self):
+        self.move()
+        self.clock(6)
+        self.ok("clean")
+        self.clock(6.9)
+        self.tool._now = lambda: time.time() + 7.5 * 86400  # due since the dry run
+        with patch.object(self.tool, "PLAN_MAX_AGE", 10 * 86400):
+            self.ok("clean", "--apply")
+        self.assertTrue((self.trash / "com.example.old").exists())
+
+    def test_keep_rules_hold(self):
+        self.move()
+        self.ok("scan")
+        self.ok("policy", "set", "~/.Trash/com.example.old", "keep")
+        self.assert_stays("your policy says keep")
+
+    def test_what_the_trash_row_removes_is_not_listed_twice(self):
+        self.move()
+        self.ok("scan")
+        self.ok("policy", "set", "trash", "clean", "--older-than-days", "1")
+        data = json.loads(self.ok("clean", "--json"))
+        self.assertEqual([r["rel"] for r in data["remove"]], [".Trash/com.example.old"])
+        self.assertEqual(data["trash"]["delete"], [])
+        self.assertIn("Removed 1 item", self.ok("clean", "--apply"))
+
+    def test_report_says_what_waits_and_until_when(self):
+        self.write(OLD + "/blob", 200 * 1000)
+        self.clock(40)
+        self.ok("scan")
+        self.ok("clean")
+        out = self.ok("clean", "--apply")
+        self.assertIn("Free space now:", out)
+        self.assertIn("waits in the Trash", out)
+        day = self.tool.when(time.time() + 7 * 86400)[:10]
+        self.assertIn(f"after 7 days there, the next from {day}", out)
+        self.ok("policy", "set", "moved-to-trash", "ask")
+        self.write("Library/Caches/com.example.second/blob", 200 * 1000)
+        self.ok("scan")
+        self.ok("clean")
+        out = self.ok("clean", "--apply")
+        self.assertIn("until you empty the Trash", out)
+        self.assertNotIn("the next from", out)
+
+
+class TrashProofTest(TrashCase):
+    def test_a_thing_the_user_put_there_is_never_listed(self):
+        self.move()
+        self.write(".Trash/holiday-photos/1.jpg")
+        self.ok("clean")
+        self.ok("clean", "--apply")
+        self.assertTrue((self.trash / "holiday-photos/1.jpg").exists())
+        self.assertFalse((self.trash / "com.example.old").exists())
+
+    def test_another_thing_with_the_same_name(self):
+        self.move()
+        shutil.rmtree(self.trash / "com.example.old")  # the user emptied the Trash
+        self.write(".Trash/com.example.old/letter.txt")
+        self.assert_stays("another thing with this name")
+        self.assertTrue((self.trash / "com.example.old/letter.txt").exists())
+
+    def test_the_trash_emptied(self):
+        self.move()
+        self.ok("clean")
+        shutil.rmtree(self.trash)
+        self.assertIn("already gone", self.ok("clean", "--apply"))
+        self.assertEqual(self.plan()["left_alone"], [])
+
+    def test_taken_out_and_thrown_away_again_by_the_user(self):
+        self.move()
+        os.rename(self.trash / "com.example.old", Path(self.home, "back"))
+        os.rename(Path(self.home, "back"), self.trash / "com.example.old")
+        self.assert_stays("taken out and put back")
+
+    def test_a_link_in_its_place(self):
+        precious = Path(self.outside, "precious")
+        precious.write_text("mine")
+        self.move()
+        shutil.rmtree(self.trash / "com.example.old")
+        os.symlink(self.outside, self.trash / "com.example.old")
+        self.assert_stays("a link")
+        self.assertEqual(precious.read_text(), "mine")
+
+    def test_the_trash_itself_a_link(self):
+        self.move()
+        os.rename(self.trash, Path(self.outside, "elsewhere"))
+        os.symlink(Path(self.outside, "elsewhere"), self.trash)
+        self.assert_stays("reached through a link")
+
+    def test_a_place_outside_the_trash(self):
+        self.move()
+        os.rename(self.trash / "com.example.old", Path(self.home, "com.example.old"))
+        self.write("Documents/x/com.example.old")
+        for place in ("~/com.example.old", "~/.Trash/../com.example.old", "~/.Trash/..",
+                      "~/Documents/x"):
+            path = Path(self.home, place[2:])
+            identity = self.tool.thing_identity(path)
+
+            def change(r):
+                if "trash" in r:
+                    r.update(trash=place, identity=identity)
+            self.edit_log(change)
+            plan = self.plan()
+            self.assertEqual(plan["delete"], [])
+            self.assertIn("not directly in the Trash", plan["left_alone"][0]["reason"])
+        self.ok("clean", "--apply")
+        self.assertTrue(Path(self.home, "com.example.old/sub/blob").exists())
+
+    def test_a_record_from_the_version_before(self):
+        self.move()
+        self.edit_log(lambda r: r.pop("identity", None))
+        self.assert_stays("older version")
+
+    def test_any_part_of_the_identity_must_match(self):
+        self.move()
+        for key, value in (("volume", "00000000-0000-0000-0000-000000000000"), ("inode", 7),
+                           ("born", 1.5), ("changed", 1600000000000000000)):
+            saved = self.log.read_text()
+
+            def change(r):
+                if "identity" in r:
+                    r["identity"][key] = value
+            self.edit_log(change)
+            self.assertEqual(self.plan()["delete"], [], key)
+            self.log.write_text(saved)
+        self.assertEqual(len(self.plan()["delete"]), 1)
+
+    def test_written_into_since_the_move(self):
+        self.move()
+        with open(self.trash / "com.example.old/sub/blob", "ab") as f:
+            f.write(b"a program still wrote here")
+        self.assert_stays("something in it was written since")
+        self.ok("clean")
+        out = self.ok("clean", "--apply")
+        self.assertIn("1 thing this tool may have moved to the Trash", out)
+        self.assertNotIn("the next from", out)  # no date for what will not go
+
+    def test_a_hard_link_made_elsewhere_is_not_a_change(self):
+        self.move()
+        os.link(self.trash / "com.example.old/sub/blob", Path(self.outside, "link"))
+        self.assertEqual(len(self.plan()["delete"]), 1)
+
+    def test_a_disk_mounted_in_it(self):
+        self.move()
+        measure = self.tool.measure_many
+
+        def mounted(home, rels, *args, **more):
+            res = measure(home, rels, *args, **more)
+            for r in rels:
+                res[r]["mount"] = True
+            return res
+        with patch.object(self.tool, "measure_many", mounted):
+            self.assert_stays("another disk is mounted inside it")
+
+    def test_private_folders(self):
+        self.move()
+        saved = self.log.read_text()
+        self.ok("private", "add", "Library/Caches")  # where it came from
+        self.log.write_text(saved)  # even when the log still names it
+        self.assertNotIn("com.example.old", self.ok("clean"))
+        self.ok("clean", "--apply")
+        self.assertTrue((self.trash / "com.example.old/sub/blob").exists())
+        self.ok("private", "remove", "Library/Caches")
+        self.log.write_text(saved)
+        self.ok("private", "add", ".Trash/com.example.old/sub")
+        self.assert_stays("private folder")
+
+
+class TrashRecordTest(TrashCase):
+    def test_a_damaged_record_proves_nothing_until_it_is_repaired(self):
+        self.move()
+        whole = self.log.read_text()
+        for broken in ('{"run_id":"half', "{}", whole.splitlines()[0]):
+            self.log.write_text(whole + broken + "\n")
+            plan = self.plan()
+            self.assertEqual((plan["delete"], "damaged" in plan["skipped"]), ([], True))
+            self.assertIn("damaged", self.ok("clean"))
+        out = self.ok("clean", "--apply")
+        self.assertTrue((self.trash / "com.example.old").exists())
+        self.assertIn("Removed 1 damaged line from the clean log", out)
+        self.assertEqual(len(self.plan()["delete"]), 1)
+
+    def test_damaged_between_list_and_apply(self):
+        self.move()
+        self.ok("clean")
+        with self.log.open("a") as f:
+            f.write("garbage\n")
+        self.assertIn("damaged", self.ok("clean", "--apply"))
+        self.assertTrue((self.trash / "com.example.old").exists())
+
+    def test_a_malformed_identity_is_damage(self):
+        self.move()
+        whole = self.log.read_text()
+        for bad in ([], {}, {"inode": 1}, "x"):
+            self.edit_log(lambda r: "identity" in r and r.update(identity=bad))
+            self.assertIn("damaged", self.plan()["skipped"], bad)
+            self.log.write_text(whole)
+
+    def test_an_unreadable_record(self):
+        self.move()
+        self.log.chmod(0)
+        self.assertIn("cannot be read", self.plan()["skipped"])
+        self.log.chmod(0o600)
+        real = self.log.rename(self.log.parent / "real")
+        os.symlink(real, self.log)
+        self.assertIn("cannot be read", self.plan()["skipped"])
+
+    def test_no_record_at_all(self):
+        self.move()
+        self.log.unlink()
+        self.assertEqual(self.plan()["delete"], [])
+        self.ok("clean", "--apply")
+        self.assertTrue((self.trash / "com.example.old").exists())
+
+    def test_killed_between_move_and_record(self):
+        self.write(OLD + "/blob", 200 * 1024)
+        self.clock(40)
+        self.ok("scan")
+        self.ok("clean")
+        child = """
+import os, signal, sys
+from helpers import load_tool
+t = load_tool()
+now = t._now
+t._now = lambda: now() + 40 * 86400
+move = t.remove_item
+def stop(*args, **more):
+    move(*args, **more)
+    os.kill(os.getpid(), signal.SIGKILL)
+t.remove_item = stop
+t.main(["clean", "--apply", "--home", sys.argv[1]])
+"""
+        proc = subprocess.run([sys.executable, "-c", child, self.home],
+                              cwd=os.path.dirname(os.path.abspath(__file__)))
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+        self.assertTrue((self.trash / "com.example.old").exists())
+        self.assert_stays("stopped before it recorded")
+
+    def test_no_identity_when_another_thing_took_its_place_during_the_move(self):
+        rename = os.rename
+
+        def swap(src, dest):
+            rename(src, dest)
+            shutil.rmtree(dest)
+            os.mkdir(dest)
+        path, record = self.write(OLD + "/blob"), {}
+        with patch.object(self.tool.os, "rename", swap):
+            self.tool.remove_item(self.home, os.path.dirname(path), OLD, record)
+        self.assertEqual(record, {"trash": "~/.Trash/com.example.old"})
+
+    def test_a_thing_that_cannot_be_looked_at_after_the_move_is_not_deleted(self):
+        path, record = self.write(OLD + "/blob"), {}
+        with patch.object(self.tool, "thing_identity", return_value=None):
+            how, _ = self.tool.remove_item(self.home, os.path.dirname(path), OLD, record)
+        self.assertEqual((how, record), ("moved to the Trash",
+                                         {"trash": "~/.Trash/com.example.old"}))
+        self.assertTrue((self.trash / "com.example.old/blob").exists())
+
+
+class TrashApplyTest(TrashCase):
+    def test_another_thing_between_list_and_apply(self):
+        self.move()
+        self.ok("clean")
+        shutil.rmtree(self.trash / "com.example.old")
+        self.write(".Trash/com.example.old/letter.txt")
+        self.assertIn("another thing with this name", self.ok("clean", "--apply"))
+        self.assertTrue((self.trash / "com.example.old/letter.txt").exists())
+
+    def test_the_record_now_names_another_thing_than_the_list(self):
+        self.move()
+        self.ok("clean")
+        shutil.rmtree(self.trash / "com.example.old")
+        self.write(".Trash/com.example.old/letter.txt")
+        identity = self.tool.thing_identity(self.trash / "com.example.old")
+        self.edit_log(lambda r: "identity" in r and r.update(identity=identity))
+        self.assertIn("not the thing the dry run listed", self.ok("clean", "--apply"))
+        self.assertTrue((self.trash / "com.example.old/letter.txt").exists())
+
+    def apply_with(self, change):
+        """--apply, with `change` run after its checks and right before it deletes."""
+        measure = self.tool.measure_many
+
+        def late(home, rels, *args, **more):
+            res = measure(home, rels, *args, **more)
+            if (".Trash", "com.example.old") in rels:
+                change(self.trash / "com.example.old")
+            return res
+        with patch.object(self.tool, "measure_many", late):
+            return self.ok("clean", "--apply")
+
+    def test_checked_again_directly_before_deleting(self):
+        self.move()
+        self.ok("clean")
+
+        def out_and_back(path):
+            os.rename(path, Path(self.home, "back"))
+            os.rename(Path(self.home, "back"), path)
+
+        def another(path):
+            shutil.rmtree(path)
+            self.write(".Trash/com.example.old/letter.txt")
+        self.assertIn("taken out and put back", self.apply_with(out_and_back))
+        self.assertTrue((self.trash / "com.example.old/sub/blob").exists())
+        shutil.rmtree(self.trash / "com.example.old")
+        self.move()
+        self.ok("clean")
+        self.assertIn("another thing with this name", self.apply_with(another))
+        self.assertTrue((self.trash / "com.example.old/letter.txt").exists())
+        row, = [r for r in json.loads(self.ok("clean", "--log", "--json"))[-1]["results"]
+                if r["kind"] == "trash item"]
+        self.assertFalse(row["removed"])
+
+    def test_the_rule_turned_off_between_list_and_apply(self):
+        self.move()
+        self.ok("clean")
+        self.ok("policy", "set", "moved-to-trash", "ask")
+        self.assertIn("the rule is off", self.ok("clean", "--apply"))
+        self.assertTrue((self.trash / "com.example.old").exists())
+
+    def test_more_days_between_list_and_apply(self):
+        self.move()
+        self.ok("clean")
+        self.ok("policy", "set", "moved-to-trash", "clean", "--older-than-days", "30")
+        self.assertIn("not due any more", self.ok("clean", "--apply"))
+        self.assertTrue((self.trash / "com.example.old").exists())
+
+    def test_a_failed_delete_is_said_and_recorded(self):
+        self.move()
+        self.ok("clean")
+        with patch.object(self.tool, "_delete", side_effect=PermissionError(1, "refused")):
+            self.assertIn("could not remove it", self.ok("clean", "--apply"))
+        self.assertIn("could not remove it: trash item", self.ok("clean", "--log"))
+
+    def test_a_damaged_plan_deletes_nothing(self):
+        self.move()
+        self.ok("clean")
+        path = self.tool._plan_file(self.home)
+        for bad in ({"x": 1}, [1], [{"rel": 1}], [{"rel": ".Trash/com.example.old"}], "x"):
+            with open(path) as f:
+                plan = json.load(f)
+            plan["trash"] = bad
+            with open(path, "w") as f:
+                json.dump(plan, f)
+            self.ok("clean", "--apply")
+            self.assertTrue((self.trash / "com.example.old").exists())
+            self.ok("clean")
+
+
+class TrashTrimTest(TrashCase):
+    def runs(self):
+        return {e["run_id"] for e in self.events()}
+
+    def test_trimming_keeps_what_still_waits(self):
+        self.move()
+        first = self.events()[0]["run_id"]
+        self.clock(1)
+        for runs, size in ((2, 5000000), (200, 1)):
+            self.tool.CLEAN_LOG_RUNS, self.tool.CLEAN_LOG_BYTES = runs, size
+            for _ in range(3):
+                self.ok("clean")
+                self.ok("clean", "--apply")
+            self.assertIn(first, self.runs())
+            self.assertLessEqual(len(self.runs()), runs + 1)
+        self.clock(8)
+        self.assertEqual(len(self.plan()["delete"]), 1)
+        self.ok("clean")
+        self.ok("clean", "--apply")
+        self.assertFalse((self.trash / "com.example.old").exists())
+        self.assertNotIn(first, self.runs())  # nothing of it waits any more
+
+    def test_a_trimmed_run_keeps_only_the_waiting_things(self):
+        self.write("Library/Caches/com.example.gone/blob", 200 * 1024)
+        self.move()
+        shutil.rmtree(self.trash / "com.example.gone")
+        self.tool.CLEAN_LOG_BYTES = 1
+        self.clock(1)
+        self.ok("clean")
+        self.ok("clean", "--apply")
+        self.assertIn("com.example.old", self.log.read_text())
+        self.assertNotIn("com.example.gone", self.log.read_text())
+        self.assertIn("moved to the Trash: path ~/" + OLD, self.ok("clean", "--log"))
+
+    def test_what_cannot_be_looked_at_is_kept(self):
+        self.move()
+        self.tool.CLEAN_LOG_BYTES = 1
+        self.clock(1)
+        self.ok("clean")
+        self.trash.chmod(0)
+        try:
+            self.ok("clean", "--apply")
+        finally:
+            self.trash.chmod(0o700)
+        self.clock(8)
+        self.assertEqual(len(self.plan()["delete"]), 1)

@@ -112,9 +112,16 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    checked again before `docker rm -v`, which also deletes its anonymous volumes of
    any size, even with the volume rule off. Named volumes stay. Container space is
    outside the total. Never remove containers yourself.
+   What the tool moved to the Trash goes for good only with `disk-tool policy set
+   moved-to-trash clean` (7 days after the move by default). Before turning it on, say
+   plainly that this second step cannot be undone. The dry run lists these under "Would
+   delete for good from the Trash": show that part separately. It never covers what the
+   user put in the Trash, or anything that changed since the move; "Stays in the Trash"
+   names the reason. Never empty the Trash yourself.
 6. Run `disk-tool clean --apply` only after the user says yes to that list. A yes earlier in
-   the conversation, or to a different list, does not count. Then report what was freed and
-   that items in the Trash free their space when the Trash is emptied.
+   the conversation, or to a different list, does not count. Then report how much is free
+   now, how much waits in the Trash, and when the tool deletes it, or that the user must
+   empty the Trash (the output says which). Space in the Trash is not free yet.
 7. "You can remove X now": for single items the policy says `ask`, suggest them by path and
    size, never `user` items. On a yes, run `disk-tool clean --path <rel>` (rel as `scan`
    shows it, repeat `--path` for several), show the dry run, and on a yes to that list run
@@ -174,8 +181,8 @@ does not scan. If it says there is no change log yet, run step 2 instead.
 
 When the user asks why space came back or what the last clean removed, run
 `disk-tool clean --log` (last 10 cleans, newest last, `--log N` for more). Say what
-went to the Trash and what was deleted. “Did not finish” means the log has no end
-for that run. “Not confirmed” or “result not known” means the item may still be
+went to the Trash, and what was deleted (“deleted for good: trash item” is the second
+step). “Did not finish” means the log has no end for that run. “Not confirmed” or “result not known” means the item may still be
 there or may be gone. Count only confirmed removals. Use `--json` for the names
 behind each group left alone.
 

@@ -105,6 +105,7 @@ def E(id, kind, pattern, returns, description, auto_clean=False, protected=False
 #               subfolders are the units, such as one compiler version each. A unit goes when
 #               nothing in it changed for the rule's days; the rest stays. Files directly in
 #               the row or in a listed folder are never removed.
+#   opt_in      `clean` only when the policy names this row, never through its kind.
 CATALOG = [
     # cache
     E("library-caches", "cache", "Library/Caches/*", "auto",
@@ -194,6 +195,10 @@ CATALOG = [
       "the data inside is lost."),
     E("xcode-previews", "temp", "Library/Developer/Xcode/UserData/Previews", "auto",
       "SwiftUI preview simulators. Xcode makes them again."),
+    E("orca-chat-scratch", "temp", "Library/Application Support/orca/chat-scratch", "no",
+      "Scratch folders of Orca chats, one folder per chat, each cleaned on its own when nothing "
+      "in it changed for the rule's days. Orca removes one only when you delete its chat.",
+      units=("",), opt_in=True, default_days=7),
     # dev
     E("xcode-archives", "dev", "Library/Developer/Xcode/Archives", "no",
       "Release builds you archived in Xcode. Needed to read old crash reports; not rebuilt."),
@@ -3502,7 +3507,9 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                 reason = "it holds a private folder outside its parts"
             else:
                 unit_rows[row["rel"]] = _unit_rows(home, row, r, m["units"], only, now,
-                                                   blocking, recent, pinned(), policy,
+                                                   blocking, recent,
+                                                   in_use_check() if row["id"] == CHAT_SCRATCH
+                                                   else pinned(), policy,
                                                    lambda rel: scan_gap(scan, rel))
                 reason = "a container: its parts are judged one by one"
         elif reason is None:
@@ -3645,6 +3652,40 @@ def pin_check(scan, fresh=None):
     return test
 
 
+CHAT_SCRATCH = "orca-chat-scratch"
+LSOF = "/usr/sbin/lsof"
+
+
+def working_folders():
+    """The working folder of every running program macOS lets this account see, or None when
+    the look failed: an answer that misses this very process is not a whole one."""
+    try:
+        done = subprocess.run([LSOF, "-w", "-n", "-P", "-a", "-d", "cwd", "-F", "pn"],
+                              capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
+                              env=dict(os.environ, LC_ALL="en_US.UTF-8"))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = done.stdout.decode("utf-8", "replace").splitlines()
+    if done.returncode or f"p{os.getpid()}" not in lines:
+        return None
+    return [line[1:] for line in lines if line.startswith("n")]
+
+
+def in_use_check():
+    """A test for one unit, like pin_check: whether a running program works in it. Looks at
+    all programs once."""
+    folders = working_folders()
+
+    def test(_entry_id, key):
+        if folders is None:
+            return "could not see which folders running programs work in"
+        # by its path under home: macOS may write what is before that in another way
+        inside = "/" + "/".join(key) + "/"
+        return ("a running program works in it" if any(inside in f + "/" for f in folders)
+                else None)
+    return test
+
+
 def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, policy,
                gap=lambda rel: None):
     """One row per unit of a container. Units that changed recently are only counted.
@@ -3763,9 +3804,10 @@ def _same_thing(a, b):
     return all(a[k] == b[k] for k in ("volume", "inode", "born"))
 
 
-def remove_item(home, path, rel, record):
-    """Move to the Trash when possible, otherwise delete. Returns what happened. record gets
-    where it is in the Trash and, when that is certain, its identity there."""
+def remove_item(home, path, rel, record, trash_only=False):
+    """Move to the Trash when possible, otherwise delete (trash_only: leave it). Returns what
+    happened. record gets where it is in the Trash and, when that is certain, its identity
+    there."""
     reason = check_path(home, path)
     if reason:
         return None, reason
@@ -3786,6 +3828,8 @@ def remove_item(home, path, rel, record):
                     moved["changed"] > before["changed"]):
                 record["identity"] = moved
             return "moved to the Trash", None
+    if trash_only:
+        return None, "could not move it to the Trash"
     try:
         _delete(path)
     except OSError as exc:
@@ -4838,7 +4882,8 @@ def cmd_clean(args, home):
                 continue
             how, reason, part = remove_worktree(home, row["path"], planned, private)
         else:
-            how, reason = remove_item(home, row["path"], row["rel"], extra)
+            how, reason = remove_item(home, row["path"], row["rel"], extra,
+                                      trash_only=row["id"] == CHAT_SCRATCH)
         record(row, how, reason, extra)
         if how:
             row["done"] = how
@@ -6215,6 +6260,10 @@ What it does
            change the wait. Apply checks each listed id again before `docker rm -v`.
            This also removes its anonymous volumes of any size. Named volumes stay.
            Remote, missing, stopped or slow Docker skips this step.
+           Scratch folders of Orca chats: with `{name} policy set orca-chat-scratch clean`
+           (7 days unless you say) each chat's folder goes when nothing in it changed for
+           the days, no running program works in it and its git projects have no unsaved
+           or unpushed work. What cannot be moved to the Trash stays.
            What this tool moved to the Trash: with `{name} policy set moved-to-trash clean`
            a clean deletes it for good 7 days after the move (unless you say). Only the
            very thing the clean log names, checked by its identity on the disk, never by

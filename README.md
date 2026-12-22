@@ -92,6 +92,14 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      their space. `--apply` checks each listed id again right before `docker rm -v`.
      This deletes the container and its own anonymous volumes **of any size**, even
      with `docker-volumes` off. Named volumes stay. Neither rule runs with `--path`.
+   - **Scratch folders of Orca chats** are off until `policy set orca-chat-scratch clean`
+     (7 days unless you give `--older-than-days`). Orca, an app that runs coding agents,
+     keeps one folder per chat in `~/Library/Application Support/orca/chat-scratch` and
+     removes it only with the chat. Each goes to the Trash on its own when nothing in it
+     changed for the days. It stays while a running program has its working folder in it,
+     and when a git project in it has uncommitted, unpushed or stashed work. A repository
+     with commits and no remote counts as unpushed. If the tool cannot see where programs
+     work, it leaves all of them. A folder that cannot be moved to the Trash stays too.
    - **What the tool moved to the Trash** takes up space until the Trash is emptied. With
      `policy set moved-to-trash clean` a later clean **deletes it for good**, 7 days after
      the move (`--older-than-days` changes that). The dry run lists these apart, under

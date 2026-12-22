@@ -112,6 +112,10 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    checked again before `docker rm -v`, which also deletes its anonymous volumes of
    any size, even with the volume rule off. Named volumes stay. Container space is
    outside the total. Never remove containers yourself.
+   Scratch folders of idle Orca chats need `disk-tool policy set orca-chat-scratch clean`
+   (7 days by default). Each chat's folder goes to the Trash on its own. One that a running
+   program works in, or that holds git work not saved elsewhere, stays. Say before turning
+   it on that reports an agent left only there go too.
    What the tool moved to the Trash goes for good only with `disk-tool policy set
    moved-to-trash clean` (7 days after the move by default). Before turning it on, say
    plainly that this second step cannot be undone. The dry run lists these under "Would

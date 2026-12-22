@@ -20,7 +20,7 @@ def load_tool():
     spec = importlib.util.spec_from_loader("disk_tool", loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
-    for name in ("CRONTAB", "LAUNCHCTL", "CODESIGN", "CC"):
+    for name in ("CRONTAB", "LAUNCHCTL", "CODESIGN", "CC", "LSOF"):
         setattr(module, name, "/nonexistent/" + name.lower())  # never the real programs
     module.DOCKER_PLACES = ()  # never the real docker: tests set DISK_TOOL_DOCKER to a fake
     return module

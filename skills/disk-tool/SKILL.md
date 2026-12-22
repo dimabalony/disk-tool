@@ -7,10 +7,10 @@ description: Walks the user through what fills their Mac's disk and cleans what 
 
 The tool is one script: `~/.local/share/disk-tool/bin/disk-tool` (below: `disk-tool`).
 It measures sizes only, never reads file contents (except a project's
-`gradle/libs.versions.toml`, a worktree's `.git` file and the `gitdir` file its
-repository keeps for it, and what `git` reads during clean's checks), never uses the network, and
-removes nothing without `clean --apply`. You never remove files yourself: no `rm`, no Finder, no
-other cleaners. Everything goes through the tool.
+`gradle/libs.versions.toml`, a worktree's or submodule's `.git` file, the `gitdir` file a
+worktree's repository keeps for it, and what `git` reads during clean's checks), never uses
+the network, and removes nothing without `clean --apply`. You never remove files yourself:
+no `rm`, no Finder, no other cleaners. Everything goes through the tool.
 
 ## Every time
 
@@ -114,7 +114,7 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    outside the total. Never remove containers yourself.
    Scratch folders of idle Orca chats need `disk-tool policy set orca-chat-scratch clean`
    (7 days by default). Each chat's folder goes to the Trash on its own. One that a running
-   program works in, or that holds git work not saved elsewhere, stays (test repositories
+   program uses, or that holds git work not saved elsewhere, stays (test repositories
    below a `pytest-of-*` folder do not count as work). Say before turning
    it on that reports an agent left only there go too.
    What the tool moved to the Trash goes for good only with `disk-tool policy set

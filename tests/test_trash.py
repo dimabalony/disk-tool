@@ -108,10 +108,15 @@ class TrashRuleTest(TrashCase):
 
     def test_a_run_for_named_paths_deletes_nothing_from_the_trash(self):
         self.move()
-        self.ok("clean")
+        other = "Library/Caches/com.example.other"
+        self.write(other + "/blob", 200 * 1024)
         self.ok("scan")
-        out = self.ok("clean", "--path", ".Trash/com.example.old", "--json")
-        self.assertIsNone(json.loads(out)["trash"])
+        self.assertIsNone(json.loads(self.ok("clean", "--path", other, "--json"))["trash"])
+        self.ok("policy", "set", "library-caches", "clean", "--older-than-days", "1")
+        self.assertEqual(len(self.plan()["delete"]), 1)  # due, and in the dry run used now
+        self.assertIn("Removed 1 item", self.ok("clean", "--apply", "--path", other))
+        self.assertTrue((self.trash / "com.example.other/blob").exists())
+        self.assertTrue((self.trash / "com.example.old/sub/blob").exists())
 
     def test_only_what_the_dry_run_listed(self):
         self.move()
@@ -136,6 +141,11 @@ class TrashRuleTest(TrashCase):
         data = json.loads(self.ok("clean", "--json"))
         self.assertEqual([r["rel"] for r in data["remove"]], [".Trash/com.example.old"])
         self.assertEqual(data["trash"]["delete"], [])
+        self.edit_log(lambda r: r.pop("identity", None))  # now one this rule would leave
+        self.assertEqual(self.plan()["left_alone"], [])
+        out = self.ok("clean")
+        self.assertIn("~/.Trash/com.example.old", out)
+        self.assertNotIn("Stays in the Trash", out)
         self.assertIn("Removed 1 item", self.ok("clean", "--apply"))
 
     def test_report_says_what_waits_and_until_when(self):
@@ -248,6 +258,14 @@ class TrashProofTest(TrashCase):
         out = self.ok("clean", "--apply")
         self.assertIn("1 thing this tool may have moved to the Trash", out)
         self.assertNotIn("the next from", out)  # no date for what will not go
+
+    def test_written_a_moment_after_the_move_and_a_moment_before(self):
+        self.move()
+        row, = [r for e in self.events() for r in e["items"] if "identity" in r]
+        for gap, goes in ((10_000, 0), (-10_000, 1)):  # ten microseconds
+            os.utime(self.trash / "com.example.old/sub/blob",
+                     ns=(0, row["identity"]["changed"] + gap))
+            self.assertEqual(len(self.plan()["delete"]), goes, gap)
 
     def test_a_hard_link_made_elsewhere_is_not_a_change(self):
         self.move()
@@ -384,19 +402,23 @@ class TrashApplyTest(TrashCase):
         self.move()
         self.ok("clean")
         shutil.rmtree(self.trash / "com.example.old")
-        self.write(".Trash/com.example.old/letter.txt")
+        letter = self.write(".Trash/com.example.old/letter.txt")
+        os.utime(letter, (0, 0))
         identity = self.tool.thing_identity(self.trash / "com.example.old")
         self.edit_log(lambda r: "identity" in r and r.update(identity=identity))
         self.assertIn("not the thing the dry run listed", self.ok("clean", "--apply"))
         self.assertTrue((self.trash / "com.example.old/letter.txt").exists())
 
-    def apply_with(self, change):
-        """--apply, with `change` run after its checks and right before it deletes."""
-        measure = self.tool.measure_many
+    def apply_with(self, change, look=2):
+        """--apply, with `change` run after its first look inside the thing (the plan's), or
+        after the second, right before it deletes."""
+        measure, looks = self.tool.measure_many, []
 
         def late(home, rels, *args, **more):
             res = measure(home, rels, *args, **more)
-            if (".Trash", "com.example.old") in rels:
+            looks.extend(r for r in rels if r == (".Trash", "com.example.old"))
+            if looks and len(looks) == look:
+                looks.append(None)
                 change(self.trash / "com.example.old")
             return res
         with patch.object(self.tool, "measure_many", late):
@@ -423,6 +445,25 @@ class TrashApplyTest(TrashCase):
         row, = [r for r in json.loads(self.ok("clean", "--log", "--json"))[-1]["results"]
                 if r["kind"] == "trash item"]
         self.assertFalse(row["removed"])
+
+    def test_looked_into_again_directly_before_deleting(self):
+        self.move()
+        self.ok("clean")
+
+        def nested(path):
+            with open(path / "sub/blob", "ab") as f:
+                f.write(b"a program still wrote here")
+        self.assertIn("something in it was written since", self.apply_with(nested, look=1))
+        self.assertTrue((self.trash / "com.example.old/sub/blob").exists())
+        shutil.rmtree(self.trash / "com.example.old")
+        self.move()
+        self.ok("clean")
+
+        def another(path):
+            shutil.rmtree(path)
+            os.utime(self.write(".Trash/com.example.old/letter.txt"), (0, 0))
+        self.apply_with(another, look=1)
+        self.assertTrue((self.trash / "com.example.old/letter.txt").exists())
 
     def test_the_rule_turned_off_between_list_and_apply(self):
         self.move()

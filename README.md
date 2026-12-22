@@ -96,12 +96,15 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      (7 days unless you give `--older-than-days`). Orca, an app that runs coding agents,
      keeps one folder per chat in `~/Library/Application Support/orca/chat-scratch` and
      removes it only with the chat. Each goes to the Trash on its own when nothing in it
-     changed for the days. It stays while a running program has its working folder in it,
-     and when a git project in it has uncommitted, unpushed or stashed work. A repository
-     with commits and no remote counts as unpushed, and so do commits on no branch
-     (detached HEAD). Repositories below a `pytest-of-*` folder are left over from test runs
-     and do not count, whatever is in them. If the tool cannot see where programs work, it
-     leaves all chat folders. One that cannot be moved to the Trash stays too.
+     changed for the days. It stays while a running program uses it (works in it, or has a
+     file in it open), and when a git project in it has uncommitted, unpushed or stashed
+     work. A repository with commits and no remote counts as unpushed, and so do commits on
+     no branch (detached HEAD) and a bare repository with any commit. Repositories below a
+     `pytest-of-*` folder are left over from test runs and do not count, whatever is in
+     them. The check does not count commits that only the reflog or a tag still names, nor
+     files git ignores: those go with the folder. If the tool cannot see which files
+     programs use, it leaves all chat folders. One that cannot be moved to the Trash stays
+     too.
    - **What the tool moved to the Trash** takes up space until the Trash is emptied. With
      `policy set moved-to-trash clean` a later clean **deletes it for good**, 7 days after
      the move (`--older-than-days` changes that). The dry run lists these apart, under
@@ -281,9 +284,9 @@ them and `private remove` undoes one. They live in `~/.config/disk-tool/private.
 ## What it never does
 
 - Open or read your files. It looks at sizes and dates only, except a project's
-  `gradle/libs.versions.toml` (for the Kotlin version), a git worktree's `.git` file
-  and the `gitdir` file its repository keeps for it, and what `git` itself reads when
-  `clean` checks a git project.
+  `gradle/libs.versions.toml` (for the Kotlin version), a `.git` file (the pointer
+  a git worktree or submodule has), the `gitdir` file a worktree's repository keeps for
+  it, and what `git` itself reads when `clean` checks a git project.
 - Use the network or send anything anywhere. No telemetry.
 - Remove your own files (*user*) or anything it does not recognise (*unknown*).
 - Look inside another account's folder, or remove anything outside your home folder.

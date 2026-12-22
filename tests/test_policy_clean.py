@@ -132,6 +132,20 @@ class CleanTest(HomeTestCase):
         self.assertFalse(self.exists("Library/Caches/com.example.one"))
         self.assertTrue(self.exists("Library/Caches/com.example.two"))
 
+    def test_apply_refuses_a_dry_run_that_is_too_old_or_from_the_future(self):
+        blob = self.write("Library/Caches/com.example.old/blob", 200 * 1024)
+        self.shift_clock(40)
+        self.run_tool("policy", "init")
+        self.run_tool("scan")
+        now = self.tool._now
+        for made, runs in ((-86500, False), (120, False), (30, True)):  # seconds from now
+            self.tool._now = lambda: now() + made
+            self.run_tool("clean")
+            self.tool._now = now
+            rc, out = self.run_tool("clean", "--apply")
+            self.assertEqual((rc == 0, "without --apply first" in out), (runs, not runs), out)
+            self.assertEqual(os.path.exists(blob), not runs)
+
     def test_trash_items_are_deleted_not_moved(self):
         self.write(".Trash/old.dmg")
         self.run_tool("scan")

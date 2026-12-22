@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from helpers import TOOL, HomeTestCase
 
 ENV = "DISK_TOOL_CRONTAB"
-HAND_LINE = "0 10 * * * /Users/dimabalony/.local/share/disk-tool/bin/disk-tool watch >/dev/null 2>&1"
+HAND_LINE = "0 10 * * * /Users/someone/.local/share/disk-tool/bin/disk-tool watch >/dev/null 2>&1"
 OTHER = ["MAILTO=\"\"", "# my own jobs", "*/5 * * * * /usr/local/bin/backup --quiet",
          "", "30 2 * * 1 echo disk-tool watch is not this line"]
 

@@ -2777,12 +2777,20 @@ def cmd_private(args, home):
         return 0
     rel = _private_rel(home, args.path)
     if args.private_cmd == "add":
-        if rel in folders:
+        already = rel in folders
+        if not already:
+            folders.append(rel)
+            _write_json(path, {"about": PRIVATE_ABOUT, "folders": sorted(folders)})
+            scrub_saved(home, rel)
+        # Retry a failed rewrite without invalidating later dry runs.
+        try:
+            trim_clean_log(home, rel)
+        except OSError as exc:
+            raise PolicyError(f"{disp(rel)} is private, but the clean log could not be rewritten "
+                              f"({exc.strerror}). Please try again with `private add`.")
+        if already:
             print(f"{disp(rel)} is already private.")
             return 0
-        folders.append(rel)
-        _write_json(path, {"about": PRIVATE_ABOUT, "folders": sorted(folders)})
-        scrub_saved(home, rel)
         note = "" if os.path.isdir(os.path.join(home, rel)) else " (it does not exist yet)"
         print(f"{disp(rel)} is private{note}: scans show only its total size, and nothing "
               "inside it is ever listed, saved or cleaned.")
@@ -3706,7 +3714,7 @@ def _delete(path):
         os.unlink(path)
 
 
-def remove_item(home, path, rel):
+def remove_item(home, path, rel, record):
     """Move to the Trash when possible, otherwise delete. Returns what happened."""
     reason = check_path(home, path)
     if reason:
@@ -3715,7 +3723,9 @@ def remove_item(home, path, rel):
         trash = os.path.join(home, ".Trash")
         try:
             os.makedirs(trash, mode=0o700, exist_ok=True)
-            os.rename(path, _trash_dest(trash, os.path.basename(path)))
+            dest = _trash_dest(trash, os.path.basename(path))
+            os.rename(path, dest)
+            record["trash"] = disp(os.path.relpath(dest, home))
             return "moved to the Trash", None
         except OSError:
             pass
@@ -3824,9 +3834,8 @@ def docker_time(text):
     return int(t)
 
 
-def _docker_sizes(program):
-    code, out, err = _docker(program, ["system", "df", "-v", "--format", "{{json .}}"],
-                             DOCKER_SLOW_TIMEOUT)
+def _docker_sizes(call):
+    code, out, err = call(["system", "df", "-v", "--format", "{{json .}}"])
     if code != 0:
         raise _docker_failed(err, code)
     try:
@@ -3862,7 +3871,7 @@ def _docker_judge(program, names, days, now):
     go only when docker marks it as unnamed, its name is the 64-hex id Docker gave it, its
     size is known and under DOCKER_MAX_BYTES, and it was made at least `days` ago.
     Reasons: named, unknown (size or age), big, new."""
-    sizes = _docker_sizes(program)
+    sizes = _docker_sizes(lambda args: _docker(program, args, DOCKER_SLOW_TIMEOUT))
     judged, small = {}, []
     for name in names:
         size = sizes.get(name)
@@ -3894,7 +3903,7 @@ def _no_docker():
                          "/opt/homebrew/bin and ~/.docker/bin)")
 
 
-def docker_volume_plan(days, now):
+def docker_volume_plan(days, now, notes):
     """What the rule would remove: {"remove": {name: bytes}, "left": {...}}. Raises
     DockerSkipped. Only volumes no container refers to, judged by _docker_judge."""
     program = find_docker()
@@ -3904,6 +3913,8 @@ def docker_volume_plan(days, now):
     remove = {}
     for name, (reason, size) in _docker_judge(program, _docker_unused(program), days,
                                               now).items():
+        if reason:
+            notes.append(_volume_left(name, size, reason, days))
         if reason is None:
             remove[name] = size
         elif reason == "unknown":
@@ -3914,7 +3925,13 @@ def docker_volume_plan(days, now):
     return {"remove": remove, "left": left}
 
 
-def docker_volume_remove(planned, days, now):
+def _volume_left(name, size, reason, days):
+    why = {"named": "named or not marked unnamed", "big": f"at least {DOCKER_MAX_TEXT}",
+           "unknown": "unknown size or age", "new": f"newer than {days} days"}
+    return dict(kind="volume", name=name, bytes=size, status="skipped, " + why[reason])
+
+
+def docker_volume_remove(planned, days, now, log):
     """Remove the dry run's volumes (names) that pass every check again right now: still
     unused, marked by Docker as unnamed, size known and under the limit, older than the
     rule's days now. Returns {"removed": {name: bytes}, "not_unused", "now": {reason:
@@ -3926,12 +3943,17 @@ def docker_volume_remove(planned, days, now):
     unused = set(_docker_unused(program))
     still = sorted(n for n in planned if n in unused)
     now_reasons, ready = {}, {}
+    left = [dict(kind="volume", name=n, bytes=b, status="in use or gone")
+            for n, b in planned.items() if n not in unused]
     if still:
         for name, (reason, size) in _docker_judge(program, still, days, now).items():
             if reason is None:
                 ready[name] = size
             else:
                 now_reasons[reason] = now_reasons.get(reason, 0) + 1
+                left.append(_volume_left(name, size, reason, days))
+    if left:
+        log.write("result", left)
     result = {"removed": {}, "not_unused": len(planned) - len(still), "now": now_reasons,
               "refused": 0, "not_known": 0, "not_tried": 0, "stopped": None}
     names = sorted(ready)
@@ -3944,8 +3966,14 @@ def docker_volume_remove(planned, days, now):
             result["stopped"] = str(exc)
             result["not_known"] = len(batch)
             result["not_tried"] = len(names) - i - len(batch)
+            log.write("result", [dict(kind="volume", name=n, bytes=ready[n],
+                                      status="not known" if n in batch else "not tried")
+                                 for n in names[i:]])
             break
         gone = set(out.split())  # docker prints each name it removed
+        log.write("result", [dict(kind="volume", name=n, bytes=ready[n], removed=n in gone,
+                                  status="removed" if n in gone else "docker did not confirm removal")
+                             for n in batch])
         for name in batch:
             if name in gone:
                 result["removed"][name] = ready[name]
@@ -3984,6 +4012,9 @@ DOCKER_IMAGE_NOTE = ("is freed inside Docker's disk image, not on the Mac yet: m
 
 # Ask only for the fields we need. A full inspect includes the container's environment.
 _TEST_FIELDS = ('{"id":{{json .Id}},"label":{{json (index .Config.Labels "org.testcontainers")}},'
+                '"name":{{json .Name}},"image":{{json .Config.Image}},'
+                '"volumes":[{{range .Mounts}}{{if eq .Type "volume"}}{{json .Name}},'
+                '{{end}}{{end}}null],'
                 '"status":{{json .State.Status}},"running":{{json .State.Running}},'
                 '"paused":{{json .State.Paused}},"restarting":{{json .State.Restarting}},'
                 '"restart":{{json .HostConfig.RestartPolicy.Name}},"created":{{json .Created}},'
@@ -4037,7 +4068,7 @@ def _test_container_reason(row, days, now):
     return None
 
 
-def _check_test_containers(call, ids, days):
+def _check_test_containers(call, ids, days, details=None):
     code, out, err = call(["inspect", "--type", "container", "--format", _TEST_FIELDS] + ids)
     if code and "No such container" not in err and "No such object" not in err:
         raise _docker_failed(err, code)
@@ -4049,6 +4080,8 @@ def _check_test_containers(call, ids, days):
             raise DockerSkipped("docker printed container details this tool cannot read")
         if isinstance(row, dict) and row.get("id") in ids:
             reasons[row["id"]] = _test_container_reason(row, days, _now())
+            if details is not None:
+                details.update(row)
     return reasons
 
 
@@ -4057,7 +4090,7 @@ def _container_ids(values):
                               if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)))
 
 
-def docker_testcontainer_plan(days):
+def docker_testcontainer_plan(days, notes):
     call = _local_docker()
     code, out, err = call(["ps", "-aq", "--no-trunc", "--filter", "label=org.testcontainers=true"])
     if code:
@@ -4066,29 +4099,67 @@ def docker_testcontainer_plan(days):
     checks = {}
     for i in range(0, len(ids), DOCKER_BATCH):
         checks.update(_check_test_containers(call, ids[i:i + DOCKER_BATCH], days))
+    notes.extend(dict(kind="container", name=cid, status="skipped, " + reason)
+                 for cid, reason in checks.items() if reason)
     return {"remove": [cid for cid, reason in checks.items() if reason is None],
             "left_alone": collections.Counter(reason for reason in checks.values() if reason)}
 
 
-def docker_testcontainer_remove(ids, days):
+def _observe_mounts(call, mounts, removed, log):
+    if not mounts:
+        return
+    try:
+        code, out, err = call(["volume", "ls", "-q"])
+        present = set(out.splitlines())
+    except (DockerSkipped, UnicodeError):
+        return
+    if not code and not err.strip() and all(re.fullmatch(r"[\w.-]+", n) for n in present):
+        for m in mounts:
+            if m["name"] in present:
+                m["status"] = "still there"
+            elif removed:
+                m["status"] = "gone with the container (absent afterwards)"
+        log.write("result", mounts)
+
+
+def docker_testcontainer_remove(ids, days, log):
     call = _local_docker()
+    sizes = {}
+    with contextlib.suppress(DockerSkipped, ValueError, OverflowError, TypeError):
+        sizes = _docker_sizes(call)
     result = {"removed": 0, "changed": 0, "refused": 0, "skipped": None}
     for i, cid in enumerate(ids):
+        details = {}
+        item = dict(kind="container", name=cid)
         try:
-            reason = _check_test_containers(call, [cid], days)[cid]
+            reason = _check_test_containers(call, [cid], days, details)[cid]
         except DockerSkipped as exc:
             result["skipped"] = f"{len(ids) - i} not tried because {exc}"
+            log.write("result", [dict(kind="container", name=n, status="Docker check failed, not tried")
+                                 for n in ids[i:]])
             break
         if reason:
+            log.write("result", [dict(item, status=reason)])
             result["changed"] += 1
             continue
+        mounts = [dict(kind="attached volume", container=cid, name=n, bytes=sizes.get(n),
+                       status="not known") for n in details.get("volumes") or [] if isinstance(n, str)]
+        log.write("before", [dict(item, container_name=details.get("name", "unknown"),
+                                  image=details.get("image", "unknown"))] + mounts)
         try:
             code, out, _err = call(["rm", "-v", cid])
         except DockerSkipped as exc:
+            log.write("result", [dict(item, status="removal not known")] +
+                      [dict(kind="container", name=n, status="not tried") for n in ids[i + 1:]])
+            _observe_mounts(call, mounts, False, log)
             result["skipped"] = (f"one may or may not be gone and {len(ids) - i - 1} "
                                  f"were not tried because {exc}")
             break
-        if not code and out.strip() == cid:
+        removed = not code and out.strip() == cid
+        log.write("result", [dict(item, removed=removed,
+                                  status="removed" if removed else "docker did not confirm removal")])
+        _observe_mounts(call, mounts, removed, log)
+        if removed:
             result["removed"] += 1
         else:
             result["refused"] += 1
@@ -4103,7 +4174,232 @@ def _containers_text(count):
     return f"{count:,} stopped test container{'s' if count != 1 else ''}"
 
 
+# ----------------------------------------------------------------------------- clean history
+
+CLEAN_LOG_RUNS, CLEAN_LOG_BYTES = 200, 5 * MB
+
+
+def clean_log_path(home):
+    return os.path.join(state_dir(home), "cleans.jsonl")
+
+
+def _clean_line(event):
+    return (json.dumps(event, separators=(",", ":")) + "\n").encode()
+
+
+class CleanLog:
+    """The state directory stays locked across plan checks, appends and replacement."""
+    def __init__(self, home):
+        self.path = clean_log_path(home)
+        self.run = os.urandom(16).hex()
+        self.pending = bytearray()
+        self.first = True
+        self.full = False
+
+    def write(self, event, items=(), **fields):
+        self.pending.extend(_clean_line(dict(fields, run_id=self.run, event=event, items=items)))
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise PolicyError("cannot write the clean log safely. Clean stopped.")
+                os.fchmod(fd, 0o600)
+                if self.first:  # a killed writer may have left an incomplete line
+                    size = info.st_size
+                    if size and os.pread(fd, 1, size - 1) != b"\n":
+                        self.pending[:0] = b"\n"
+                    self.first = False
+                while self.pending:
+                    written = os.write(fd, self.pending)
+                    if not written:
+                        raise OSError(errno.ENOSPC, "disk full")
+                    del self.pending[:written]
+                os.fsync(fd)
+                if self.full:
+                    print("Space available again. Saved the clean log.", file=sys.stderr)
+                    self.full = False
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            if exc.errno != errno.ENOSPC:
+                raise PolicyError(f"cannot write the clean log ({exc.strerror}). Clean stopped.")
+            if not self.full:
+                print("Disk full. Keeping the clean log in memory until space is available.",
+                      file=sys.stderr)
+                self.full = True
+            if event == "end":
+                print("Disk still full. The clean log may be incomplete.", file=sys.stderr)
+
+
+def _valid_item(row):
+    size = row.get("bytes")
+    return (isinstance(row.get("name"), str) and isinstance(row.get("kind"), str)
+            and (size is None or isinstance(size, int) and 0 <= size < 2**64)
+            and all(isinstance(row.get(k, ""), str) for k in
+                    ("status", "container", "container_name", "image", "trash")))
+
+
+def _clean_events(path):
+    runs = {}
+    if not os.path.exists(path):
+        return runs
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise PolicyError("cannot read the clean log: expected a regular file")
+    with open(path, "rb") as f:
+        for line in f:
+            try:
+                e = json.loads(line)
+                key, event = e["run_id"], e["event"]
+                if (not isinstance(key, str) or not isinstance(e["items"], list)
+                        or not all(isinstance(r, dict) and _valid_item(r) for r in e["items"])):
+                    raise ValueError
+                if event == "start" and isinstance(e["started"], str) and e["by"] in RUN_BY_TEXT:
+                    if key in runs or not e["started"].isprintable() or not isinstance(e["free_before"], int):
+                        raise ValueError
+                    fmt_bytes(e["free_before"])
+                    runs[key] = [e]
+                elif event in ("before", "result", "end") and runs[key][-1]["event"] != "end":
+                    if event == "end":
+                        fmt_bytes(e["free_after"])
+                    runs[key].append(e)
+                else:
+                    raise ValueError
+            except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                print("Skipped a damaged line in the clean log.", file=sys.stderr)
+    return runs
+
+
+def _hide_paths(items, folders):
+    for r in items:
+        if r["kind"] in ("path", "worktree", "private folder"):
+            rel = r["name"][2:]
+            folder = _inside(rel, folders)
+            if folder and (r["kind"] != "private folder" or rel != folder):
+                continue
+        if "trash" in r and _inside(r["trash"][2:], folders):
+            del r["trash"]
+        if any(disp(f) + "/" in r.get("status", "") for f in folders):
+            r["status"] = "skipped (private folder)"
+        yield r
+
+
+def trim_clean_log(home, folder=None):
+    path = clean_log_path(home)
+    if not os.path.exists(path):
+        return
+    runs = _clean_events(path)
+    if not folder and len(runs) <= CLEAN_LOG_RUNS and os.stat(path).st_size <= CLEAN_LOG_BYTES:
+        return
+    kept, size = [], 0
+    for events in reversed(list(runs.values())[-CLEAN_LOG_RUNS:]):
+        if folder:
+            for e in events:
+                e["items"] = list(_hide_paths(e["items"], [folder]))
+        data = b"".join(map(_clean_line, events))
+        size += len(data)
+        if kept and size > CLEAN_LOG_BYTES:  # always keep the newest run whole
+            break
+        kept.append(data)
+    with tempfile.NamedTemporaryFile(dir=state_dir(home), delete=False) as tmp:
+        try:
+            tmp.writelines(reversed(kept))
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp.name)
+
+
+def _clean_log_lines(run):
+    items = list(run["results"])
+    # Even a finished run may have lost a result to a damaged line.
+    seen = {(r["kind"], r["name"]) for r in items}
+    items.extend(r for r in run["plan"] if (r["kind"], r["name"]) not in seen)
+    left = collections.defaultdict(list)
+    for r in items:
+        kind, name = r["kind"], r["name"]
+        # A container's before line has its details but no removal result yet.
+        status = r.get("status", "planned, result not known")
+        size = "" if r.get("bytes") is None else f" ({fmt_bytes(r['bytes'])})"
+        if kind == "recent items":
+            yield f"left alone, {status}: {name}{size}"
+            continue
+        # Keep failures and uncertain outcomes next to the individual names.
+        uncertain = status in ("planned, result not known", "not known", "removal not known",
+                               "docker did not confirm removal", "could not remove it")
+        if (kind in ("path", "worktree", "volume", "container") and not r.get("removed")
+                and not uncertain and not status.startswith("git worktree remove")):
+            reason = status.removeprefix("dry run: ").removeprefix("skipped, ")
+            left[reason].append(r.get("bytes"))
+            continue
+        if status == "docker did not confirm removal":
+            status = "removal not confirmed by Docker"
+        dest = " -> " + r["trash"] if r.get("trash") else ""
+        detail = (f" {r['container_name']} ({r.get('image', 'unknown')})"
+                  if "container_name" in r else "")
+        prefix = "" if kind == "private folder" else status + ": "
+        yield f"{prefix}{kind} {name}{detail}{size}{dest}"
+    for reason, sizes in left.items():
+        total = "size unknown" if None in sizes else fmt_bytes(sum(sizes))
+        yield f"left alone, {reason}: {len(sizes)} ({total})"
+
+
+def show_clean_log(args, home):
+    if args.apply or args.path or args.log < 1:
+        raise PolicyError("use clean --log with a positive count and without --apply or --path")
+    records = []
+    private = load_private(home)
+    for events in list(_clean_events(clean_log_path(home)).values())[-args.log:]:
+        start = events[0]
+        run = {k: start[k] for k in ("run_id", "started", "by", "free_before")}
+        run.update(plan=list(_hide_paths(start["items"], private)), free_after=None, finished=False)
+        results = {}
+        for e in events[1:]:
+            if e["event"] == "end":
+                run.update(free_after=e["free_after"], finished=True)
+            for r in _hide_paths(e["items"], private):
+                key = (r["kind"], r["name"], r.get("container"))
+                results.setdefault(key, {}).update(r)
+        run["results"] = list(results.values())
+        records.append(run)
+    if args.json:
+        print(json.dumps(records, indent=2))
+        return 0
+    if not records:
+        print("No clean log yet.")
+    for run in records:
+        after = fmt_bytes(run["free_after"]) if run["finished"] else "did not finish"
+        print(f"{run['started']}  {RUN_BY_TEXT[run['by']]}  "
+              f"Free space: {fmt_bytes(run['free_before'])} -> {after}")
+        if run["finished"] and not any(r.get("removed") for r in run["results"]):
+            print("  No removals confirmed.")
+        for text in _clean_log_lines(run):
+            print("  " + "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text))
+    return 0
+
+
+def _docker_problem(message):
+    # Docker errors may include socket paths or arbitrary output from the daemon.
+    for why in ("docker was not found", "Docker is not running", "docker did not answer",
+                "only local Docker"):
+        if message.startswith(why):
+            return why
+    return "Docker check failed"
+
+
+def _lock_state(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"another {NAME} run is busy, waiting for it to finish", file=sys.stderr, flush=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
 def cmd_clean(args, home):
+    if args.log is not None:
+        return show_clean_log(args, home)
     scan = latest_scan(home)
     if scan is None:
         print(f"No scan yet. Run `{NAME} scan` first.")
@@ -4114,15 +4410,16 @@ def cmd_clean(args, home):
     only = [p.rstrip("/") for p in only]
     rows, recent = build_plan(home, scan, policy, only, args.time_limit, args.stall_limit,
                               fresh=args.apply)
-    plan_file = _plan_file(home, run_by())
+    by = run_by()
+    plan_file = _plan_file(home, by)
     docker_rule = rule_for(policy, DOCKER_VOLUMES)
     test_rule = rule_for(policy, DOCKER_TESTCONTAINERS)
     if not args.apply:
-        docker = None
+        notes, docker = [], None
         if docker_rule["action"] == "clean" and not only:  # --path: only what you named
             days = docker_rule["older_than_days"]
             try:
-                docker = dict(docker_volume_plan(days, _now()), days=days, skipped=None)
+                docker = dict(docker_volume_plan(days, _now(), notes), days=days, skipped=None)
             except DockerSkipped as exc:
                 docker = {"remove": {}, "left": None, "days": days, "skipped": str(exc)}
         # A worktree goes only with the commit and upstream this dry run approved.
@@ -4136,12 +4433,17 @@ def cmd_clean(args, home):
         if test_rule["action"] == "clean" and not only:
             days = test_rule["older_than_days"]
             try:
-                containers = dict(docker_testcontainer_plan(days), older_than_days=days,
+                containers = dict(docker_testcontainer_plan(days, notes), older_than_days=days,
                                   skipped=None)
             except DockerSkipped as exc:
                 containers = {"remove": [], "older_than_days": days, "skipped": str(exc)}
             if containers["remove"]:
                 plan["docker_testcontainers"] = containers["remove"]
+        for kind, rule in (("volumes", docker), ("test containers", containers)):
+            if rule and rule["skipped"]:
+                notes.append(dict(kind=kind, name="Docker", status=_docker_problem(rule["skipped"])))
+        if notes:
+            plan["notes"] = notes
         _write_json(plan_file, plan)
         return _report_plan(args, scan, rows, recent, docker, containers)
     saved = _read_json(plan_file)
@@ -4155,17 +4457,56 @@ def cmd_clean(args, home):
     approved = approved if isinstance(approved, dict) else {}
     private = sorted(set(load_private(home)) | set(scan.get("private", [])))
     free_before = shutil.disk_usage(home).free
+    volumes = saved.get("docker_volumes")
+    volumes = ({n: b for n, b in volumes.items() if isinstance(n, str) and isinstance(b, int)}
+               if isinstance(volumes, dict) else {})
+    planned = saved.get("docker_testcontainers")
+    ids = _container_ids(planned) if isinstance(planned, list) else []
+    sizes = {r["rel"]: r["bytes"] for r in rows}
+    plan = [dict(kind="worktree" if rel in approved else "path", name=disp(rel),
+                 bytes=sizes.get(rel)) for rel in sorted(shown)]
+    volume_plan = [dict(kind="volume", name=n, bytes=b) for n, b in volumes.items()]
+    container_plan = [dict(kind="container", name=n) for n in ids]
+    log = CleanLog(home)
+    log.write("start", list(_hide_paths(plan, private)) + volume_plan + container_plan,
+              started=iso(_now()), by=by, free_before=free_before)
+    left = [dict(kind=r["kind"], name=r["name"], status="dry run: " + r["status"],
+                 bytes=r.get("bytes")) for r in saved.get("notes", [])
+            if isinstance(r, dict) and "status" in r and _valid_item(r)]
+    if recent["count"]:
+        left.append(dict(kind="recent items", name=str(recent["count"]), bytes=recent["bytes"],
+                         status="used recently"))
+    left.extend(dict(kind="private folder", name=disp(r["rel"]), bytes=r["bytes"])
+                for r in scan["items"] if r["kind"] == "private"
+                and _inside(r["rel"], private) == r["rel"])
+    if left:
+        log.write("result", left)
+
+    def record(row, how=None, reason=None, extra=None):
+        if reason and reason.startswith(("git worktree remove", "could not remove it")):
+            reason = reason.split(":", 1)[0]
+        if reason and "git ignores" in reason:
+            reason = "git ignores files that could be lost"
+        worktree = row["rel"] in approved or row.get("id") == WORKTREE.id
+        item = dict(kind="worktree" if worktree else "path",
+                    name=disp(row["rel"]), bytes=row["bytes"], status=how or reason,
+                    removed=bool(how), **(extra or {}))
+        log.write("result", list(_hide_paths([item], private)))
+
     done, skipped, partly = [], [], []
     for row in rows:
         if not row["remove"]:
+            record(row, reason=row["reason"])
             if row["rel"] in shown:  # the dry run listed it; checked again, it stays
                 skipped.append(row)
             continue
         if row["rel"] not in shown:
             row["reason"] = "was not in the dry run you checked"
+            record(row, reason=row["reason"])
             skipped.append(row)
             continue
         part = False
+        extra = {}
         if row["id"] == WORKTREE.id:
             # what the dry run approved, never this run's own row
             planned = approved.get(row["rel"])
@@ -4173,11 +4514,13 @@ def cmd_clean(args, home):
             if planned and any(row.get(k) != planned.get(k) for k in ("upstream", "head")):
                 row["reason"] = ("its commit or upstream changed since the dry run; run the "
                                  "dry run again")
+                record(row, reason=row["reason"])
                 skipped.append(row)
                 continue
             how, reason, part = remove_worktree(home, row["path"], planned, private)
         else:
-            how, reason = remove_item(home, row["path"], row["rel"])
+            how, reason = remove_item(home, row["path"], row["rel"], extra)
+        record(row, how, reason, extra)
         if how:
             row["done"] = how
             done.append(row)
@@ -4188,9 +4531,7 @@ def cmd_clean(args, home):
     for rel in sorted(shown - planned_now):  # in the dry run, not even a row now
         skipped.append({"rel": rel, "path": os.path.join(home, *rel.split("/")), "bytes": 0,
                         "reason": "not planned for removal any more; run the dry run again"})
-    volumes = saved.get("docker_volumes")
-    volumes = ({n: b for n, b in volumes.items() if isinstance(n, str) and isinstance(b, int)}
-               if isinstance(volumes, dict) else {})
+        record(skipped[-1], reason=skipped[-1]["reason"])
     docker = None
     if volumes:
         if only:
@@ -4201,25 +4542,35 @@ def cmd_clean(args, home):
         else:
             try:
                 docker = dict(docker_volume_remove(volumes, docker_rule["older_than_days"],
-                                                   _now()),
+                                                   _now(), log),
                               days=docker_rule["older_than_days"], skipped=None)
             except DockerSkipped as exc:
                 docker = {"skipped": str(exc)}
-    planned = saved.get("docker_testcontainers")
-    ids = _container_ids(planned) if isinstance(planned, list) else []
+        if docker["skipped"]:
+            why = docker["skipped"]
+            if not only and docker_rule["action"] == "clean":
+                why = _docker_problem(why)
+            log.write("result", [dict(r, status=why) for r in volume_plan])
     containers = None
     if ids:
         if only or test_rule["action"] != "clean":
             containers = {"skipped": "this run names paths or the rule is off"}
+            log.write("result", [dict(r, status=containers["skipped"]) for r in container_plan])
         else:
             try:
-                containers = docker_testcontainer_remove(ids, test_rule["older_than_days"])
+                containers = docker_testcontainer_remove(ids, test_rule["older_than_days"], log)
             except DockerSkipped as exc:
                 containers = {"skipped": str(exc)}
+                log.write("result", [dict(r, status=_docker_problem(str(exc))) for r in container_plan])
     os.unlink(plan_file)
     gone_volumes = (docker or {}).get("removed") or {}
     gone_containers = (containers or {}).get("removed", 0)
     free_after = shutil.disk_usage(home).free
+    log.write("end", free_after=free_after)
+    try:
+        trim_clean_log(home)
+    except OSError as exc:
+        print(f"Could not trim the clean log: {exc.strerror}", file=sys.stderr)
     in_trash = sum(r["bytes"] for r in done if r["done"] == "moved to the Trash")
     if args.json:
         if docker:
@@ -5362,7 +5713,7 @@ def save_coverage(home, result, by, config, dispatched=None):
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     lock = os.open(os.path.dirname(path), os.O_RDONLY)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        _lock_state(lock)
         saved = load_coverage(home, by)
         if saved and saved["at_epoch"] > record["at_epoch"]:
             return
@@ -5689,6 +6040,8 @@ def main(argv=None):
     p = sub.add_parser("clean", parents=[common],
                        help="list what the policy would remove; --apply removes it")
     p.add_argument("--apply", action="store_true", help="really remove the dry-run list")
+    p.add_argument("--log", type=int, nargs="?", const=WATCH_LOG_SHOW, metavar="N",
+                   help="show the last N cleans (default 10), without cleaning")
     p.add_argument("--path", action="append", metavar="PATH",
                    help="only this item from the last scan (repeatable), whatever its rule "
                         "except keep")
@@ -5761,6 +6114,15 @@ def main(argv=None):
                "clean": cmd_clean, "private": cmd_private, "watch": cmd_watch,
                "undecided": cmd_undecided, "schedule": cmd_schedule}[args.cmd]
     try:
+        writing = ((args.cmd == "clean" and args.log is None)
+                   or (args.cmd == "private" and args.private_cmd == "add"))
+        if writing and os.path.isdir(state_dir(home)):
+            fd = os.open(state_dir(home), os.O_RDONLY)
+            try:
+                _lock_state(fd)
+                return handler(args, home)
+            finally:
+                os.close(fd)
         return handler(args, home)
     except PolicyError as exc:
         print(f"{NAME}: {exc}", file=sys.stderr)

@@ -172,6 +172,13 @@ When the user asks what changed on the disk, or why space went, run `disk-tool w
 (last 10 runs; `--log N` for more) and tell them in plain words what changed and when. It
 does not scan. If it says there is no change log yet, run step 2 instead.
 
+When the user asks why space came back or what the last clean removed, run
+`disk-tool clean --log` (last 10 cleans, newest last, `--log N` for more). Say what
+went to the Trash and what was deleted. “Did not finish” means the log has no end
+for that run. “Not confirmed” or “result not known” means the item may still be
+there or may be gone. Count only confirmed removals. Use `--json` for the names
+behind each group left alone.
+
 ## If something fails
 
 - `no policy yet`: run step 4.

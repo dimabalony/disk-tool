@@ -37,7 +37,8 @@ class HangTest(HomeTestCase):
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.communicate()
+            self._kill_leftovers()  # a walker can still hold the pipes open
+            proc.communicate(timeout=5)
             self.fail(f"`{' '.join(argv)}` did not finish within {timeout} s")
         return proc.returncode, out, err, time.monotonic() - started
 
@@ -103,7 +104,12 @@ class HangTest(HomeTestCase):
     def test_ctrl_c_and_sigterm_stop_the_walker(self):
         self.build()
         for sig in (signal.SIGINT, signal.SIGTERM):
-            proc = self.start("scan", "--stall-limit", "60", "--time-limit", "60", hang="Mail")
+            # A background test runner can pass SIG_IGN through exec to the tool.
+            previous = signal.signal(signal.SIGINT, signal.SIG_DFL)
+            try:
+                proc = self.start("scan", "--stall-limit", "60", "--time-limit", "60", hang="Mail")
+            finally:
+                signal.signal(signal.SIGINT, previous)
             walker = []
             deadline = time.monotonic() + 10
             while not walker and time.monotonic() < deadline:
@@ -116,7 +122,8 @@ class HangTest(HomeTestCase):
                 proc.communicate(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.communicate()
+                self._kill_leftovers()
+                proc.communicate(timeout=5)
                 self.fail(f"the scan ignored {sig.name}")
             self.assertNotEqual(proc.returncode, 0)
             self.assertEqual(self.leftovers(), [], sig.name)

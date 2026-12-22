@@ -203,6 +203,27 @@ item you keep still shows in a watch alert when it grows past the limit. The ale
 last line says how many items are undecided. When the last scan could not read folders an
 earlier scan measured, `undecided` says how many, since what is in them is not listed.
 
+## Clean history
+
+`clean --log` shows the last 10 cleans, newest last. Use `clean --log 25` for more
+or add `--json` for the plans and results. It only reads. Every `clean --apply`,
+including an existing weekly job after an update, records who started it, free space
+before and after, what went where, skips and failures. Items left alone are grouped
+by reason. Use `--json` for the full list. No schedule change is needed.
+“Did not finish” means the end was never recorded. A removal can finish just before
+the tool stops, so planned items with no recorded result show as “result not known”.
+
+For `docker rm -v`, “gone with the container” means an attached volume was absent
+when checked afterwards on the same Docker socket. Another program could have
+removed it. “Not known” means the tool could not confirm what happened.
+
+The state folder holds the scan history in `changes.jsonl` and the clean log in
+`~/.local/state/disk-tool/cleans.jsonl` (owner only, up to 200 runs or 5 MB).
+The newest run is always kept whole, even if it alone exceeds 5 MB.
+The tool writes before cleaning and after each item or batch. If it cannot start
+the log, cleaning stops. On a full disk it warns and keeps the lines in memory,
+retrying as it goes. If space never returns those lines can be lost.
+
 ## Private folders
 
 If a folder holds work whose contents must not show up anywhere, such as an employer's
@@ -214,7 +235,7 @@ checkout or client files, mark it private (Claude asks on the first run):
 
 The report then shows that folder as one line, its path and total size. Nothing inside it
 is listed, matched, saved with the scan, shown while scanning, or ever cleaned, and
-marking it also removes what earlier saved scans recorded inside it. `private list` shows
+marking it also removes details inside it from earlier scans and both logs. `private list` shows
 them and `private remove` undoes one. They live in `~/.config/disk-tool/private.json`.
 
 ## What it never does
@@ -248,6 +269,7 @@ $T scan             # what is on the disk, and what changed
 $T policy init      # write the safe default rules (policy show / policy set to change them)
 $T clean            # dry run: what the rules would remove
 $T clean --apply    # remove exactly that list
+$T clean --log      # what the last 10 cleans removed or left alone
 $T watch            # for a schedule: scan, log what changed, alert when space runs low
 $T schedule on      # the plan for a daily watch (--clean weekly adds a clean); --yes installs
 $T schedule check   # did the last scheduled run see everything?
@@ -264,7 +286,7 @@ Requirements: macOS and `python3` 3.9 or newer (it comes with the Xcode Command 
 ~/.local/share/disk-tool/install.sh --uninstall
 ```
 
-It removes the Claude skill link, your policy, the saved scans and the tool itself. If the
+It removes the Claude skill link, your policy, the saved scans, both logs and the tool itself. If the
 tool runs on a schedule, first run `~/.local/share/disk-tool/bin/disk-tool schedule off
 --yes`; the uninstaller stops and says so while its crontab lines, the app or its launchd
 agents are there, or when it cannot read your crontab.

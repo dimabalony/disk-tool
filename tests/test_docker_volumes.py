@@ -54,6 +54,9 @@ FAKE = textwrap.dedent('''\
         cid, = argv[2:]
         if cid in state.get("busy", []):
             sys.exit(1)
+        for name in containers[cid].get("volumes", []):
+            if name in vols and vols[name]["anonymous"] and not vols[name].get("shared"):
+                del vols[name]
         del containers[cid]
         with open(STATE, "w") as f:
             json.dump(state, f)

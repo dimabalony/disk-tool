@@ -120,6 +120,46 @@ class PrivateTest(HomeTestCase):
         rc, out = self.run_tool("scan")
         self.assert_no_secrets(out, "the scan after")
 
+    def saved(self):
+        with open(os.path.join(self.home, ".config/disk-tool/private.json")) as f:
+            return json.load(f)["folders"]
+
+    def spelled(self):
+        """build, but skips on a disk that tells capitals apart: there it is another folder."""
+        self.build()
+        if not os.path.isdir(os.path.join(self.home, "developer/acme")):
+            self.skipTest("the disk tells capitals apart")
+
+    def test_other_capitals_name_the_same_folder(self):
+        self.spelled()
+        self.run_tool("scan")
+        self.assertIn("~/Developer/Acme is private:", self.private_add("~/developer/ACME"))
+        self.assertIn("already private", self.private_add("developer/acme"))
+        self.private_add("developer/acme/Not/there")  # as typed from where it ends
+        self.assertEqual(self.saved(), ["Developer/Acme", "Developer/Acme/Not/there"])
+        with open(os.path.join(self.home, ".local/state/disk-tool/latest.json")) as f:
+            self.assert_no_secrets(f.read(), "the scan before")
+        self.assert_no_secrets(self.run_tool("scan", "--json")[1], "the scan after")
+        for path in ("DEVELOPER/acme/Not/there", "~/developer/acme"):
+            rc, out = self.run_tool("private", "remove", path)
+            self.assertEqual(rc, 0, out)
+        self.assertEqual(self.saved(), [])
+
+    def test_an_entry_saved_with_other_capitals_works(self):
+        self.spelled()
+        self.run_tool("scan")
+        path = os.path.join(self.home, ".config/disk-tool/private.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"folders": ["developer/acme"]}, f)
+        self.assert_no_secrets(self.run_tool("scan", "--json")[1], "the scan after")
+        self.assertIn("~/Developer/Acme", self.run_tool("private", "list")[1])
+        self.assertIn("~/Developer/Acme is private:", self.private_add("~/Developer/Acme"))
+        self.assertEqual(self.saved(), ["Developer/Acme"])
+        for name in ("latest.json", "previous.json"):  # what the scan before had named
+            with open(os.path.join(self.home, ".local/state/disk-tool", name)) as f:
+                self.assert_no_secrets(f.read(), name)
+
     def test_a_folder_inside_that_never_answers_names_only_the_private_folder(self):
         self.build()
         self.private_add("~/Developer/Acme")

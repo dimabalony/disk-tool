@@ -98,8 +98,10 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      removes it only with the chat. Each goes to the Trash on its own when nothing in it
      changed for the days. It stays while a running program has its working folder in it,
      and when a git project in it has uncommitted, unpushed or stashed work. A repository
-     with commits and no remote counts as unpushed. If the tool cannot see where programs
-     work, it leaves all of them. A folder that cannot be moved to the Trash stays too.
+     with commits and no remote counts as unpushed, and so do commits on no branch
+     (detached HEAD). Repositories below a `pytest-of-*` folder are left over from test runs
+     and do not count, whatever is in them. If the tool cannot see where programs work, it
+     leaves all chat folders. One that cannot be moved to the Trash stays too.
    - **What the tool moved to the Trash** takes up space until the Trash is emptied. With
      `policy set moved-to-trash clean` a later clean **deletes it for good**, 7 days after
      the move (`--older-than-days` changes that). The dry run lists these apart, under
@@ -286,7 +288,8 @@ them and `private remove` undoes one. They live in `~/.config/disk-tool/private.
 - Remove your own files (*user*) or anything it does not recognise (*unknown*).
 - Look inside another account's folder, or remove anything outside your home folder.
 - Follow a link out of your home folder, or touch a git project with uncommitted or
-  unpushed work.
+  unpushed work. The one exception: test repositories below `pytest-of-*` in an Orca
+  chat's scratch folder.
 - Run `docker system prune`, `docker volume prune` or anything with `--force`. With the
   `docker-volumes` rule on, it reads through the `docker` command (which talks to the Docker
   it is set up for, normally the one on this Mac) and removes only listed volumes with

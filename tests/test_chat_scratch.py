@@ -195,6 +195,94 @@ class ChatScratchTest(HomeTestCase):
                               ("stashed", "stashed changes"), ("no remote", "not pushed")):
             self.assertIn(reason, left[folders[state]], state)
 
+    def clone(self, rel, pushed=True):
+        """A repository with one commit, pushed to a remote outside the chat folder."""
+        repo = os.path.dirname(self.write(f"{SCRATCH}/{rel}/README", 10))
+        git(repo, "init", "-q")
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "first")
+        if pushed:
+            remote = os.path.join(self.outside, rel.replace("/", "-") + ".git")
+            git(self.outside, "init", "-q", "--bare", remote)
+            git(repo, "remote", "add", "origin", remote)
+            git(repo, "push", "-q", "origin", "main")
+        return repo
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_commits_on_no_branch_keep_the_folder(self):
+        for n in range(4):
+            repo = self.clone(f"{str(n) * 32}/clone")
+            if n:
+                git(repo, "checkout", "-q", "--detach")
+            if n > 1:
+                git(repo, "commit", "-q", "--allow-empty", "-m", "only here")
+            if n == 3:  # the same, but the remote has it
+                git(repo, "push", "-q", "origin", "HEAD:refs/heads/other")
+        remove, left = self.plan()
+        self.assertEqual(remove, {"0" * 32, "1" * 32, "3" * 32})
+        self.assertIn(f"git project ~/{SCRATCH}/{'2' * 32}/clone has commits on no branch",
+                      left["2" * 32])
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_commits_made_on_no_branch_after_the_dry_run(self):
+        repo = self.clone(f"{IDLE}/clone")
+        git(repo, "checkout", "-q", "--detach")
+        self.ok("scan")
+        self.ok("clean")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "only here")
+        self.assertIn("commits on no branch", self.ok("clean", "--apply"))
+        self.assertTrue(os.path.exists(repo))
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_a_head_git_cannot_follow_keeps_the_folder(self):
+        self.clone(f"{IDLE}/clone")
+        ask = self.tool._git
+
+        def broken(repo, *argv):
+            return None if argv[0] == "log" and "HEAD" in argv else ask(repo, *argv)
+        git(os.path.join(self.home, SCRATCH, IDLE, "clone"), "checkout", "-q", "--detach")
+        with patch.object(self.tool, "_git", broken):
+            self.assertIn("could not be checked", self.plan()[1][IDLE])
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_repositories_made_by_pytest_do_not_count(self):
+        tests = f"{IDLE}/tmp/pytest-of-someone/pytest-0/test_x0/repo"
+        self.clone(tests, pushed=False)
+        self.write(f"{SCRATCH}/{tests}/unsaved", 10)
+        self.clone(f"{FRESH}/pytest-of-someone/pytest-1/repo", pushed=False)
+        self.clone(f"{FRESH}/work", pushed=False)  # real work next to them still counts
+        names = {"1" * 32: "pytest-of-someone", "2" * 32: "my-pytest-of-x/repo",
+                 "3" * 32: "pytest/repo"}  # not below a pytest-of- folder
+        for name, rel in names.items():
+            self.clone(f"{name}/{rel}", pushed=False)
+        asked, ask = [], self.tool._git_proc
+
+        def spy(repo, *argv, **more):
+            asked.append(repo)
+            return ask(repo, *argv, **more)
+        with patch.object(self.tool, "_git_proc", spy):
+            remove, left = self.plan()
+        self.assertEqual(remove, {IDLE})
+        self.assertIn("/work has commits that are not pushed", left[FRESH])
+        self.assertEqual(set(left), {FRESH} | set(names))
+        self.assertTrue(asked)
+        self.assertFalse([r for r in asked if "/pytest-of-someone/" in r])  # never asked
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_other_rows_keep_the_check_they_had(self):
+        # one row cleaned as a whole, and one cleaned part by part like the chats
+        for item, folder in (("library-caches", "Caches/com.example"),
+                             ("xcode-derived-data", "Developer/Xcode/DerivedData/App")):
+            self.ok("policy", "set", item, "clean", "--older-than-days", "1")
+            repo = self.clone(f"../../../{folder}.detached/clone")
+            git(repo, "checkout", "-q", "--detach")
+            git(repo, "commit", "-q", "--allow-empty", "-m", "only here")
+            self.clone(f"../../../{folder}.tests/pytest-of-someone/repo", pushed=False)
+        remove, left = self.plan()
+        self.assertEqual(remove, {"com.example.detached", "App.detached"})
+        for name in ("com.example.tests", "App.tests"):
+            self.assertIn("not pushed", left[name])
+
 
 if __name__ == "__main__":
     unittest.main()

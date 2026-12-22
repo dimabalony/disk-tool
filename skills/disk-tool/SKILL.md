@@ -114,7 +114,8 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    outside the total. Never remove containers yourself.
    Scratch folders of idle Orca chats need `disk-tool policy set orca-chat-scratch clean`
    (7 days by default). Each chat's folder goes to the Trash on its own. One that a running
-   program works in, or that holds git work not saved elsewhere, stays. Say before turning
+   program works in, or that holds git work not saved elsewhere, stays (test repositories
+   below a `pytest-of-*` folder do not count as work). Say before turning
    it on that reports an agent left only there go too.
    What the tool moved to the Trash goes for good only with `disk-tool policy set
    moved-to-trash clean` (7 days after the move by default). Before turning it on, say

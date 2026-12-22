@@ -3250,6 +3250,27 @@ def git_check(home, path, git_dirs):
     return None
 
 
+def chat_git_check(home, path, git_dirs):
+    """git_check for one Orca chat's scratch folder. Repositories below a pytest-of-* folder
+    are leftovers of test runs: they do not count and git is not asked about them. In the
+    others, commits on no branch count as unpushed too: agents often work that way."""
+    git_dirs = [repo for repo in git_dirs
+                if not any(part.startswith("pytest-of-")
+                           for part in os.path.relpath(repo, path).split(os.sep)[:-1])]
+    reason = git_check(home, path, git_dirs)  # first: it refuses a config that runs programs
+    for repo in git_dirs if reason is None else ():
+        if (_git(repo, "symbolic-ref", "-q", "HEAD") or "").startswith("refs/heads/"):
+            continue  # on a branch, which git_check compared
+        loose = _git(repo, "log", "HEAD", "--not", "--branches", "--remotes", "--oneline",
+                     "-n", "1")
+        name = disp(os.path.relpath(repo, home))
+        if loose is None:
+            return f"git project {name} could not be checked"
+        if loose.strip():
+            return f"git project {name} has commits on no branch (detached HEAD), not pushed"
+    return reason
+
+
 def _measure_reason(m):
     """Why a measured item (or unit) cannot be removed, before age, or None."""
     if m["no_answer"]:
@@ -3727,7 +3748,8 @@ def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, poli
                     reason = (f"it holds {disp(found[0]['rel'])} ({found[1].kind}), "
                               f"which your policy does not clean")
                 else:
-                    reason = git_check(home, unit["path"], m["git"])
+                    check = chat_git_check if row["id"] == CHAT_SCRATCH else git_check
+                    reason = check(home, unit["path"], m["git"])
         unit["reason"] = reason
         out.append(unit)
     return out
@@ -6267,7 +6289,8 @@ What it does
            Scratch folders of Orca chats: with `{name} policy set orca-chat-scratch clean`
            (7 days unless you say) each chat's folder goes when nothing in it changed for
            the days, no running program works in it and its git projects have no unsaved
-           or unpushed work. What cannot be moved to the Trash stays.
+           or unpushed work (commits on no branch count too; test repositories below a
+           pytest-of-* folder do not). What cannot be moved to the Trash stays.
            What this tool moved to the Trash: with `{name} policy set moved-to-trash clean`
            a clean deletes it for good 7 days after the move (unless you say). Only the
            very thing the clean log names, checked by its identity on the disk, never by
@@ -6322,7 +6345,8 @@ What it never does
   - It never removes your own files (user) or anything it does not recognise (unknown).
   - It never opens another account's folder, and never removes anything outside your
     home folder; it never follows links out of it,
-    and never touches a git project with uncommitted or unpushed work. Its git
+    and never touches a git project with uncommitted or unpushed work (except test
+    repositories below pytest-of-* in an Orca chat's scratch folder). Its git
     checks only read (`git status` does not even refresh the index); the one git
     command that changes anything is `git worktree remove`, for a listed worktree.
     It never removes Docker's disk image, and never runs `docker system prune`,

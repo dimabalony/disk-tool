@@ -240,7 +240,8 @@ tool compares them for the dry run, for `--apply`, and once more right before it
 These stay for as long as that is so, and the dry run says why for each one the log names:
 
 - anything you put in the Trash yourself, also under the same name, or took out and put back;
-- anything that changed or was written into since the move, or that a running program uses;
+- anything that changed or was written into since the move (a write that puts the old date
+  back is not seen), or that a running program uses;
 - a link, a private folder, anything with another disk in it or that macOS kept closed (a
   scheduled run may need Full Disk Access to look into the Trash);
 - what a version before this one moved, or a clean that was stopped before it wrote it down;

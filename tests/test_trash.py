@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+import unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -358,6 +359,7 @@ class TrashRecordTest(TrashCase):
             self.assertIn("damaged", self.plan()["skipped"], bad)
             self.log.write_text(whole)
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
     def test_an_unreadable_record(self):
         self.move()
         self.log.chmod(0)

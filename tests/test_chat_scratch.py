@@ -338,11 +338,12 @@ class ChatScratchTest(HomeTestCase):
     def test_a_worktree_elsewhere_keeps_its_repository(self):
         folders = {}
         for n, where in enumerate(("elsewhere", "same chat", "gone", "of a submodule", "closed",
-                                   "locked")):
+                                   "locked", "line\nbreak", "line\rbreak")):
             name = folders[where] = str(n) * 32
             repo = self.clone(f"{name}/clone")
             tree = (os.path.join(self.home, SCRATCH, name, "tree") if where == "same chat"
                     else os.path.join(self.outside, f"tree {n}"))
+            tree += where[4:] if where.startswith("line") else ""
             if where == "of a submodule":
                 source = self.clone("../elsewhere/clone")
                 git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source,
@@ -364,7 +365,7 @@ class ChatScratchTest(HomeTestCase):
         self.assertIn(f"git project ~/{SCRATCH}/{'0' * 32}/clone has a worktree outside this "
                       "folder", left[folders["elsewhere"]])
         self.assertIn("/sub has a worktree outside", left[folders["of a submodule"]])
-        for where in ("closed", "locked"):
+        for where in ("closed", "locked", "line\nbreak", "line\rbreak"):
             self.assertIn("has a worktree outside", left[folders[where]])
 
     @unittest.skipUnless(HAS_GIT, "needs git")

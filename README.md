@@ -236,7 +236,7 @@ or `schedule on --clean daily`.
 The clean log is the only proof of what the tool moved. For each thing it holds the disk,
 the inode, when the thing was made and when it was moved, read from the thing itself. The
 tool compares them for the dry run, for `--apply`, and once more right before it deletes.
-These always stay, and the dry run says why for each one the log names:
+These stay for as long as that is so, and the dry run says why for each one the log names:
 
 - anything you put in the Trash yourself, also under the same name, or took out and put back;
 - anything that changed or was written into since the move, or that a running program uses;

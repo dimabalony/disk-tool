@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 from helpers import TOOL, HomeTestCase, load_tool
 
@@ -203,12 +204,11 @@ class MeasuringTest(HomeTestCase):
     def test_time_limit_reports_incomplete(self):
         for i in range(50):
             self.write(f"Developer/p{i}/file", 1024)
-        result, _ = self.scan(time_limit=0)
-        self.assertFalse(result["complete"])
-        self.assertIn("time limit", result["incomplete_reason"])
-        rc, out = self.run_tool("scan", "--time-limit", "0", "--json")
+        with patch.dict(os.environ, {"DISK_TOOL_TEST_HANG": "p7"}):
+            rc, out = self.run_tool("scan", "--time-limit", "5", "--json")
         data = json.loads(out)
         self.assertFalse(data["complete"])
+        self.assertIn("time limit", data["incomplete_reason"])
         rc, out = self.run_tool("scan")
         self.assertIn("stopped early", out)  # no comparison against an incomplete scan
 

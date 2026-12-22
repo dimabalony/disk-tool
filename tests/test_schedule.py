@@ -149,7 +149,7 @@ class CronTest(ScheduleCase):
 
     def test_a_scheduled_run_may_take_an_hour(self):
         self.run_tool("policy", "init")
-        self.assertIn("each step stops after 60 min at most",
+        self.assertIn("each look at the disk stops after 60 min at most",
                       self.run_tool("schedule", "on", "--clean", "daily")[1])
         self.run_tool("scan")
         limits = []

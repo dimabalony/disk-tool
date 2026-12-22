@@ -114,8 +114,9 @@ class TrashRuleTest(TrashCase):
         thing = "~/.Trash/com.example.old"
         self.ok("policy", "set", thing, "clean", "--older-than-days", "90")
         self.assertEqual([r["rel"] for r in self.plan()["delete"]], [".Trash/com.example.other"])
-        self.ok("clean")
+        self.assertIn("7 days ago or earlier:", self.ok("clean"))
         out = self.ok("clean", "--apply")
+        self.assertIn("after 7 days there (or the days of its own rule), the next", out)
         self.assertTrue((self.trash / "com.example.old").exists())
         self.assertIn("the next from " + self.tool.when(time.time() + 90 * 86400)[:10], out)
         self.ok("policy", "set", thing, "clean", "--older-than-days", "3")
@@ -123,6 +124,9 @@ class TrashRuleTest(TrashCase):
         self.ok("clean")
         self.ok("clean", "--apply")
         self.assertFalse((self.trash / "com.example.old").exists())
+        self.move()  # again, after the last scan: the rule is still there
+        self.clock(4)
+        self.assertIn("7 days ago or earlier (or the days of its own rule):", self.ok("clean"))
 
     def test_a_run_for_named_paths_deletes_nothing_from_the_trash(self):
         self.move()
@@ -275,6 +279,7 @@ class TrashProofTest(TrashCase):
         self.ok("clean")
         out = self.ok("clean", "--apply")
         self.assertIn("1 thing this tool may have moved to the Trash", out)
+        self.assertIn("stays there for now (`disk-tool clean` says why)", out)
         self.assertNotIn("the next from", out)  # no date for what will not go
 
     def test_written_a_moment_after_the_move_and_a_moment_before(self):

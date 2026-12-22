@@ -601,6 +601,15 @@ def _refusal(exc):
     return "error"
 
 
+def _is_gone(path):
+    """Whether nothing is at `path`. Not allowed to look is not gone."""
+    try:
+        os.lstat(path)
+    except OSError as exc:
+        return _refusal(exc) == "gone"
+    return False
+
+
 NOT_MEASURED_TEXT = {
     "privacy": "macOS privacy protection",
     "no-answer": "macOS did not answer (privacy prompt?)",
@@ -1166,14 +1175,17 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
             row["part_of"] = "/".join(target.rel)
         not_measured.append(row)
 
+    def nothing(why):  # without the home folder's own list there is no scan to save
+        raise PolicyError(f"{why}, so nothing was measured; try again later")
+
     def on_listing(rel, owner, msg):
         stats["folders"] += 1
         chain = chains.pop(rel, ())
         if "err" in msg:
+            if not rel:
+                nothing("your home folder could not be read")
             if msg["err"] == "gone":
                 return {}
-            if not rel:
-                raise SystemExit(f"{NAME}: cannot read {home}")
             blocked(rel, owner, msg["err"])
             unseen(chain, owner)
             return {}
@@ -1259,6 +1271,9 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
         return subs
 
     def on_no_answer(rel, owner, why, waited):
+        if not rel:
+            nothing("macOS did not answer for your home folder" if why == "no-answer" else
+                    "your home folder could not be read")
         blocked(rel, owner, why)
         unseen(chains.pop(rel, ()), owner)
         no_answer.append(rel)
@@ -1293,13 +1308,15 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
                         on_no_answer=on_no_answer, on_skipped=on_skipped,
                         on_progress=on_progress if progress else None)
 
+    cut_why = (f"after the time limit ({_duration(time_limit)})" if cut == "time" else
+               "because the tool's helper process did not start (is this Mac very busy?)")
+    if () in pending:
+        nothing(f"stopped {cut_why} before your home folder answered")
+
     # What the time limit left out: the items concerned are only partly measured.
     areas = {}
     for rel, owner in pending.items():
         unseen(chains.pop(rel, ()))
-        if not rel:
-            areas[()] = "not started"
-            continue
         (owner if owner is not None else anchor(rel[0])).partial = True
         area = rel[:2] if rel[0] == "Library" and len(rel) >= 2 else rel[:1]
         if rel == area or areas.get(area) != "not started":
@@ -1316,9 +1333,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
     records.sort(key=lambda r: -r["bytes"])
     reasons = []
     if cut:
-        why = (f"after the time limit ({_duration(time_limit)})" if cut == "time" else
-               "because the tool's helper process did not start (is this Mac very busy?)")
-        reasons.append(f"stopped {why}; sizes are at least what is shown")
+        reasons.append(f"stopped {cut_why}; sizes are at least what is shown")
     skipped = sum(r.get("count", 0) for r in not_measured if r["reason"].startswith("skipped"))
     if no_answer or skipped:
         text = (f"macOS did not answer for {len(no_answer)} folder"
@@ -2847,26 +2862,24 @@ def cmd_private(args, home):
         return 0
     rel = _private_rel(home, args.path)
     same = {f for f in folders if f == rel or _as_on_disk(home, f) == rel}
-    add, already = args.private_cmd == "add", same == {rel}
-    if not add and not same:
-        print(f"{disp(rel)} was not private.")
-        return 1
-    if add and not already:
-        _write_json(path, {"about": PRIVATE_ABOUT, "folders": sorted({*folders} - same | {rel})})
-    if not already:  # new, or saved with other capitals, which hid it from no scan
-        scrub_saved(home, rel)
-    if add or not already:
-        # Retry a failed rewrite without invalidating later dry runs.
-        try:
-            trim_clean_log(home, rel)
-        except OSError as exc:
-            raise PolicyError(f"{disp(rel)} is private, but the clean log could not be rewritten "
-                              f"({exc.strerror}). Please try again with "
-                              f"`private {args.private_cmd}`.")
-    if not add:
+    if args.private_cmd == "remove":
+        if not same:
+            print(f"{disp(rel)} was not private.")
+            return 1
         _write_json(path, {"about": PRIVATE_ABOUT, "folders": sorted({*folders} - same)})
         print(f"{disp(rel)} is no longer private; the next scan lists what is inside it.")
-    elif already:
+        return 0
+    already = same == {rel}
+    if not already:  # new, or saved with other capitals, which hid it from no scan
+        _write_json(path, {"about": PRIVATE_ABOUT, "folders": sorted({*folders} - same | {rel})})
+        scrub_saved(home, rel)
+    # Retry a failed rewrite without invalidating later dry runs.
+    try:
+        trim_clean_log(home, rel)
+    except OSError as exc:
+        raise PolicyError(f"{disp(rel)} is private, but the clean log could not be rewritten "
+                          f"({exc.strerror}). Please try again with `private add`.")
+    if already:
         print(f"{disp(rel)} is already private.")
     else:
         note = "" if os.path.isdir(os.path.join(home, rel)) else " (it does not exist yet)"
@@ -3366,10 +3379,13 @@ def chat_git_check(home, path, git_dirs, bare):
         if not common or trees is None:
             return f"git project {name} could not be checked"
         # its history is in this folder: moved, it is lost for the worktrees elsewhere
-        if os.path.realpath(os.path.join(repo, common.rstrip("\n"))).startswith(inside) and any(
-                os.path.lexists(tree) and not os.path.realpath(tree).startswith(inside)
-                for tree in re.findall(r"^worktree (.+)$", trees, re.M)):
-            return f"git project {name} has a worktree outside this folder"
+        if os.path.realpath(os.path.join(repo, common.rstrip("\n"))).startswith(inside):
+            for block in trees.split("\n\n"):
+                tree = block.split("\n", 1)[0][len("worktree "):]
+                if tree and not os.path.realpath(tree).startswith(inside) and (
+                        # locked: on a disk that is not always there
+                        re.search(r"^locked\b", block, re.M) or not _is_gone(tree)):
+                    return f"git project {name} has a worktree outside this folder"
         if (_git(repo, "symbolic-ref", "-q", "HEAD") or "").startswith("refs/heads/"):
             continue  # on a branch, which git_check compared
         loose = _git(repo, "log", "HEAD", "--not", "--branches", "--remotes", "--oneline",
@@ -4861,20 +4877,26 @@ def _things(rows):
     return f"{len(rows):,} thing{'s' if len(rows) != 1 else ''}"
 
 
-def _report_trash_plan(plan):
+def _own_rule(policy, rows, days):
+    """Whether a rule for one thing gives one of `rows` other days than the general rule."""
+    return any(_trash_days(policy, r["rel"], days) != days for r in rows)
+
+
+def _report_trash_plan(plan, policy):
     """The dry run's part about the Trash."""
-    days = _days_text(plan["older_than_days"])
+    days = plan["older_than_days"]
+    own = " (or the days of its own rule)" if _own_rule(policy, plan["delete"], days) else ""
     if plan["skipped"]:
         print(f"Trash: nothing is deleted from it, {plan['skipped']}.")
     if plan["delete"]:
         print(f"Would delete for good from the Trash {_things(plan['delete'])}, "
               f"{fmt_bytes(sum(r['bytes'] for r in plan['delete']))}, that this tool moved "
-              f"there {days} ago or earlier:")
+              f"there {_days_text(days)} ago or earlier{own}:")
         for r in plan["delete"]:
             print(f"  {fmt_bytes(r['bytes']):>9}  {disp(r['rel'])}  (was {r['name']}, moved "
                   f"{when(r['moved'])})")
     if plan["left_alone"]:
-        print("Stays in the Trash until you empty it:")
+        print("Stays in the Trash for now:")
         for r in plan["left_alone"]:
             print(f"  {disp(r['rel'])}: {r['reason']}")
 
@@ -4891,8 +4913,8 @@ def _report_waiting(home, private, policy, days, in_trash, plan):
     waiting = [r for r in waiting if r["rel"] not in held]
     if stays and days is not None:
         print(f"{_things(stays)} this tool may have moved to the Trash "
-              f"({fmt_bytes(sum(r['bytes'] for r in stays))}) will not be deleted by it; "
-              f"`{NAME} clean` says why. Empty the Trash to get that space back.")
+              f"({fmt_bytes(sum(r['bytes'] for r in stays))}) stay{'s' if len(stays) == 1 else ''} "
+              f"there for now (`{NAME} clean` says why). Empty the Trash to have that space now.")
     total = max(in_trash, sum(r["bytes"] for r in waiting))
     if not total:
         return
@@ -4906,8 +4928,9 @@ def _report_waiting(home, private, policy, days, in_trash, plan):
         return
     first = when(min(r["moved"] + _trash_days(policy, r["rel"], days) * 86400
                      for r in waiting))[:10]
-    print(f"{text}. A clean deletes each thing for good after {_days_text(days)} there, the "
-          f"next from {first}. To have the space now, empty the Trash.")
+    own = " (or the days of its own rule)" if _own_rule(policy, waiting, days) else ""
+    print(f"{text}. A clean deletes each thing for good after {_days_text(days)} there{own}, "
+          f"the next from {first}. To have the space now, empty the Trash.")
 
 
 def _docker_problem(message):
@@ -4986,7 +5009,7 @@ def cmd_clean(args, home):
         if notes:
             plan["notes"] = notes
         _write_json(plan_file, plan)
-        return _report_plan(args, scan, rows, recent, docker, containers, trash)
+        return _report_plan(args, policy, scan, rows, recent, docker, containers, trash)
     saved = _read_json(plan_file)
     if (not saved or saved.get("home") != home
             or not -60 <= _now() - saved.get("created_epoch", 0) <= PLAN_MAX_AGE):
@@ -5215,7 +5238,7 @@ def _why_text(r):
     return f"{text}; {r['comes_back']}"
 
 
-def _report_plan(args, scan, rows, recent, docker=None, containers=None, trash=None):
+def _report_plan(args, policy, scan, rows, recent, docker=None, containers=None, trash=None):
     keep = [r for r in rows if r["remove"]]
     left = [r for r in rows if not r["remove"]]
     total = sum(r["bytes"] for r in keep)
@@ -5260,7 +5283,7 @@ def _report_plan(args, scan, rows, recent, docker=None, containers=None, trash=N
               "Nothing else to remove.")
     if trash and (trash["delete"] or trash["left_alone"] or trash["skipped"]):
         print()
-        _report_trash_plan(trash)
+        _report_trash_plan(trash, policy)
         count += len(trash["delete"])
     if left:
         print()
@@ -6077,7 +6100,7 @@ def _schedule(args, home):
                 print(f"    launchctl bootout {_domain()}/{agent_label(job)} (if loaded)")
             print(f"    launchctl bootstrap {_domain()} {shlex.quote(path)}")
     if turn_on:
-        print(f"  each step stops after {_duration(SCHEDULED_TIME_LIMIT)} at most")
+        print(f"  each look at the disk stops after {_duration(SCHEDULED_TIME_LIMIT)} at most")
     if turn_on and args.clean == "off":
         had = "clean" in agents or any("clean --apply" in line for line, _ in ours)
         print("  no scheduled clean" + (" (removes the one there now)" if had
@@ -6710,7 +6733,7 @@ def main(argv=None):
                "undecided": cmd_undecided, "schedule": cmd_schedule}[args.cmd]
     try:
         writing = ((args.cmd == "clean" and args.log is None)
-                   or (args.cmd == "private" and args.private_cmd != "list"))
+                   or (args.cmd == "private" and args.private_cmd == "add"))
         if writing and os.path.isdir(state_dir(home)):
             fd = os.open(state_dir(home), os.O_RDONLY)
             try:

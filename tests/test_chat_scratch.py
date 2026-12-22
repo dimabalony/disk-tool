@@ -337,7 +337,8 @@ class ChatScratchTest(HomeTestCase):
     @unittest.skipUnless(HAS_GIT, "needs git")
     def test_a_worktree_elsewhere_keeps_its_repository(self):
         folders = {}
-        for n, where in enumerate(("elsewhere", "same chat", "gone", "of a submodule")):
+        for n, where in enumerate(("elsewhere", "same chat", "gone", "of a submodule", "closed",
+                                   "locked")):
             name = folders[where] = str(n) * 32
             repo = self.clone(f"{name}/clone")
             tree = (os.path.join(self.home, SCRATCH, name, "tree") if where == "same chat"
@@ -350,13 +351,21 @@ class ChatScratchTest(HomeTestCase):
                 git(repo, "push", "-q", "origin", "main")
                 repo += "/sub"
             git(repo, "worktree", "add", "-q", "--detach", tree)
-            if where == "gone":
+            if where == "closed":  # what is in it can still be there, only not seen
+                os.renames(tree, os.path.join(self.outside, "closed", "tree"))
+                git(repo, "worktree", "repair", os.path.join(self.outside, "closed", "tree"))
+                os.chmod(os.path.join(self.outside, "closed"), 0)
+            if where == "locked":  # for a disk that is not always there
+                git(repo, "worktree", "lock", "--reason", "on a disk", tree)
+            if where in ("gone", "locked"):
                 shutil.rmtree(tree)
         remove, left = self.plan()
         self.assertEqual(remove, {folders["same chat"], folders["gone"]})
         self.assertIn(f"git project ~/{SCRATCH}/{'0' * 32}/clone has a worktree outside this "
                       "folder", left[folders["elsewhere"]])
         self.assertIn("/sub has a worktree outside", left[folders["of a submodule"]])
+        for where in ("closed", "locked"):
+            self.assertIn("has a worktree outside", left[folders[where]])
 
     @unittest.skipUnless(HAS_GIT, "needs git")
     def test_git_is_asked_again_directly_before_the_move(self):

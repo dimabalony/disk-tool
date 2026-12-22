@@ -111,6 +111,20 @@ class HomeTestCase(unittest.TestCase):
         os.chmod(path, 0o755)
         self.tool.LSOF = path
 
+    def waits(self):
+        """A list that gets, for each folder that does not answer, how long the scan waited
+        for it: what a busy Mac does not change, unlike the time a scan takes."""
+        waits, walk = [], self.tool.walk
+
+        def watched(*args, on_no_answer, **kwargs):
+            def told(rel, ctx, why, waited):
+                waits.append(waited)
+                on_no_answer(rel, ctx, why, waited)
+            return walk(*args, on_no_answer=told, **kwargs)
+
+        self.tool.walk = watched
+        return waits
+
     # running the tool in-process
     def run_tool(self, *argv):
         out, err = io.StringIO(), io.StringIO()

@@ -155,17 +155,46 @@ class PrivateTest(HomeTestCase):
             json.dump({"folders": ["developer/acme"]}, f)
         with patch.object(self.tool, "_as_on_disk", side_effect=AssertionError("looked")):
             self.run_tool("scan")  # only `add` and `remove` look at the disk for it
-        for how, left in (("add", ["Developer/Acme"]), ("remove", [])):
-            with open(path, "w") as f:
-                json.dump({"folders": ["developer/acme"]}, f)
-            self.run_tool("scan")
-            rc, out = self.run_tool("private", how, "~/Developer/Acme")
+        rc, out = self.run_tool("private", "add", "~/Developer/Acme")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("already", out)
+        self.assertEqual(self.saved(), ["Developer/Acme"])
+        for name in ("latest.json", "previous.json"):  # what the scans had named
+            with open(os.path.join(self.home, ".local/state/disk-tool", name)) as f:
+                self.assert_no_secrets(f.read(), name)
+
+    def test_remove_changes_nothing_but_the_list_of_private_folders(self):
+        self.spelled()
+        self.run_tool("scan")
+        rel = "Developer/Acme/secret-project-zebra/node_modules"
+        for argv in (("clean", "--path", rel), ("clean", "--path", rel, "--apply"),
+                     ("policy", "set", "~/" + rel, "keep")):
+            rc, out = self.run_tool(*argv)
             self.assertEqual(rc, 0, out)
-            self.assertNotIn("already", out)
-            self.assertEqual(self.saved(), left)
-            for name in ("latest.json", "previous.json"):  # what the scans had named
-                with open(os.path.join(self.home, ".local/state/disk-tool", name)) as f:
-                    self.assert_no_secrets(f.read(), name)
+        private = os.path.join(self.home, ".config/disk-tool/private.json")
+
+        def rest():
+            files = {}
+            for folder in (".config/disk-tool", ".local/state/disk-tool"):
+                for top, _dirs, names in os.walk(os.path.join(self.home, folder)):
+                    for name in names:
+                        path = os.path.join(top, name)
+                        if path != private:
+                            with open(path, "rb") as f:
+                                files[path] = f.read()
+            return files
+
+        before = rest()
+        for name in ("policy.json", "latest.json", "cleans.jsonl"):
+            self.assertTrue(any(path.endswith(name) and b"zebra/node_modules" in data
+                                for path, data in before.items()), name)
+        for spelled in ("developer/acme", "Developer/Acme"):
+            with open(private, "w") as f:
+                json.dump({"folders": [spelled]}, f)
+            rc, out = self.run_tool("private", "remove", "~/Developer/Acme")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.saved(), [])
+            self.assertEqual(rest(), before)
 
     def test_a_folder_inside_that_never_answers_names_only_the_private_folder(self):
         self.build()

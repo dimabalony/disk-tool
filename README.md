@@ -213,7 +213,8 @@ readable this time: N folders (X at the last scan); sizes there are not compared
 dropped by more than 5 GB since the last scan, or one item grew by more than 3 GB
 (`--min-free-gb`, `--max-drop-gb`, `--max-item-growth-gb` change these). An alert prints
 the free space and the biggest causes, shows a macOS notification (`--no-notify` turns it
-off) and exits with code 3; otherwise it prints one line and exits with 0.
+off) and exits with code 3; otherwise it prints one line and exits with 0. A run that could
+measure nothing (the home folder did not answer) saves nothing, adds no line and exits with 2.
 `watch --log [N]` prints the last N runs in plain words. Private folders appear there as
 their path and total only.
 

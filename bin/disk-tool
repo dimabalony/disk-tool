@@ -1040,8 +1040,7 @@ def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_
             if on_skipped:
                 on_skipped(p, rows, why)
 
-    def give_up(w, stalled):
-        waited = limit_for(w)
+    def give_up(w, waited, stalled):
         stuck = w.current
         w.close()
         walkers.remove(w)
@@ -1111,8 +1110,9 @@ def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_
                     handle(w, json.loads(line))
             now = time.monotonic()
             for w in busy:
-                if w in dead or (w.busy and now - w.last >= limit_for(w)):
-                    if not give_up(w, stalled=w not in dead):
+                limit = limit_for(w)
+                if w in dead or (w.busy and now - w.last >= limit):
+                    if not give_up(w, limit, stalled=w not in dead):
                         cut = "helper"
                         break
             if cut:
@@ -6400,7 +6400,7 @@ def schedule_check(home):
         verdict, why = "not known", f"nothing is scheduled by {NAME}"
     print(f"Full coverage: {verdict}: {why}.")
     if by:
-        print(line(by, f"last scheduled run, by {RUN_BY_TEXT[by]}"))
+        print(line(by, f"last scheduled run that finished, by {RUN_BY_TEXT[by]}"))
     for other in ("launchd", "cron"):
         if records[other] and other != by:
             print(line(other, f"history, by {RUN_BY_TEXT[other]}, not the schedule there now"))
@@ -6732,9 +6732,11 @@ def main(argv=None):
                "clean": cmd_clean, "private": cmd_private, "watch": cmd_watch,
                "undecided": cmd_undecided, "schedule": cmd_schedule}[args.cmd]
     try:
-        writing = ((args.cmd == "clean" and args.log is None)
-                   or (args.cmd == "private" and args.private_cmd == "add"))
-        if writing and os.path.isdir(state_dir(home)):
+        private = args.cmd == "private" and args.private_cmd != "list"
+        if private:  # several at once on a first run must wait for each other too
+            os.makedirs(state_dir(home), mode=0o700, exist_ok=True)
+        if private or (args.cmd == "clean" and args.log is None
+                       and os.path.isdir(state_dir(home))):
             fd = os.open(state_dir(home), os.O_RDONLY)
             try:
                 _lock_state(fd)

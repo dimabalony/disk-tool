@@ -912,6 +912,8 @@ class CheckTest(ScheduleCase):
         rc, out = self.check()
         self.assertEqual(rc, 0, out)
         self.assertIn("Full coverage: yes", out)
+        # a later run that saved nothing left no record, so this may not be the last one
+        self.assertIn("last scheduled run that finished, by launchd", out)
 
     def test_equal_counts_alone_are_not_a_yes(self):
         self.scan_as("terminal", ["Library/x"])

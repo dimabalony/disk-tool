@@ -1,13 +1,18 @@
 """Private folders: one line with the path and total size, nothing inside ever named."""
 
 import contextlib
+import errno
 import io
 import json
 import os
+import select
 import stat
+import subprocess
+import sys
+import time
 from unittest.mock import patch
 
-from helpers import HomeTestCase
+from helpers import TOOL, HomeTestCase
 
 KB = 1024
 SECRETS = ("zebra", "quokka", "ClientDocs", "secret-project")
@@ -195,6 +200,46 @@ class PrivateTest(HomeTestCase):
             self.assertEqual(rc, 0, out)
             self.assertEqual(self.saved(), [])
             self.assertEqual(rest(), before)
+
+    def at_once(self, saved, *commands):
+        """Two processes on a home without a state folder. The list of private folders is a
+        pipe at first, so the one that reads it stands still until the other one waits."""
+        path = os.path.join(self.home, ".config/disk-tool/private.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.assertFalse(os.path.exists(self.tool.state_dir(self.home)))
+        os.mkfifo(path)
+        procs = [subprocess.Popen([sys.executable, TOOL, "private", *argv, "--home", self.home],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                 for argv in commands]
+        try:
+            deadline, pipe = time.monotonic() + 30, None
+            while pipe is None and time.monotonic() < deadline:
+                try:
+                    pipe = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as exc:  # nobody reads it yet
+                    self.assertEqual(exc.errno, errno.ENXIO)
+                    time.sleep(0.02)
+            self.assertIsNotNone(pipe, "nobody read the list")
+            waiting = select.select([p.stderr for p in procs], [], [], 30)[0]
+            os.write(pipe, json.dumps({"folders": saved}).encode())
+            os.close(pipe)
+            self.assertEqual(len(waiting), 1, "both read the list at the same time")
+            for p in procs:
+                out, err = p.communicate(timeout=30)
+                self.assertEqual(p.returncode, 0, out + err)
+        finally:
+            for p in procs:
+                p.kill()
+                p.communicate()
+
+    def test_two_adds_at_once_on_a_first_run_save_both(self):
+        self.run_tool("private", "list")  # only reads: no lock, no state folder
+        self.at_once([], ("add", "~/Developer/Acme"), ("add", "~/Work"))
+        self.assertEqual(self.saved(), ["Developer/Acme", "Work"])
+
+    def test_a_remove_next_to_an_add_does_not_undo_it(self):
+        self.at_once(["Developer/Acme"], ("remove", "~/Developer/Acme"), ("add", "~/Work"))
+        self.assertEqual(self.saved(), ["Work"])
 
     def test_a_folder_inside_that_never_answers_names_only_the_private_folder(self):
         self.build()

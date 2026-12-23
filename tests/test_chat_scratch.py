@@ -339,7 +339,7 @@ class ChatScratchTest(HomeTestCase):
         folders = {}
         for n, where in enumerate(("elsewhere", "same chat", "gone", "of a submodule", "closed",
                                    "locked", "line\nbreak", "line\rbreak",
-                                   "disk away")):
+                                   "disk away", "a disk away")):
             name = folders[where] = str(n) * 32
             repo = self.clone(f"{name}/clone")
             tree = (os.path.join(self.home, SCRATCH, name, "tree") if where == "same chat"
@@ -357,9 +357,10 @@ class ChatScratchTest(HomeTestCase):
                 os.renames(tree, os.path.join(self.outside, "closed", "tree"))
                 git(repo, "worktree", "repair", os.path.join(self.outside, "closed", "tree"))
                 os.chmod(os.path.join(self.outside, "closed"), 0)
-            if where == "disk away":  # as git notes a worktree on a disk not connected now
-                with open(f"{repo}/.git/worktrees/tree-{n}/gitdir", "w") as f:
-                    f.write(f"/Volumes/{uuid.uuid4().hex}/tree/.git\n")
+            if where.endswith("disk away"):  # as git notes a worktree on a disk not
+                with open(f"{repo}/.git/worktrees/tree-{n}/gitdir", "w") as f:  # connected now
+                    f.write(f"/Volumes/{uuid.uuid4().hex}{'' if where[0] == 'a' else '/tree'}"
+                            "/.git\n")
             if where == "locked":  # for a disk that is not always there
                 git(repo, "worktree", "lock", "--reason", "on a disk", tree)
             if where in ("gone", "locked"):
@@ -369,8 +370,47 @@ class ChatScratchTest(HomeTestCase):
         self.assertIn(f"git project ~/{SCRATCH}/{'0' * 32}/clone has a worktree outside this "
                       "folder", left[folders["elsewhere"]])
         self.assertIn("/sub has a worktree outside", left[folders["of a submodule"]])
-        for where in ("closed", "locked", "line\nbreak", "line\rbreak", "disk away"):
+        for where in ("closed", "locked", "line\nbreak", "line\rbreak", "disk away",
+                      "a disk away"):
             self.assertIn("has a worktree outside", left[folders[where]])
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_a_commit_only_a_worktree_names_keeps_its_repository(self):
+        folders = {}
+        for n, state in enumerate(("gone", "gone, pushed", "gone, in the chat", "main", "unborn",
+                                   "unknown", "unreadable")):
+            name = folders[state] = str(n) * 32
+            repo = self.clone(f"{name}/clone")
+            tree = os.path.join(self.home, SCRATCH, name, "tree") if state.endswith(
+                "chat") else os.path.join(self.outside, f"tree {n}")
+            git(repo, "worktree", "add", "-q", "--detach", tree)
+            if state == "unborn":
+                git(tree, "symbolic-ref", "HEAD", "refs/heads/new")
+            elif state == "main":
+                git(repo, "checkout", "-q", "--detach")
+                git(repo, "commit", "-q", "--allow-empty", "-m", "only here")
+            else:
+                git(tree, "commit", "-q", "--allow-empty", "-m", "only here")
+            if state.endswith("pushed"):
+                git(tree, "push", "-q", "origin", "HEAD:refs/heads/kept")
+            if state.startswith("un") and state != "unborn":
+                with open(f"{repo}/.git/worktrees/tree-{n}/HEAD", "w") as f:
+                    f.write("1" * 40 + "\n" if state == "unknown" else "no commit\n")
+            shutil.rmtree(tree)  # git still lists it, until a prune
+        remove, left = self.plan()
+        self.assertEqual(remove, {folders[s] for s in ("gone, pushed", "unborn")})
+        for state in ("gone", "gone, in the chat", "main"):
+            self.assertIn("/clone has commits on no branch", left[folders[state]], state)
+        for state in ("unknown", "unreadable"):
+            self.assertIn("/clone could not be checked", left[folders[state]], state)
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_other_worktrees_of_a_repository_elsewhere_do_not_count(self):
+        repo, loose = self.clone("../elsewhere/clone"), os.path.join(self.outside, "loose")
+        git(repo, "worktree", "add", "-q", "--detach", self.chat() + "/work")
+        git(repo, "worktree", "add", "-q", "--detach", loose)
+        git(loose, "commit", "-q", "--allow-empty", "-m", "stays with the repository")
+        self.assertEqual(self.plan(), ({IDLE}, {}))
 
     @unittest.skipUnless(HAS_GIT, "needs git")
     def test_git_is_asked_again_directly_before_the_move(self):
@@ -423,6 +463,9 @@ class ChatScratchTest(HomeTestCase):
         for name, rel in (("1", "store/work.git"), ("2", "pytest-of-someone/work.git")):
             git(self.home, "clone", "-q", "--bare", source,
                 os.path.join(self.chat(name * 32), rel))
+        bare = os.path.join(self.home, SCRATCH, "1" * 32, "store/work.git")
+        git(bare, "fetch", "-q", "origin", "main:refs/remotes/origin/main")
+        git(bare, "worktree", "add", "-q", "--detach", "../work")  # git lists no HEAD for bare
         git(self.home, "init", "-q", "--bare", os.path.join(self.chat("3" * 32), "empty.git"))
         self.clone(f"{'4' * 32}/clone")  # its own .git is not a bare one
         self.write(f"{SCRATCH}/{'5' * 32}/some/objects/x", 1)
@@ -497,7 +540,7 @@ class ChatScratchTest(HomeTestCase):
         ask = self.tool._git
 
         def broken(repo, *argv):
-            return None if argv[0] == "log" and "HEAD" in argv else ask(repo, *argv)
+            return None if argv[:2] == ("log", "-n") else ask(repo, *argv)
         git(os.path.join(self.home, SCRATCH, IDLE, "clone"), "checkout", "-q", "--detach")
         with patch.object(self.tool, "_git", broken):
             self.assertIn("could not be checked", self.plan()[1][IDLE])

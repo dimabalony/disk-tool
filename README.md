@@ -99,8 +99,9 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      changed for the days. It stays while a running program uses it (works in it, or has a
      file in it open), and when a git project in it has uncommitted, unpushed or stashed
      work. A repository with commits and no remote counts as unpushed, and so do commits on
-     no branch (detached HEAD) and a bare repository with any commit. A repository with a
-     worktree outside the folder stays too, as that needs it there. Repositories below a
+     no branch (detached HEAD), also those of a worktree that is gone but that git still
+     lists, and a bare repository with any commit. A repository with a worktree outside the
+     folder stays too, as that needs it there. Repositories below a
      `pytest-of-*` folder are left over from test runs and do not count, whatever is in
      them. The check does not count commits that only the reflog or a tag still names, own
      commits in a submodule that was switched off (`git submodule deinit`), nor files git

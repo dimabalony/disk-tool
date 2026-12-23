@@ -769,7 +769,7 @@ class LaunchdTest(ScheduleCase):
             for argv in (("on",), ("on", "--via", "launchd"), ("off",)):
                 rc, out = self.run_tool("schedule", *argv, "--yes")
                 self.assertEqual(rc, 2, out)
-                self.assertIn("another schedule change is running", out)
+                self.assertIn("another schedule change or a clean is running", out)
             with open(self.calls, "w"):
                 pass
             self.run_tool("schedule", "on", "--yes")

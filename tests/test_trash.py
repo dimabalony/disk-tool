@@ -657,6 +657,34 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
                 self.assert_back("com.example.old/sub" + ("" if half else "/blob"))
                 shutil.rmtree(self.trash / "com.example.old")
 
+    def test_a_clean_with_another_state_folder_waits(self):
+        delete, tool = self.tool._delete, Path(self.tool.__file__)
+        for there in (False, True):  # its state folder, before it starts
+            with self.subTest(there=there):
+                self.move()
+                self.ok("clean")
+                state, seen = Path(self.outside, f"state {there}"), []
+                if there:
+                    (state / "disk-tool").mkdir(parents=True)
+
+                def second(path):  # while the first one is about to delete
+                    other = subprocess.Popen(
+                        [sys.executable, str(tool), "clean", "--home", self.home],
+                        env=dict(os.environ, XDG_STATE_HOME=str(state)),
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                    self.addCleanup(other.communicate)
+                    self.addCleanup(other.kill)
+                    seen.extend([other, other.stderr.readline(), os.path.exists(path)])
+                    delete(path)
+                with patch.object(self.tool, "_delete", second):
+                    out = self.ok("clean", "--apply")
+                other, said, still = seen
+                self.assertIn("another disk-tool run is busy", said)
+                self.assertTrue(still)
+                self.assertIn("Deleted for good from the Trash: 1 thing", out)
+                other.communicate(timeout=60)
+                self.assertEqual(os.listdir(self.trash), [])
+
     def test_what_comes_back_never_takes_the_place_of_another_thing(self):
         self.move()
         self.ok("clean")

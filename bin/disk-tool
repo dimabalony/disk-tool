@@ -5996,8 +5996,8 @@ def schedule_lock(home):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise PolicyError("another schedule change is running; nothing changed. Try again "
-                              "when it is done")
+            raise PolicyError("another schedule change or a clean is running; nothing changed. "
+                              "Try again when it is done")
         except OSError as exc:
             raise PolicyError(f"could not lock the schedule: {exc}; nothing changed")
         yield
@@ -6855,17 +6855,19 @@ def main(argv=None):
                "undecided": cmd_undecided, "schedule": cmd_schedule}[args.cmd]
     try:
         private = args.cmd == "private" and args.private_cmd != "list"
+        clean = args.cmd == "clean" and args.log is None
         if private:  # several at once on a first run must wait for each other too
             os.makedirs(state_dir(home), mode=0o700, exist_ok=True)
-        if private or (args.cmd == "clean" and args.log is None
-                       and os.path.isdir(state_dir(home))):
-            fd = os.open(state_dir(home), os.O_RDONLY)
-            try:
+        with contextlib.ExitStack() as locks:
+            def lock(folder):
+                fd = os.open(folder, os.O_RDONLY)
+                locks.callback(os.close, fd)
                 _lock_state(fd)
-                return handler(args, home)
-            finally:
-                os.close(fd)
-        return handler(args, home)
+            if clean:  # cleans with different state folders still share one Trash
+                lock(home)
+            if private or clean and os.path.isdir(state_dir(home)):
+                lock(state_dir(home))
+            return handler(args, home)
     except PolicyError as exc:
         print(f"{NAME}: {exc}", file=sys.stderr)
         return 2

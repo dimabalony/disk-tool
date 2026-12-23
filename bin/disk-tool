@@ -3982,12 +3982,29 @@ def _plan_file(home, by="terminal"):
 def _rename_new(path, dest):
     """os.rename, but FileExistsError when something is at `dest`: os.rename replaces a file
     or an empty folder there."""
-    if ctypes.CDLL(None, use_errno=True).renamex_np(
+    if not ctypes.CDLL(None, use_errno=True).renamex_np(
             os.fsencode(path), os.fsencode(dest), 4):  # RENAME_EXCL
-        code = ctypes.get_errno()
-        if code != errno.ENOTSUP:
-            raise OSError(code, os.strerror(code), path)
-        os.rename(path, dest)  # this disk cannot refuse
+        return
+    code = ctypes.get_errno()
+    if code != errno.ENOTSUP:
+        raise OSError(code, os.strerror(code), path)
+    # This disk cannot refuse: take the name first, then replace what was put there here.
+    folder = stat.S_ISDIR(os.lstat(path).st_mode)
+    if folder:
+        os.mkdir(dest, 0o700)
+    else:
+        os.close(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    try:
+        os.rename(path, dest)
+    except OSError as exc:
+        with contextlib.suppress(OSError):  # leave nothing behind, but what is not empty
+            if folder:
+                os.rmdir(dest)
+            elif not os.lstat(dest).st_size:
+                os.unlink(dest)
+        if exc.errno == errno.ENOTEMPTY:  # somebody uses the name now, so it is taken
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dest) from exc
+        raise
 
 
 def _into_trash(path, trash, name):

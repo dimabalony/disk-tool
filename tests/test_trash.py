@@ -777,17 +777,21 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
         self.assertIn("so it is now ~/.Trash/" + other, out)  # no later clean names it
         self.assertNotIn(other, self.log.read_text())
 
-    def test_what_appears_under_the_name_in_that_moment_is_not_replaced(self):
-        there, libc = os.path.lexists, self.tool.ctypes.CDLL
+    def cannot_refuse(self):
+        """In place of ctypes.CDLL: what a disk that cannot refuse to replace answers."""
+        libc, ctypes = self.tool.ctypes.CDLL, self.tool.ctypes
 
-        class NoExclusiveRename:  # as a disk that cannot refuse to replace answers
+        class NoExclusiveRename:
             def __init__(self, *_args, **_more):
                 self.getattrlist = libc(None).getattrlist
 
             def renamex_np(self, *_args):
-                self_test.tool.ctypes.set_errno(errno.ENOTSUP)
+                ctypes.set_errno(errno.ENOTSUP)
                 return -1
-        self_test = self
+        return NoExclusiveRename
+
+    def test_what_appears_under_the_name_in_that_moment_is_not_replaced(self):
+        there, libc, cannot = os.path.lexists, self.tool.ctypes.CDLL, self.cannot_refuse()
         for back in (False, True):
             for folder in (False, True):
                 for refuses in (True, False):
@@ -805,19 +809,46 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
                             inodes.append(os.stat(place).st_ino)
                             return False
                         with patch.object(os.path, "lexists", late), patch.object(
-                                self.tool.ctypes, "CDLL", libc if refuses else NoExclusiveRename):
+                                self.tool.ctypes, "CDLL", libc if refuses else cannot):
                             if back:
                                 self.tool.put_back(self.home)
                             else:
                                 self.tool.remove_item(self.home, os.path.join(self.home, rel),
                                                       rel, {})
                         names = sorted(os.listdir(self.trash))
-                        self.assertEqual(len(names), 2 if refuses else 1, names)
-                        if refuses:
-                            self.assertEqual(os.stat(place).st_ino, inodes[0])
-                            thing = self.trash / names[1]
-                            self.assertTrue((thing / "blob" if folder else thing).stat().st_size)
+                        self.assertEqual(len(names), 2, names)
+                        self.assertEqual(os.stat(place).st_ino, inodes[0])
+                        thing = self.trash / names[1]
+                        self.assertTrue((thing / "blob" if folder else thing).stat().st_size)
                         self.assertFalse(there(os.path.join(self.home, rel)))
+
+    def test_a_rename_that_fails_after_the_name_was_taken(self):
+        rename, place = os.rename, self.trash / "thing"
+        for folder in (False, True):
+            for used in (False, True):  # somebody writes to what was put there to take the name
+                with self.subTest(folder=folder, used=used):
+                    shutil.rmtree(self.trash, ignore_errors=True)
+                    self.trash.mkdir()
+                    path = os.path.join(self.home, "a folder" if folder else "a file")
+                    self.write(path + "/blob" * folder, 10)
+
+                    def fails(src, dest):
+                        self.assertTrue(place.is_dir() if folder else place.is_file())
+                        if used:
+                            (place / "theirs" if folder else place).write_text("theirs")
+                            if folder:
+                                return rename(src, dest)  # the disk itself refuses this one
+                        raise PermissionError(errno.EACCES, "not allowed", src)
+                    with patch.object(self.tool.ctypes, "CDLL", self.cannot_refuse()), \
+                            patch.object(self.tool.os, "rename", fails):
+                        with self.assertRaises(FileExistsError if folder and used
+                                               else PermissionError):
+                            self.tool._rename_new(path, str(place))
+                    self.assertTrue(os.path.exists(path))
+                    self.assertEqual(os.listdir(self.trash), ["thing"] if used else [])
+                    if used:
+                        self.assertEqual((place / "theirs" if folder else place).read_text(),
+                                         "theirs")
 
     def test_what_is_open_before_the_move_is_not_touched(self):
         name = self.move_own()

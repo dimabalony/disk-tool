@@ -186,13 +186,131 @@ class History(HomeTestCase):
         self.assertNotIn("hidden", out)
         self.assertEqual(json.loads(out)["unexplained"], 40 * self.tool.GB)
 
-    def test_unreadable_is_not_space_given_back(self):
+    def history(self, *scans):
         t = self.tool
-        self.line(1, 20, {"~/work": 5})
-        t.append_change_log(self.home, dict(at_epoch=1767441600, at="2026-01-03T12:00:00",
-                                            free_now=20 * t.GB, boxes={}, complete=False))
-        self.assertEqual(json.loads(self.why("--json"))["gave_back"], [])
-        self.assertIn("incomplete", self.why())
+        prev = None
+        limits = dict(min_free=0, max_drop=100 * t.GB, max_item_growth=100 * t.GB)
+        for day, scan in enumerate(scans, 1):
+            epoch = 1767268800 + day * 86400
+            cur = dict(scanned_at=t.iso(epoch), scanned_at_epoch=epoch,
+                       complete=True, items=[], not_measured=[], not_reached=[],
+                       disk=dict(total=500 * t.GB, free=100 * t.GB))
+            cur.update(scan)
+            e = t.watch_entry(prev, cur, t.diff_scans(prev, cur), limits)
+            t.append_change_log(self.home, e)
+            prev = cur
+        return t.read_change_log(self.home)
+
+    def work(self, size, **kwargs):
+        return dict(items=[dict(rel="work", kind="unknown", id="unknown", description="",
+                                bytes=size, on_disk=size)], **kwargs)
+
+    def test_gaps_count_only_on_return(self):
+        t = self.tool
+        gap = dict(not_measured=[dict(rel="work", reason="permission")])
+        first = self.work(5 * t.GB)
+        cut = dict(complete=False, timed_out=True)
+        for middle in (dict(gap, complete=False), cut):
+            entries = self.history(first, middle, gap)
+            self.assertEqual([e["boxes"]["~/work"] for e in entries], [5 * t.GB] * 3)
+            self.assertFalse(t._movements(entries, []))
+            self.assertIn("Some folders could not be read on some days. Their changes count "
+                          "on the day they were read again.", self.why())
+            os.unlink(t.change_log_path(self.home))
+        entries = self.history(first, gap, self.work(8 * t.GB))
+        row, = t._movements(entries, [])
+        self.assertEqual(row["days"], {entries[2]["at"][:10]: 3 * t.GB})
+        self.assertEqual(entries[2]["items"][0]["delta"], 3 * t.GB)
+
+    def test_first_measurement_after_two_gaps(self):
+        t = self.tool
+        gap = dict(not_measured=[dict(rel="work", reason="permission")])
+        entries = self.history(gap, dict(gap, complete=False), self.work(5 * t.GB))
+        self.assertEqual(entries[-1]["uncompared"], {"~/work": 5 * t.GB})
+        self.assertFalse(t._movements(entries, []))
+        self.assertNotIn("could not be read", self.why())
+
+    def test_same_partial_read_each_day(self):
+        t = self.tool
+        scans = [self.work(n * t.GB, not_measured=[dict(rel="work/sub", reason="privacy")])
+                 for n in (5, 8)]
+        for scan in scans:
+            scan["items"][0]["partial"] = True
+        entries = self.history(*scans)
+        self.assertEqual(t._movements(entries, [])[0]["delta"], 3 * t.GB)
+        self.assertNotIn("could not be read", self.why())
+
+    def test_partial_read_after_whole_and_then_gone(self):
+        t = self.tool
+        part = self.work(t.GB, not_measured=[dict(rel="work/sub", reason="privacy")])
+        part["items"][0]["partial"] = True
+        entries = self.history(self.work(5 * t.GB), part, part, {})
+        self.assertFalse(t._movements(entries[:3], []))
+        row, = t._movements(entries, [])
+        self.assertEqual(row["days"], {entries[3]["at"][:10]: -5 * t.GB})
+
+    def test_growth_while_another_folder_never_answers(self):
+        t = self.tool
+        t.CHANGE_MIN_BYTES = 100000
+        gap = dict(complete=False, not_measured=[dict(rel="stuck", reason="no-answer")])
+        self.history(self.work(500000, **gap), self.work(9500000, **gap))
+        self.assertIn("~/work", self.why())
+        self.assertNotIn("could not be read", self.why())
+        self.assertEqual(t._weekly_causes(self.home)[0]["delta"], 9000000)
+
+    def test_volume_and_outside_gaps(self):
+        t = self.tool
+        disk = dict(total=500 * t.GB, free=100 * t.GB, volumes={"VM": 5 * t.GB, "System": 12 * t.GB})
+        loc = dict(path="/Library", bytes=6 * t.GB)
+        full = dict(disk=disk, outside=dict(locations=[loc]))
+        gap = dict(disk=dict(disk, volumes={}), outside=dict(locations=[
+            dict(loc, bytes=t.GB, partial=True)]))
+        entries = self.history(full, gap, full)
+        self.assertEqual(entries[0]["boxes"], entries[1]["boxes"])
+        self.assertFalse(t._movements(entries, []))
+        self.assertIn("could not be read", self.why())
+
+    def test_upgrade_during_a_partial_read_uses_first_seen(self):
+        t = self.tool
+        self.write("work/a")
+        self.run_tool("watch", "--no-notify")
+        prev = t.latest_scan(self.home)
+        original = next(r for r in prev["items"] if r["rel"] == "work")
+        size = original["on_disk"]
+        original.update(partial=True, bytes=0, on_disk=0)
+        prev.pop("held")
+        t._write_json(os.path.join(t.state_dir(self.home), "latest.json"), prev)
+        scan = dict(prev, scanned_at_epoch=prev["scanned_at_epoch"] + 86400)
+        with patch.object(t, "scan_home", return_value=scan):
+            self.run_tool("watch", "--no-notify")
+        self.assertEqual(t.read_change_log(self.home)[-1]["boxes"]["~/work"], size)
+        self.run_tool("private", "add", "work")
+        self.assertNotIn("work", t.latest_scan(self.home)["held"])
+
+    def test_no_whole_size_for_outside_or_volumes_yet(self):
+        t = self.tool
+        with patch.dict(os.environ, DISK_TOOL_ROOT=self.outside):
+            for n in (1, 2, 3):
+                with patch.object(t, "_volume_used", return_value=(None, {} if n < 3 else {"VM": t.GB})), \
+                        patch.object(t, "scan_outside", return_value=dict(
+                            scanned=True, on_disk=n * t.GB, locations=[
+                                dict(path="/Library", bytes=n * t.GB, partial=n < 3)])):
+                    self.run_tool("watch", "--no-notify")
+                self.shift_clock(1)
+        first, second, third = t.read_change_log(self.home)
+        self.assertEqual(second["boxes"]["/Library"], 2 * t.GB)
+        self.assertEqual(third["uncompared"]["volume:VM"], t.GB)
+        self.assertEqual(third["uncompared"]["/Library"], t.GB)
+        self.assertFalse(any(e["held"] for e in (first, second, third)))
+
+    def test_old_version_among_partial_runs(self):
+        t = self.tool
+        entries = self.history(self.work(5 * t.GB), self.work(8 * t.GB, complete=False),
+                               self.work(12 * t.GB), self.work(12 * t.GB))
+        del entries[2]["boxes"]
+        row, = t._movements(entries, [])
+        self.assertEqual(row["delta"], 7 * t.GB)
+        self.assertEqual(list(row["days"].values()), [3 * t.GB, 4 * t.GB])
 
     def test_alert_names_the_week_in_the_terminal_and_notification(self):
         import datetime
@@ -228,17 +346,6 @@ class History(HomeTestCase):
         self.assertEqual([(r["box"], r["delta"]) for r in rows],
                          [("volume:VM", 8 * t.GB), ("/opt", 2 * t.GB)])
 
-    def test_partial_day_in_between(self):
-        t = self.tool
-        first = self.line(1, 100, {"~/work": 5})
-        middle = self.line(2, 95, {})
-        middle["complete"] = False
-        last = self.line(3, 90, {"~/work": 15})
-        last["uncompared"] = {"~/work": 15 * t.GB}
-        report = t._why(self.home, [first, middle, last])
-        self.assertEqual(report["unexplained"], 0)
-        self.assertEqual(report["took"][0]["days"], {"2026-01-03": 10 * t.GB})
-
     def test_one_small_gap_keeps_the_other_balances(self):
         t = self.tool
         limits = dict(min_free=0, max_drop=t.GB, max_item_growth=t.GB)
@@ -258,8 +365,8 @@ class History(HomeTestCase):
         for cur in [scan(1, False, 0), scan(2, True, 5000000), scan(3, False, 5000000)]:
             entries.append(t.watch_entry(prev, cur, t.diff_scans(prev, cur), limits))
             prev = cur
-        self.assertEqual(entries[1]["uncompared"], {"~/work": -500})
-        self.assertEqual(entries[2]["uncompared"], {"~/work": 500})
+        self.assertEqual(entries[1]["uncompared"], {})
+        self.assertEqual(entries[2]["uncompared"], {})
         self.assertEqual(entries[1]["items"], [])
         for window in (entries[:2], entries[1:], entries):
             report = t._why(self.home, window)

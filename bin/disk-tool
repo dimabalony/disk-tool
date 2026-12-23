@@ -1782,11 +1782,12 @@ def _short(rel):
     return disp("/".join(rel[:3])) + ("/..." if len(rel) > 3 else "")
 
 
-def diff_scans(prev, cur):
+def diff_scans(prev, cur, history=False):
     if prev is None:
         return {"since": None, "available": False, "reason": "first scan"}
     out = {"since": prev.get("scanned_at"), "since_epoch": prev.get("scanned_at_epoch")}
-    if prev.get("timed_out", not prev.get("complete")) or cur.get("timed_out"):
+    stopped = prev.get("timed_out", not prev.get("complete")) or cur.get("timed_out")
+    if stopped and not history:
         out.update(available=False, reason="one of the two scans stopped early, so "
                                            "changes are not compared")
         return out
@@ -1794,6 +1795,9 @@ def diff_scans(prev, cur):
     before = {r["rel"]: r for r in prev.get("items", [])
               if not (_inside(r["rel"], private) and r["rel"] not in private)}
     after = {r["rel"]: r for r in cur["items"]}
+    if history:
+        before.update(prev.get("held", {}))
+        after.update(cur.get("held", {}))
     unseen = _not_measured_in(prev)
     covered_now = _not_measured_in(cur)
     gaps_before, gaps_now = _gaps(prev), _gaps(cur)
@@ -1814,7 +1818,7 @@ def diff_scans(prev, cur):
     def exclude(row):
         # Undo even a tiny change in coverage before trimming the displayed lists.
         kinds[row["kind"]] -= row["change"]
-        if row["box"]:
+        if row["box"] and "last_time" in row:
             uncompared[row["box"]] += row["change"]
 
     for rel, r in after.items():
@@ -1830,12 +1834,13 @@ def diff_scans(prev, cur):
         if old:
             kinds[old["kind"]] -= old[key]
         gained = lost = False
-        if old is not None:
+        if old is not None and not (history and rel in prev.get("held", {})):
             m_before, m_now = marks(owned_before, old), marks(owned_now, r)
             gained = bool(m_before - m_now)  # read now, not read last time
             lost = bool(m_now - m_before)  # not read now, read last time
         # Not measured (or only partly) last time: its size now is not a change.
-        if unseen(rel) if old is None else gained and row["change"] > 0:
+        first_read = old is None and unseen(rel)
+        if first_read or (gained and row["change"] > 0):
             row["last_time"] = "not measured" if old is None else "partly measured"
             exclude(row)
             if row["change"] >= CHANGE_MIN_BYTES:
@@ -1891,7 +1896,8 @@ def _gaps(scan):
     """What a scan did not measure, as (rel, children_only) pairs: folders it could not
     read, folders it skipped, and areas it did not reach. A skipped row saved before the
     tool kept `names` stands for every folder in its parent (children_only)."""
-    if "not_measured" not in scan and not scan.get("complete", False):
+    if (("not_measured" not in scan and not scan.get("complete", False))
+            or (scan.get("timed_out") and not scan.get("not_reached"))):
         return [("", False)]
     gaps = [(r["rel"], False) for r in scan.get("not_reached", [])]
     for r in scan.get("not_measured", []):
@@ -1953,7 +1959,7 @@ def scan_view(result, changes, top):
     blocked = result["not_measured"]
     view = {k: v for k, v in result.items()
             if k not in ("items", "kinds", "not_measured", "kotlin_pins", "kotlin_catalogs",
-                         "projects")}
+                         "projects", "held")}
     view["outside"] = result.get("outside", {"scanned": False})
     view["kinds"] = kinds
     view["not_measured"] = [{k: v for k, v in r.items() if k != "names"}
@@ -2153,6 +2159,15 @@ def scan_and_save(args, home, progress):
     by, config, dispatched = run_origin(home)
     result = scan_home(home, args.time_limit, args.stall_limit, progress=progress,
                        root=outside_root(args.home is not None or ENV_HOME in os.environ))
+    if prev and "held" not in prev:  # upgrade during a gap
+        _hold_sizes(earlier, prev)
+        seen = (load_first_seen(home) or {}).get("items", {})
+        for r in prev["items"]:
+            e = seen.get(r["rel"], {})
+            if r.get("partial") and "full_on_disk" in e:
+                prev["held"][r["rel"]] = dict(r, bytes=e["full_bytes"], on_disk=e["full_on_disk"],
+                                               partial=False)
+    _hold_sizes(prev, result)
     changes = diff_scans(prev, result)
     save_scan(home, result)  # previous.json now holds prev; `earlier` is read already
     update_first_seen(home, prev, result, earlier)
@@ -2201,10 +2216,29 @@ def _box(row):
     return "catalog:" + row["id"]
 
 
+def _hold_sizes(prev, cur):
+    """Keep only missing whole measurements, separate from what clean may use."""
+    held = cur["held"] = {}
+    if not prev:
+        return
+    unread = _unread_now(cur)
+    now = {r["rel"]: r for r in cur["items"]}
+    for r in itertools.chain(prev.get("items", ()), prev.get("held", {}).values()):
+        rel = r["rel"]
+        if r.get("partial") or _inside(rel, cur.get("private", ())) not in (None, rel):
+            continue
+        missing = rel not in now and unread(rel)
+        if missing or now.get(rel, {}).get("partial"):
+            held[rel] = {k: r[k] for k in ("rel", "bytes", "on_disk", "kind", "id", "description")
+                         if k in r}
+
+
 def _boxes(scan):
     disk, outside = scan["disk"], scan.get("outside", {})
     boxes = collections.Counter()
-    for r in scan.get("items", []):
+    rows = {r["rel"]: r for r in scan.get("items", [])}
+    rows.update(scan.get("held", {}))
+    for r in rows.values():
         if _inside(r["rel"], scan.get("private", ())) in (None, r["rel"]):
             boxes[_box(r)] += _disk(r)
     for location in outside.get("locations", ()):
@@ -2237,9 +2271,39 @@ def watch_entry(prev, cur, changes, limits, unread_earlier=None):
     """One change-log line, with the alert decision. limits: bytes, by name.
     unread_earlier: unread_since_earlier for this scan (any earlier scan, not only the
     last one: two blocked runs in a row still say what they could not read)."""
+    if "held" not in cur:
+        _hold_sizes(prev, cur)
+    history = changes
+    if prev and (prev.get("held") or cur["held"] or not changes.get("available")):
+        history = diff_scans(prev, cur, history=True)
+    boxes = _boxes(cur)
+    uncompared = history.get("uncompared", {}).copy()
+    held = bool(cur["held"])
+    partial = {r["path"] for r in cur.get("outside", {}).get("locations", [])
+               if r.get("partial")}
+    no_volumes = not cur["disk"].get("volumes") and cur["disk"].get("data_volume_used") is None
+    if prev:
+        home = cur.get("home")
+        log = read_change_log(home) if home else None
+        prior = log[-1] if log else {}
+        last = prior.get("boxes") or _boxes(prev)
+        # A location that has always been partial can still be compared as measured.
+        unknown = set(prior.get("partial_outside", ()))
+        missing = partial - unknown
+        for key in (unknown & boxes.keys() & last.keys()) - partial:
+            uncompared[key] = boxes[key] - last[key]
+        if prior.get("no_volumes"):
+            uncompared.update((k, v) for k, v in boxes.items() if k.startswith("volume:"))
+        if no_volumes:
+            missing.update(k for k in last if k.startswith("volume:"))
+        for key in missing & last.keys():
+            boxes["rest"] += boxes.get(key, 0) - last[key]
+            boxes[key] = last[key]
+            partial.discard(key)
+            held = True
     free_now = cur["disk"]["free"]
     free_before = prev["disk"]["free"] if prev and prev.get("disk") else None
-    rows = _log_rows(changes, cur.get("private", [])) if changes.get("available") else []
+    rows = _log_rows(history, cur.get("private", []))
     reasons = []
     if free_now < limits["min_free"]:
         reasons.append(f"free space {fmt_bytes(free_now)} is below "
@@ -2276,8 +2340,11 @@ def watch_entry(prev, cur, changes, limits, unread_earlier=None):
         "free_before": free_before,
         "free_now": free_now,
         "free_change": free_now - free_before if free_before is not None else None,
-        "boxes": _boxes(cur),
-        "uncompared": changes.get("uncompared", {}),
+        "boxes": boxes,
+        "held": held,
+        "partial_outside": sorted(partial),
+        "no_volumes": no_volumes and not any(k.startswith("volume:") for k in boxes),
+        "uncompared": uncompared,
         "items": rows[:WATCH_LOG_TOP],
         "items_total": len(rows),
         # not compared: measured now, not last time / read last time, not (fully) now
@@ -2562,22 +2629,15 @@ def _movements(entries, private, item_limit=3):
         path = key.removeprefix("private:")
         return not path.startswith("~/") or _inside(path[2:], private) in (None, path[2:])
 
-    # A partial day cannot show a loss or a recovery. Bridge it with the
-    # surrounding full balances, ignoring the last day's one-step correction.
-    anchor = entries[0] if entries and entries[0].get("complete", True) else None
     for before, after in zip(entries, entries[1:]):
         day = when(after["at_epoch"])[:10]
         boxed = "boxes" in before and "boxes" in after
-        if boxed and anchor and after.get("complete", True):
-            a, b = anchor["boxes"], after["boxes"]
-            skipped = after.get("uncompared", {}) if anchor is before else {}
+        if boxed:
+            a, b = before["boxes"], after["boxes"]
+            skipped = after.get("uncompared", {})
             for key in (a.keys() | b.keys()) - {"rest", "snapshots"}:
                 if visible(key):
                     daily[key][day] += b.get(key, 0) - a.get(key, 0) - skipped.get(key, 0)
-        if not boxed:
-            anchor = None
-        if after.get("complete", True):
-            anchor = after
         for item in after.get("items", []):
             path = item["path"]
             key = item.get("box") or known.get(path, path)
@@ -2694,8 +2754,9 @@ def cmd_why(args, home):
     elif report["full_since"] != report["since"]:
         print(f"The log before {report['full_since'][:10]} kept only the largest changes "
               "of each day.")
-    if any(not e.get("complete", True) for e in entries):
-        print("Coverage was incomplete. Some changes can only be dated to the next full scan.")
+    if any(e.get("held") for e in entries):
+        print("Some folders could not be read on some days. Their changes count on the day "
+              "they were read again.")
     if None not in report["snapshots"]:
         print("Local snapshots: %s -> %s." % tuple(report["snapshots"]))
     gap = report["unexplained"]
@@ -3287,6 +3348,8 @@ def scrub_saved(home, folder):
                     r["counted_elsewhere"]["names"] = []
             kept.append(r)
         data["items"] = kept
+        if "held" in data:
+            data["held"] = {k: v for k, v in data["held"].items() if not _inside(k, [folder])}
         data["not_measured"] = [r for r in data.get("not_measured", [])
                                 if not r["rel"].startswith(folder + "/")]
         for r in data["not_measured"]:

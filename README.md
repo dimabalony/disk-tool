@@ -230,9 +230,9 @@ Each watch run scans, compares with the last scan and adds one line to
 `~/.local/state/disk-tool/changes.jsonl`: free space, totals by catalog item, other home
 folders, private folder totals, outside folders, other disk volumes, snapshot count,
 the remaining space in use and the 20 biggest
-items that are new, grew, shrank or are gone. An item this run could not read, or read only
-partly, where the last run could, is not counted as shrunk or gone: the run says *not
-readable this time: N folders (X at the last scan); sizes there are not compared*. It alerts when free space is below 40 GB,
+items that are new, grew, shrank or are gone. If a run cannot read a folder it read in
+full before, the log keeps its last known size. Any change counts on the day it can read
+the folder again. It alerts when free space is below 40 GB,
 dropped by more than 5 GB since the last scan, or one item grew by more than 3 GB
 (`--min-free-gb`, `--max-drop-gb`, `--max-item-growth-gb` change these). An alert prints
 free space and what grew most in seven days, shows a macOS notification (`--no-notify` turns it

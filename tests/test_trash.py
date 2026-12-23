@@ -969,8 +969,7 @@ for name, shown, same in (
         with open(other, "w") as f:
             f.write("mine")
         os.chmod(other, 0o444)
-        os.link(other, thing + "/link")
-        self.mkdir("thing/sub/deeper")
+        os.link(other, thing + "/link")  # alone: removing a folder first unlocks this one
         for folder in (thing, os.path.dirname(thing)):
             os.chmod(folder, 0o500)  # as in Go's module cache
         self.tool._delete(os.path.dirname(thing))

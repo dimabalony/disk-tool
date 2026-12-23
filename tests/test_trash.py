@@ -156,6 +156,15 @@ class TrashRuleTest(TrashCase):
         self.ok("scan")
         self.ok("policy", "set", "~/.Trash/com.example.old", "keep")
         self.assert_stays("your policy says keep")
+        other = "Library/Caches/com.example.other"
+        self.write(other + "/blob", 200 * 1024)
+        self.ok("scan")
+        self.ok("clean", "--path", other)
+        out = self.ok("clean", "--apply", "--path", other)
+        self.assertIn("1 thing this tool may have moved to the Trash", out)
+        day = self.tool.when(time.time() + 7 * 86400)[:10]  # of the other one: it moved now
+        self.assertIn(f"205 KB that this tool moved waits in the Trash. A clean deletes each "
+                      f"thing for good after 7 days there, the next from {day}", out)
 
     def test_what_the_trash_row_removes_is_not_listed_twice(self):
         self.move()

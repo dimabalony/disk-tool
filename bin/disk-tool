@@ -4802,6 +4802,13 @@ def _trash_days(policy, rel, days):
     return own["older_than_days"] if own.get("action") == "clean" else days
 
 
+def _trash_kept(policy, row):
+    """"keep" or "ask" when a rule for this one thing, there or where it was, says so."""
+    paths = policy.get("paths") or {}
+    there, origin = (paths.get(r, {}).get("action") for r in (row["rel"], row["name"][2:]))
+    return there if there in ("keep", "ask") else "keep" if origin == "keep" else None
+
+
 def trash_check(home, rows, private, in_use, time_limit, stall_limit):
     """{rel: (bytes, why it must stay or None)}: a look inside things that are due, and at
     the files in use (in_use: this run's in_use_check)."""
@@ -4826,11 +4833,11 @@ def trash_plan(home, days, policy, private, others, in_use, time_limit, stall_li
     except TrashSkipped as exc:
         return {"older_than_days": days, "skipped": str(exc), "delete": [], "left_alone": []}
     waiting, stays = ([r for r in rows if r["rel"] not in others] for rows in (waiting, stays))
-    paths, due = policy.get("paths") or {}, []
+    due = []
     for row in waiting:
-        there, origin = (paths.get(r, {}).get("action") for r in (row["rel"], row["name"][2:]))
-        if there in ("keep", "ask") or origin == "keep":
-            stays.append(dict(row, reason=f"your policy says {there or origin}"))
+        kept = _trash_kept(policy, row)
+        if kept:
+            stays.append(dict(row, reason=f"your policy says {kept}"))
         elif days_since(row["moved"]) >= _trash_days(policy, row["rel"], days):
             due.append(row)
     checked, delete = trash_check(home, due, private, in_use, time_limit, stall_limit), []
@@ -4965,7 +4972,8 @@ def _report_waiting(home, private, policy, days, in_trash, plan):
         waiting, stays = trash_state(home, private)
     except TrashSkipped:
         waiting, stays = [], []  # only this clean's own numbers are known
-    held = {r["rel"] for r in plan["left_alone"]} if plan else ()
+    held = {r["rel"] for r in plan["left_alone"]} if plan else {
+        r["rel"] for r in waiting if days is not None and _trash_kept(policy, r)}
     stays += [r for r in waiting if r["rel"] in held]
     waiting = [r for r in waiting if r["rel"] not in held]
     if stays and days is not None:

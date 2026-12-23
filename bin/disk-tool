@@ -607,11 +607,14 @@ def _refusal(exc):
 
 
 def _is_gone(path):
-    """Whether nothing is at `path`. Not allowed to look is not gone."""
+    """Whether nothing is at `path`. Not allowed to look is not gone, nor is what was on a
+    disk that is not connected now."""
     try:
         os.lstat(path)
     except OSError as exc:
-        return _refusal(exc) == "gone"
+        disk = "/".join(path.split("/")[:3])
+        away = path.startswith("/Volumes/") and path != disk and not os.path.lexists(disk)
+        return _refusal(exc) == "gone" and not away
     return False
 
 
@@ -4825,14 +4828,22 @@ def trash_check(home, rows, private, in_use, time_limit, stall_limit):
     return found
 
 
-def trash_plan(home, days, policy, private, others, in_use, time_limit, stall_limit):
-    """What the rule would delete for good now, and what stays with the reason. others:
-    what this clean removes from the Trash through another rule."""
+def trash_plan(home, days, policy, private, rows, in_use, time_limit, stall_limit):
+    """What the rule would delete for good now, and what stays with the reason. rows: what
+    this clean does by the other rules. A rule for one thing that the tool moved there gives
+    it other days, not fewer checks: such a thing leaves `rows` and is judged here."""
+    own = [r for r in rows if r["rel"].startswith(".Trash/")
+           and r["rel"] in (policy.get("paths") or {})]
     try:
         waiting, stays = trash_state(home, private)
     except TrashSkipped as exc:
+        for row in own:  # the tool may have moved it, and nothing says when
+            row.update(remove=False, reason=row["reason"] or str(exc))
         return {"older_than_days": days, "skipped": str(exc), "delete": [], "left_alone": []}
-    waiting, stays = ([r for r in rows if r["rel"] not in others] for rows in (waiting, stays))
+    moved = {r["rel"] for r in waiting + stays if r.get("reason") != REPLACED}
+    rows[:] = [r for r in rows if r not in own or r["rel"] not in moved]
+    others = {r["rel"] for r in rows if r["remove"]}
+    waiting, stays = ([r for r in part if r["rel"] not in others] for part in (waiting, stays))
     due = []
     for row in waiting:
         kept = _trash_kept(policy, row)
@@ -5041,8 +5052,7 @@ def cmd_clean(args, home):
     private = sorted(set(load_private(home)) | set(scan.get("private", [])))
     trash = None
     if trash_days is not None and not only:
-        trash = trash_plan(home, trash_days, policy, private,
-                           {r["rel"] for r in rows if r["remove"]}, in_use, args.time_limit,
+        trash = trash_plan(home, trash_days, policy, private, rows, in_use, args.time_limit,
                            args.stall_limit)
     if not args.apply:
         notes, docker = [], None

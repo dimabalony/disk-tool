@@ -96,7 +96,6 @@ class StallBudgetTest(HomeTestCase):
 
         before = saved()
         self.assertIn("latest.json", before)
-        self.tool.HELPER_START_LIMIT = 0.2
         opens, no_answer = "echo '{\"o\": []}'", "macOS did not answer for your home folder"
         for lines, limits, why in (
                 ((opens, "exec sleep 60"), ("--stall-limit", "0.3"), no_answer),
@@ -108,6 +107,8 @@ class StallBudgetTest(HomeTestCase):
                 (("exec sleep 60",), (), "helper process did not start"),
                 ((opens, "exec sleep 60"), ("--time-limit", "0.3"), "after the time limit")):
             for command in ("scan", "watch"):
+                # only the one that never says a word: a busy Mac starts the others late
+                self.tool.HELPER_START_LIMIT = 20 if opens in lines else 0.2
                 with self.subTest(command=command, lines=lines), self.helper(*lines):
                     rc, out = self.run_tool(command, *limits)
                     self.assertEqual(rc, 2, out)

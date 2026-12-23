@@ -338,7 +338,8 @@ class ChatScratchTest(HomeTestCase):
     def test_a_worktree_elsewhere_keeps_its_repository(self):
         folders = {}
         for n, where in enumerate(("elsewhere", "same chat", "gone", "of a submodule", "closed",
-                                   "locked", "line\nbreak", "line\rbreak")):
+                                   "locked", "line\nbreak", "line\rbreak",
+                                   "disk away")):
             name = folders[where] = str(n) * 32
             repo = self.clone(f"{name}/clone")
             tree = (os.path.join(self.home, SCRATCH, name, "tree") if where == "same chat"
@@ -356,6 +357,9 @@ class ChatScratchTest(HomeTestCase):
                 os.renames(tree, os.path.join(self.outside, "closed", "tree"))
                 git(repo, "worktree", "repair", os.path.join(self.outside, "closed", "tree"))
                 os.chmod(os.path.join(self.outside, "closed"), 0)
+            if where == "disk away":  # as git notes a worktree on a disk not connected now
+                with open(f"{repo}/.git/worktrees/tree-{n}/gitdir", "w") as f:
+                    f.write(f"/Volumes/{uuid.uuid4().hex}/tree/.git\n")
             if where == "locked":  # for a disk that is not always there
                 git(repo, "worktree", "lock", "--reason", "on a disk", tree)
             if where in ("gone", "locked"):
@@ -365,7 +369,7 @@ class ChatScratchTest(HomeTestCase):
         self.assertIn(f"git project ~/{SCRATCH}/{'0' * 32}/clone has a worktree outside this "
                       "folder", left[folders["elsewhere"]])
         self.assertIn("/sub has a worktree outside", left[folders["of a submodule"]])
-        for where in ("closed", "locked", "line\nbreak", "line\rbreak"):
+        for where in ("closed", "locked", "line\nbreak", "line\rbreak", "disk away"):
             self.assertIn("has a worktree outside", left[folders[where]])
 
     @unittest.skipUnless(HAS_GIT, "needs git")

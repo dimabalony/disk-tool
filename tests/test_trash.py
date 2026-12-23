@@ -122,12 +122,31 @@ class TrashRuleTest(TrashCase):
         self.assertIn("the next from " + self.tool.when(time.time() + 90 * 86400)[:10], out)
         self.ok("policy", "set", thing, "clean", "--older-than-days", "3")
         self.clock(4)
-        self.ok("clean")
+        self.assertIn("7 days ago or earlier (or the days of its own rule):", self.ok("clean"))
         self.ok("clean", "--apply")
         self.assertFalse((self.trash / "com.example.old").exists())
-        self.move()  # again, after the last scan: the rule is still there
-        self.clock(4)
-        self.assertIn("7 days ago or earlier (or the days of its own rule):", self.ok("clean"))
+
+    def test_a_rule_for_one_thing_gives_other_days_not_fewer_checks(self):
+        self.move()
+        self.ok("scan")
+        self.ok("policy", "set", "~/.Trash/com.example.old", "clean", "--older-than-days", "3")
+        file = self.trash / "com.example.old/sub/blob"
+        file.write_text("written after the move")
+        self.clock(30)
+        self.ok("scan")
+        self.assert_stays("something in it was written since")
+        whole = self.log.read_text()
+        with self.log.open("a") as f:
+            f.write("{damaged\n")
+        self.assertIn("the clean log has a damaged line", self.ok("clean"))
+        self.assertEqual(json.loads(self.ok("clean", "--json"))["remove"], [])
+        self.log.write_text(whole)
+        shutil.rmtree(self.trash / "com.example.old")  # what the user put there: as before
+        self.write(".Trash/com.example.old/mine")
+        self.ok("scan")
+        data = json.loads(self.ok("clean", "--json"))
+        self.assertEqual([r["rel"] for r in data["remove"]], [".Trash/com.example.old"])
+        self.assertEqual((data["trash"]["delete"], data["trash"]["left_alone"]), ([], []))
 
     def test_a_run_for_named_paths_deletes_nothing_from_the_trash(self):
         self.move()
@@ -259,8 +278,10 @@ class TrashProofTest(TrashCase):
             plan = self.plan()
             self.assertEqual(plan["delete"], [])
             self.assertIn("not directly in the Trash", plan["left_alone"][0]["reason"])
-        self.ok("clean", "--apply")
-        self.assertTrue(Path(self.home, "com.example.old/sub/blob").exists())
+            self.ok("clean")
+            self.ok("clean", "--apply")
+            self.assertTrue(Path(self.home, "com.example.old/sub/blob").exists(), place)
+            self.assertTrue(Path(self.home, "Documents/x/com.example.old").exists(), place)
 
     def test_a_record_from_the_version_before(self):
         self.move()
@@ -673,13 +694,13 @@ class TrashTrimTest(TrashCase):
         self.move()
         first = self.events()[0]["run_id"]
         self.clock(1)
-        for runs, size in ((2, 5000000), (200, 1)):
+        for runs, size, most in ((2, 5000000, 3), (200, 1, 2)):
             self.tool.CLEAN_LOG_RUNS, self.tool.CLEAN_LOG_BYTES = runs, size
             for _ in range(3):
                 self.ok("clean")
                 self.ok("clean", "--apply")
             self.assertIn(first, self.runs())
-            self.assertLessEqual(len(self.runs()), runs + 1)
+            self.assertLessEqual(len(self.runs()), most)
         self.clock(8)
         self.assertEqual(len(self.plan()["delete"]), 1)
         self.ok("clean")

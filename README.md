@@ -254,7 +254,8 @@ These stay for as long as that is so, and the dry run says why for each one the 
   with the rule on removes the damaged lines, and what only they named stays.
 
 A rule for one thing there comes first, with its own days:
-`policy set ~/.Trash/name clean --older-than-days 90`, or `keep`.
+`policy set ~/.Trash/name clean --older-than-days 90`, or `keep`. What the tool moved there is
+still checked in the same way.
 
 The older `trash` item is another rule: it covers everything in the Trash, by file age.
 

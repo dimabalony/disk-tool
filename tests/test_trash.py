@@ -535,6 +535,18 @@ class TrashApplyTest(TrashCase):
         row, = [r for r in json.loads(self.ok("clean", "--log", "--json"))[-1]["results"]
                 if r["kind"] == "trash item"]
         self.assertFalse(row["removed"])
+        shutil.rmtree(self.trash / "com.example.old")
+        self.move()
+        self.ok("clean")
+
+        def an_old_one(path):  # nothing in it is new: only its identity tells
+            shutil.rmtree(path)
+            os.makedirs(path)
+            for old in (self.write(".Trash/com.example.old/letter.txt"), path):
+                os.utime(old, (0, 0))
+        self.assertIn("another thing with this name is there now",
+                      self.apply_at_the_move(before=an_old_one))
+        self.assertTrue((self.trash / "com.example.old/letter.txt").exists())
 
     def test_looked_into_again_directly_before_deleting(self):
         self.move()
@@ -560,10 +572,24 @@ class TrashApplyTest(TrashCase):
         shutil.rmtree(self.trash / "com.example.old")
         self.move()
         self.ok("clean")
-        held = self.trash / self.tool.CHECKING / "com.example.old"  # where lsof sees it then
-        self.assertIn("a running program uses it",
-                      self.apply_with(lambda _path: self.lsof(held / "sub/blob"), look=1))
+        self.assertIn("a running program uses it", self.apply_at_the_move(
+            after=lambda held: self.lsof(held + "/sub/blob")))  # where lsof sees it then
         self.assert_back("com.example.old/sub/blob")
+
+    def apply_at_the_move(self, before=lambda path: None, after=lambda path: None):
+        """--apply, with `before` run directly before the thing moves into the tool's folder,
+        when all looks at its old place are done, and `after` directly after."""
+        rename = os.rename
+
+        def moving(src, dest):
+            ours = os.path.basename(os.path.dirname(dest)) == self.tool.CHECKING
+            if ours:
+                before(src)
+            rename(src, dest)
+            if ours:
+                after(dest)
+        with patch.object(self.tool.os, "rename", moving):
+            return self.ok("clean", "--apply")
 
     def assert_back(self, name, end=b""):
         """It is in the Trash where it was, nothing is left of the tool's folder there, and no

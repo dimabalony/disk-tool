@@ -3749,11 +3749,16 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
         row["reason"] = reason
     if unit_rows:
         rows = [u for row in rows for u in unit_rows.get(row["rel"], [row])]
-    going = [row["rel"] for row in rows if row["id"] == WORKTREE.id and row["reason"] is None]
+    # What lies inside another thing that goes, goes with it: moved on its own before, it
+    # would be a write in that thing, which then stays in the Trash for ever.
+    going = {row["rel"]: row["id"] for row in rows if row["reason"] is None}
     for row in rows:
-        around = next((w for w in going if row["rel"].startswith(w + "/")), None)
+        parts = row["rel"].split("/")
+        around = next((up for up in ("/".join(parts[:n]) for n in range(1, len(parts)))
+                       if up in going), None)
         if around and row["reason"] is None:
-            row["reason"] = f"goes with the git worktree {disp(around)} around it"
+            what = "the git worktree " if going[around] == WORKTREE.id else ""
+            row["reason"] = f"goes with {what}{disp(around)} around it"
         row["remove"] = row["reason"] is None
     return rows, recent
 

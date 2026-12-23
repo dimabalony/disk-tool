@@ -517,6 +517,49 @@ class TrashApplyTest(TrashCase):
         self.edit_log(lambda r: "identity" in r and r.update(looked=float("nan")))
         self.assertIn("the clean log has a damaged line", self.ok("clean"))
 
+    def test_what_is_inside_a_thing_that_goes_goes_with_it(self):
+        app, blob = "Library/Containers/com.old.app", "Data/Library/Caches/com.old.app/blob"
+        cache = f"{app}/Data/Library/Caches"
+        for paths in ((), ("--path", app, "--path", cache)):
+            with self.subTest(paths=paths):
+                self.write(f"{app}/{blob}", 300 * 1024)
+                self.write(app + "/Data/Documents/notes", 200 * 1024)
+                self.clock(40)
+                self.ok("scan")
+                self.ok("policy", "set", "~/" + app, "clean", "--older-than-days", "30")
+                plan = json.loads(self.ok("clean", "--json", *paths))
+                row, = plan["remove"]
+                self.assertEqual(row["rel"], app)
+                self.assertGreaterEqual(row["bytes"], 500 * 1024)
+                self.assertEqual(plan["remove_bytes"], row["bytes"])  # the cache counts once
+                self.assertEqual({r["rel"]: r["reason"] for r in plan["left_alone"]},
+                                 {cache: f"goes with ~/{app} around it"})
+                self.assertIn("moved to the Trash", self.ok("clean", "--apply", *paths))
+                self.assertEqual(os.listdir(self.trash), ["com.old.app"])
+                self.assertTrue((self.trash / "com.old.app" / blob).exists())
+                self.clock(48)
+                self.assertEqual([r["rel"] for r in self.plan()["delete"]], [".Trash/com.old.app"])
+                self.assertIn("Deleted for good from the Trash: 1 thing",
+                              self.ok("clean", "--apply"))
+                self.assertEqual(os.listdir(self.trash), [])
+
+    def test_what_is_inside_a_thing_that_stays_goes_on_its_own(self):
+        app = "Library/Containers/com.old.app"
+        cache = app + "/Data/Library/Caches"
+        self.write(cache + "/com.old.app/blob", 300 * 1024)
+        self.write(app + "/Data/Documents/notes", 200 * 1024)
+        self.clock(40)
+        self.ok("scan")
+        self.close(os.path.join(self.home, app, "Data/Documents/notes"))
+        self.ok("policy", "set", "~/" + app, "clean", "--older-than-days", "30")
+        plan = json.loads(self.ok("clean", "--json"))
+        self.assertEqual([r["rel"] for r in plan["remove"]], [cache])
+        self.assertIn("could not look inside all of it",
+                      {r["rel"]: r["reason"] for r in plan["left_alone"]}[app])
+        self.ok("clean", "--apply")
+        self.assertEqual(os.listdir(self.trash), ["Caches"])
+        self.assertTrue(Path(self.home, app, "Data/Documents").exists())
+
     def test_checked_again_directly_before_deleting(self):
         self.move()
         self.ok("clean")

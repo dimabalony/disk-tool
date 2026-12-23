@@ -27,11 +27,11 @@ class WorktreeTest(HomeTestCase):
         git(self.app, "push", "-q", "-u", "origin", "main")
         self.run_tool("policy", "init")
 
-    def worktree(self, name, push=True):
-        path = os.path.join(self.home, "Developer", name)
-        git(self.app, "worktree", "add", "-q", "-b", name, path)
+    def worktree(self, name, push=True, branch=None):
+        path = os.path.normpath(os.path.join(self.home, "Developer", name))
+        git(self.app, "worktree", "add", "-q", "-b", branch or name, path)
         if push:
-            git(path, "push", "-q", "-u", "origin", name)
+            git(path, "push", "-q", "-u", "origin", branch or name)
         return path
 
     def commit_file(self, name, rel, text=None):
@@ -144,6 +144,34 @@ class WorktreeTest(HomeTestCase):
         self.assertEqual(remove, ["Developer/recent"])
         self.assertIn("no upstream", left["Developer/local"])
         self.assertTrue(os.path.isdir(local))
+
+    def test_a_worktree_inside_a_folder_that_goes(self):
+        self.lsof()
+        self.run_tool("scan")
+        trash = os.path.join(self.home, ".Trash")
+        for name in ("saved", "unsaved"):
+            app = f"Library/Containers/com.example.{name}"
+            self.write(app + "/Data/file", 100 * 1024)
+            path = self.worktree(f"../{app}/work", branch=name)
+        notes = self.write(app + "/work/notes.txt", 10)
+        self.run_tool("scan")
+        for rule in ("git-worktree", "app-container", "moved-to-trash"):
+            self.assertEqual(self.run_tool("policy", "set", rule, "clean")[0], 0)
+        remove, left = self.plan()
+        self.assertEqual(remove, ["Library/Containers/com.example.saved"])
+        self.assertIn("uncommitted changes", left[app])
+        self.run_tool("clean", "--apply")
+        self.assertEqual(os.listdir(trash), ["com.example.saved"])
+        self.shift_clock(8)
+        self.run_tool("clean")
+        self.assertIn("Deleted for good from the Trash: 1 thing",
+                      self.run_tool("clean", "--apply")[1])
+        self.assertEqual(os.listdir(trash), [])
+        os.unlink(notes)
+        git(path, "commit", "-q", "--allow-empty", "-m", "only here")
+        remove, left = self.plan()
+        self.assertEqual(remove, [])
+        self.assertIn("not pushed", left[app])
 
     def test_build_output_inside_goes_with_the_worktree(self):
         self.run_tool("policy", "set", "git-worktree", "clean")

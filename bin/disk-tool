@@ -3450,7 +3450,8 @@ def _whole_problem(m):
     """_measure_reason, or why the measuring did not see all of the item, or None."""
     return (_measure_reason(m)
             or ("could not look inside all of it" if m["unreadable"] else None)
-            or ("another disk is mounted inside it" if m["mount"] else None))
+            or ("another disk is mounted inside it" if m["mount"] else None)
+            or ("it is or holds a private folder" if m["private"] else None))
 
 
 def last_commit(repo):

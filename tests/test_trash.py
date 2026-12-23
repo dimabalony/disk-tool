@@ -761,6 +761,11 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
         self.assertIn("Deleted for good from the Trash: 1 thing", self.ok("clean", "--apply"))
         self.assertEqual(os.listdir(self.trash), [])
 
+    def test_a_private_folder_named_in_other_capitals_before_it_was_there(self):
+        self.ok("private", "add", ".Trash/COM.EXAMPLE.OLD/sub")
+        self.move()
+        self.assert_stays("it is or holds a private folder")
+
     def test_taken_out_and_put_back_during_the_first_look(self):
         self.move()
         self.ok("clean")

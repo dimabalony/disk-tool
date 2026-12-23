@@ -4929,16 +4929,16 @@ def delete_checked(home, row, private, in_use, time_limit, stall_limit):
     clean tries again."""
     name = row["rel"].split("/")[1]
     reason = in_use(TRASHED.id, (".Trash", name), fresh=True)
-    # the last moment to see that it was taken out and put back: the move changes that time
-    if reason is None and thing_identity(os.path.join(home, ".Trash", name)) != row["identity"]:
-        reason = "it changed while the tool looked at it"
     if reason:
         return reason
     key = (".Trash", CHECKING, name)
-    held, back = os.path.join(home, *key), []
+    there, held, back = os.path.join(home, ".Trash", name), os.path.join(home, *key), []
     try:
         os.mkdir(os.path.dirname(held), 0o700)  # fails when something is still in there
-        os.rename(os.path.join(home, ".Trash", name), held)
+        # nothing in between: the rename hides that it was taken out and put back
+        if thing_identity(there) != row["identity"]:
+            return "it changed while the tool looked at it"
+        os.rename(there, held)
         moved = thing_identity(held)
         if not moved or not _same_thing(moved, row["identity"]):
             reason = REPLACED

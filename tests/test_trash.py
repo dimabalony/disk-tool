@@ -766,22 +766,20 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
         self.move()
         self.assert_stays("it is or holds a private folder")
 
-    def test_taken_out_and_put_back_during_the_first_look(self):
+    def test_taken_out_and_put_back_directly_before_the_move(self):
         self.move()
         self.ok("clean")
-        look, looks, thing = self.tool.files_in_use, [], self.trash / "com.example.old"
+        mkdir, after, thing = os.mkdir, [], self.trash / "com.example.old"
 
-        def out_and_back():
-            looks.append(None)
-            if len(looks) == 2:  # the plan's look, then the one before the move
+        def out_and_back(path, *args, **more):  # the last thing before the identity and the move
+            mkdir(path, *args, **more)
+            if os.path.basename(path) == self.tool.CHECKING:
                 os.rename(thing, Path(self.home, "back"))
                 os.rename(Path(self.home, "back"), thing)
-                looks.append(self.tool.thing_identity(thing))
-            return look()
-        with patch.object(self.tool, "files_in_use", out_and_back), \
-                patch.object(self.tool, "LOOK_MAX_AGE", 600):
+                after.append(self.tool.thing_identity(thing))
+        with patch.object(self.tool.os, "mkdir", out_and_back):
             self.assertIn("it changed while the tool looked", self.ok("clean", "--apply"))
-        self.assertEqual(self.tool.thing_identity(thing), looks[2])  # it did not even move
+        self.assertEqual([self.tool.thing_identity(thing)], after)  # it did not even move
         self.assert_back("com.example.old/sub/blob")
 
     def test_nothing_is_put_back_through_a_linked_trash(self):

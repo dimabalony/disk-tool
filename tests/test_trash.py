@@ -952,10 +952,13 @@ for name, shown, same in (
 
     def test_the_rule_turned_off_between_list_and_apply(self):
         self.move()
-        self.ok("clean")
-        self.ok("policy", "set", "moved-to-trash", "ask")
-        self.assertIn("the rule is off", self.ok("clean", "--apply"))
-        self.assertTrue((self.trash / "com.example.old").exists())
+        for form in ((), ("--json",)):
+            with self.subTest(form=form):
+                self.ok("policy", "set", "moved-to-trash", "clean", "--older-than-days", "7")
+                self.ok("clean")
+                self.ok("policy", "set", "moved-to-trash", "ask")
+                self.assertIn("the rule is off", self.ok("clean", "--apply", *form))
+                self.assertTrue((self.trash / "com.example.old").exists())
 
     def test_more_days_between_list_and_apply(self):
         self.move()

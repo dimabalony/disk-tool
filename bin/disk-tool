@@ -5290,6 +5290,8 @@ def cmd_clean(args, home):
         print(f"Could not trim the clean log: {exc.strerror}", file=sys.stderr)
     in_trash = sum(r["bytes"] for r in done if r["done"] == "moved to the Trash")
     if args.json:
+        if not_deleted:
+            trash = trash or off  # the dry run listed them, so say why they stay
         if docker:
             docker = dict(docker, removed=len(gone_volumes),
                           removed_bytes=sum(gone_volumes.values()))

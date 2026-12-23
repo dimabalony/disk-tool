@@ -31,8 +31,10 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
 
    On APFS, the Mac file system, copies can share space. The tool divides shared space
    among the copies and adds each copy’s own blocks. In JSON, `on_disk` is this estimate
-   and `bytes` counts each copy in full. Small copies under 1 MB are treated as fully
-   shared. Where the disk cannot report sharing, each copy counts in full.
+   and `bytes` counts each copy in full. After a rewrite, macOS can lose track of how
+   many copies still share a block. For files of 1 MB or more the tool then counts half
+   the shared space. Smaller copies count as fully shared while macOS groups them.
+   Where the disk cannot report sharing, each copy counts in full.
 
    It keeps the result, so the next scan can say what is new or has grown. Something the
    last scan skipped or measured only partly is shown apart, as *measured now, skipped last
@@ -45,7 +47,9 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
 3. **Clean.** First a dry run: the exact list and how much it frees. Only after your yes to
    that list does it remove them, moving them to the Trash where it can. The estimate
    separates space freed now from space freed when the Trash is emptied. Shared space
-   returns only when the last copy goes. The clean log also shows measured free space.
+   returns only when the last copy goes. For partly rewritten copies with an unknown
+   count, “at least” includes only their own blocks. The clean log also shows measured
+   free space.
 
    What *unused for N days* means:
    - Some caches are cleaned part by part: Xcode DerivedData (per project), `~/.konan`

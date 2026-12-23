@@ -810,7 +810,7 @@ class _Out:
 # then name, type, modification and change times, file id and type-specific fields.
 _COMMON = 0x80000000 | 1 | 8 | 0x400 | 0x800 | 0x2000000
 _ERROR = 0x20000000
-_CLONES = 0x100 | 0x1000  # clone id and reference count
+_CLONES = 0x100 | 0x200 | 0x1000  # clone id, extended flags and reference count
 # Without asking for extended security, APFS can silently return attributes even
 # for an entry whose ACL denies readattr. Ignore the ACL itself.
 _SECURITY = 0x400000
@@ -827,7 +827,11 @@ def _private_size(path):
         return struct.unpack_from("=Q", buf, 4)[0]
 
 
-def _share(folder, name, size, refs):
+def _share(folder, name, size, refs, flags=0):
+    # A rewrite splits the clone group even if blocks are still shared.
+    # Estimate a pair for the scan. Clean can promise only the private blocks.
+    if refs == 1 and flags & 1 and size >= 1000000:
+        refs = 2
     if refs <= 1 or not size:
         return size, size
     own = 0 if size < 1000000 else _private_size(os.path.join(folder, name))
@@ -840,11 +844,11 @@ def _file_share(path, st):
     """A single file named as a clean target has no parent listing."""
     size = st.st_blocks * 512
     attrs = struct.pack("=HH5I", 5, 0, 0, 0, 0, 0, _CLONES)
-    buf = ctypes.create_string_buffer(16)
-    clone = refs = 0
-    if _bulk and not _libc.getattrlist(os.fsencode(path), attrs, buf, 16, 0x21):
-        clone, refs = struct.unpack_from("=QI", buf, 4)
-    disk, own = _share(*os.path.split(path), size, refs)
+    buf = ctypes.create_string_buffer(24)
+    clone = flags = refs = 0
+    if _bulk and not _libc.getattrlist(os.fsencode(path), attrs, buf, 24, 0x21):
+        clone, flags, refs = struct.unpack_from("=QQI", buf, 4)
+    disk, own = _share(*os.path.split(path), size, refs, flags)
     return disk, [st.st_ino, st.st_nlink, clone, refs, size, own]
 
 
@@ -863,7 +867,7 @@ def _unpack_entries(buf, count):
         offset, n = struct.unpack_from("=iI", buf, pos)
         name = os.fsdecode(buf[pos + offset:pos + offset + n - 1])
         if error:
-            yield name, _refusal(OSError(error, "")), 0, 0, 0, 0, 0, 0, 0, 0
+            yield name, _refusal(OSError(error, "")), 0, 0, 0, 0, 0, 0, 0, 0, 0
             continue
         if common & _COMMON != _COMMON:
             raise OSError(errno.ENOTSUP, "incomplete attributes")
@@ -883,8 +887,8 @@ def _unpack_entries(buf, count):
             pos += 12
         else:
             raise OSError(errno.ENOTSUP, "missing mount or file attributes")
-        clone, refs = struct.unpack_from("=QI", buf, pos) if ext == _CLONES else (0, 0)
-        yield name, None, kind, size, m + mn / 1e9, c + cn / 1e9, links, ino, clone, refs
+        clone, flags, refs = struct.unpack_from("=QQI", buf, pos) if ext == _CLONES else (0, 0, 0)
+        yield name, None, kind, size, m + mn / 1e9, c + cn / 1e9, links, ino, clone, refs, flags
 
 
 def _bulk_entries(path, out=None):
@@ -909,11 +913,11 @@ def _stat_entries(path, dev):
             try:
                 st = de.stat(follow_symlinks=False)
             except OSError as exc:
-                yield de.name, _refusal(exc), 0, 0, 0, 0, 0, 0, 0, 0
+                yield de.name, _refusal(exc), 0, 0, 0, 0, 0, 0, 0, 0, 0
                 continue
             kind = (1 if st.st_dev == dev else 2) if stat.S_ISDIR(st.st_mode) else 0
             yield (de.name, None, kind, st.st_blocks * 512, st.st_mtime, st.st_ctime,
-                   0 if kind else st.st_nlink, st.st_ino, 0, 0)
+                   0 if kind else st.st_nlink, st.st_ino, 0, 0, 0)
 
 
 def _entries(path, dev, out=None):
@@ -935,7 +939,7 @@ def _private_total(path, dev, out, hang):
             while True:
                 time.sleep(3600)
         try:
-            for name, error, kind, size, _, _, links, ino, _, refs in _entries(p, dev, out):
+            for name, error, kind, size, _, _, links, ino, _, refs, flags in _entries(p, dev, out):
                 count += 1
                 if count % 1000 == 0:
                     out.send({"h": 1})
@@ -949,7 +953,7 @@ def _private_total(path, dev, out, hang):
                         continue
                     seen.add(ino)
                 total += size
-                disk += _share(p, name, size, refs)[0]
+                disk += _share(p, name, size, refs, flags)[0]
         except OSError:
             hidden = True
         unread += hidden
@@ -1009,14 +1013,14 @@ def walker_main(base):
                     for count, entry in enumerate(_entries(path, dev, out), 1):
                         if count % 1000 == 0:
                             out.send({"h": 1})
-                        name, error, kind, size, mtime, ctime, links, ino, clone, refs = entry
+                        name, error, kind, size, mtime, ctime, links, ino, clone, refs, flags = entry
                         if error:
                             if error != "gone":
                                 msg.setdefault("x", []).append([name, error])
                             continue
                         newest = mtime if written else max(mtime, ctime)
-                        disk, own = _share(path, name, size, refs)
-                        if freeing and not kind and (links > 1 or refs > 1):
+                        disk, own = _share(path, name, size, refs, flags)
+                        if freeing and not kind and (links > 1 or refs > 1 or own < size):
                             msg.setdefault("shared", []).append(
                                 [name, ino, links, clone, refs, size, own])
                         if match and (name == ".git" or (name == VERSION_CATALOG and rel
@@ -3399,7 +3403,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                 if "file" in msg:
                     disk, info = msg["file"]
                     m["on_disk"] += disk
-                    if info[1] > 1 or info[3] > 1:
+                    if info[1] > 1 or info[3] > 1 or info[5] < size:
                         m["shared"].append(info + [size])
                 else:
                     m["on_disk"] += size
@@ -4028,6 +4032,15 @@ def scan_gap(scan, rel):
             return (f"the last scan could not read {where} ({text}), so it does not know "
                     "what is there; scan again from a terminal that can read it")
     return None
+
+
+def _minimum(rows, blocks):
+    return any(refs == 1 and own < size for row in rows
+               for _, _, _, refs, size, own, _ in blocks.get(row["rel"], ()))
+
+
+def _estimate(size, minimum):
+    return ("at least " if minimum else "") + fmt_bytes(size)
 
 
 def _freed(rows, blocks):
@@ -5247,7 +5260,8 @@ def show_clean_log(args, home):
             if e["event"] == "end":
                 run.update(free_after=e["free_after"], finished=True)
                 if "frees_now" in e:
-                    run.update(frees_now=e["frees_now"], frees_after_trash=e.get("frees_after_trash"))
+                    run.update(frees_now=e["frees_now"], frees_after_trash=e.get("frees_after_trash"),
+                               minimum_now=e.get("minimum_now"), minimum_later=e.get("minimum_later"))
             for r in _hide_paths(e["items"], private):
                 key = (r["kind"], r["name"], r.get("container"))
                 results.setdefault(key, {}).update(r)
@@ -5265,8 +5279,8 @@ def show_clean_log(args, home):
         if run["finished"] and not any(r.get("removed") for r in run["results"]):
             print("  No removals confirmed.")
         if run.get("frees_now") is not None and run.get("frees_after_trash") is not None:
-            print(f"Estimated freed: {fmt_bytes(run['frees_now'])} now, "
-                  f"{fmt_bytes(run['frees_after_trash'])} when the Trash is emptied.")
+            print(f"Estimated freed: {_estimate(run['frees_now'], run['minimum_now'])} now, "
+                  f"{_estimate(run['frees_after_trash'], run['minimum_later'])} when the Trash is emptied.")
         for text in _clean_log_lines(run):
             print("  " + "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text))
     return 0
@@ -5531,7 +5545,7 @@ def _own_rule(policy, rows, days):
     return any(_trash_days(policy, r["rel"], days) != days for r in rows)
 
 
-def _report_trash_plan(plan, policy):
+def _report_trash_plan(plan, policy, minimum):
     """The dry run's part about the Trash."""
     days = plan["older_than_days"]
     own = " (or the days of its own rule)" if _own_rule(policy, plan["delete"], days) else ""
@@ -5539,7 +5553,7 @@ def _report_trash_plan(plan, policy):
         print(f"Trash: nothing is deleted from it, {plan['skipped']}.")
     if plan["delete"]:
         print(f"Would delete for good from the Trash {_things(plan['delete'])}, "
-              f"{fmt_bytes(plan['frees'])}, that this tool moved "
+              f"{_estimate(plan['frees'], minimum)}, that this tool moved "
               f"there {_days_text(days)} ago or earlier{own}:")
         for r in plan["delete"]:
             print(f"  {_size_text(r):>9}  {disp(r['rel'])}  (was {r['name']}, moved "
@@ -5803,7 +5817,9 @@ def cmd_clean(args, home):
     immediate = deleted + [r for r in done if r["done"] != "moved to the Trash"]
     now = _freed(immediate, blocks)
     later = _freed(done + deleted, blocks) - now
-    log.write("end", free_after=free_after, frees_now=now, frees_after_trash=later)
+    minimum = _minimum([r for r in done if r["done"] == "moved to the Trash"], blocks)
+    log.write("end", free_after=free_after, frees_now=now, frees_after_trash=later,
+              minimum_now=_minimum(immediate, blocks), minimum_later=minimum)
     try:
         trim_clean_log(home, repair=trash is not None)
     except OSError as exc:
@@ -5839,7 +5855,7 @@ def cmd_clean(args, home):
         print("Removed nothing.")
     if deleted:
         print(f"Deleted for good from the Trash: {_things(deleted)}, "
-              f"{fmt_bytes(_freed(deleted, blocks))}.")
+              f"{_estimate(_freed(deleted, blocks), _minimum(deleted, blocks))}.")
     skipped += not_deleted
     if skipped:
         print("Skipped:")
@@ -5853,7 +5869,7 @@ def cmd_clean(args, home):
           f"{fmt_bytes(free_after - free_before, sign=True)}).")
     if in_trash:
         delay = f"in {_days_text(trash_days)} at the next clean" if trash_days is not None else "when emptied"
-        print(f"Trash frees an estimated {fmt_bytes(later)} {delay}.")
+        print(f"Trash frees {_estimate(later, minimum)} {delay}.")
     _report_waiting(home, private, policy, trash_days, in_trash, trash)
     if docker:
         _report_docker_apply(docker, gone_volumes)
@@ -5909,7 +5925,9 @@ def _why_text(r):
 def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, blocks):
     keep = [r for r in rows if r["remove"]]
     left = [r for r in rows if not r["remove"]]
-    immediate = [r for r in keep if r.get("removed_with") or r["rel"].startswith(".Trash/")]
+    immediate, moved = [], []
+    for r in keep:
+        (immediate if r.get("removed_with") or r["rel"].startswith(".Trash/") else moved).append(r)
     due = trash["delete"] if trash else []
     now = _freed(immediate + due, blocks)
     later = _freed(keep + due, blocks) - now
@@ -5937,7 +5955,7 @@ def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, bl
     print()
     count = len(keep) + bool(volumes) + bool(ids)
     if count:
-        size = fmt_bytes(total + sum(volumes.values()))
+        size = _estimate(total + sum(volumes.values()), _minimum(keep, blocks))
         amount = f"{size} in total"
         if ids:
             amount = (f"{size} plus " if keep or volumes else "") + "container space unmeasured"
@@ -5958,7 +5976,7 @@ def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, bl
               "Nothing else to remove.")
     if trash and (trash["delete"] or trash["left_alone"] or trash["skipped"]):
         print()
-        _report_trash_plan(trash, policy)
+        _report_trash_plan(trash, policy, _minimum(due, blocks))
         count += len(trash["delete"])
     if left:
         print()
@@ -5994,10 +6012,11 @@ def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, bl
         print()
         print(f"To remove exactly the {count} above: {NAME} clean{extra} --apply")
         if keep or due:
-            print(f"Estimated space freed now: {fmt_bytes(now)}.")
-        if len(immediate) < len(keep):
+            print(f"Estimated space freed now: {_estimate(now, _minimum(immediate + due, blocks))}.")
+        if moved:
             delay = f"in {_days_text(trash['older_than_days'])} at the next clean" if trash else "when emptied"
-            print(f"Trash frees {fmt_bytes(later)} {delay}.")
+            minimum = _minimum(moved, blocks)
+            print(f"Trash frees {_estimate(later, minimum)} {delay}.")
         if keep:
             print("Items go to the Trash (items already in the Trash are deleted).")
         if trash and trash["delete"]:
@@ -7111,6 +7130,8 @@ What it does
              user     your own files: Documents, Desktop, Downloads, Pictures, Movies, Music
              unknown  anything else that is big: you judge these
            Copies can share space. The sizes divide shared space among the copies.
+           After a rewrite, a copy of 1 MB or more counts half the blocks it still
+           shares. Clean promises only its own blocks and says "at least".
            Where the disk cannot say what is shared, each copy counts in full.
            It keeps the result, so the next scan can say what is new or has grown.
            It also adds up, read-only, the big folders outside your home folder

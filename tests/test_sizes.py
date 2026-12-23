@@ -170,6 +170,38 @@ class Sizes(HomeTestCase):
             t.walker_main(self.home)
         return [c.args[0] for c in out.send.call_args_list]
 
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "APFS copies")
+    def test_rewritten_copy(self):
+        import json
+
+        t = self.tool
+        src = self.write("Downloads/file", 4000000)
+        target = self.mkdir("Library/Caches/app") + "/copy"
+        self.copy(src, target)
+        with open(target, "r+b") as f:
+            f.write(os.urandom(1000000))
+            f.flush()
+            os.fsync(f.fileno())
+        own = t._private_size(target)
+        size = os.stat(target).st_blocks * 512
+        self.assertTrue(0 < own < size)
+        share = own + (size - own) // 2
+        self.assertEqual(t._file_share(target, os.stat(target))[0], share)
+        self.shift_clock(40)
+        self.run_tool("policy", "init")
+        self.run_tool("policy", "set", "moved-to-trash", "clean")
+        self.run_tool("scan")
+        plan = json.loads(self.run_tool("clean", "--json")[1])
+        self.assertEqual(plan["remove"][0]["on_disk"], share)
+        self.assertEqual(plan["frees_after_trash"], own)
+        minimum = "at least " + t.fmt_bytes(own)
+        self.assertIn("Trash frees " + minimum, self.run_tool("clean")[1])
+        self.assertIn(minimum, self.run_tool("clean", "--apply")[1])
+        self.assertIn(minimum, self.run_tool("clean", "--log")[1])
+        self.lsof()
+        self.shift_clock(10)
+        self.assertIn("Estimated space freed now: " + minimum, self.run_tool("clean")[1])
+
     @unittest.skipUnless(os.uname().sysname == "Darwin", "macOS attributes")
     def test_heartbeat_while_listing(self):
         t = self.tool

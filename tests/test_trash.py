@@ -514,8 +514,9 @@ class TrashApplyTest(TrashCase):
         self.move()
         self.edit_log(lambda r: r.pop("looked", None))
         self.assert_stays("the move could not be proven")
-        self.edit_log(lambda r: "identity" in r and r.update(looked=float("nan")))
-        self.assertIn("the clean log has a damaged line", self.ok("clean"))
+        for bad in (float("nan"), float("inf")):
+            self.edit_log(lambda r: "identity" in r and r.update(looked=bad))
+            self.assertIn("the clean log has a damaged line", self.ok("clean"), bad)
 
     def test_what_is_inside_a_thing_that_goes_goes_with_it(self):
         app, blob = "Library/Containers/com.old.app", "Data/Library/Caches/com.old.app/blob"

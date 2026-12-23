@@ -4587,7 +4587,8 @@ def _valid_item(row):
     return (isinstance(row.get("name"), str) and isinstance(row.get("kind"), str)
             and (size is None or isinstance(size, int) and 0 <= size < 2**64)
             and ("identity" not in row or _valid_identity(row["identity"]))
-            and ("looked" not in row or isinstance(row["looked"], float) and row["looked"] > 0)
+            and ("looked" not in row or isinstance(row["looked"], float)
+                 and 0 < row["looked"] < math.inf)
             and all(isinstance(row.get(k, ""), str) for k in
                     ("status", "container", "container_name", "image", "trash", "was", "moved")))
 

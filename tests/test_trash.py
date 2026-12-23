@@ -317,12 +317,12 @@ class TrashProofTest(TrashCase):
         self.assertIn("stays there for now (`disk-tool clean` says why)", out)
         self.assertNotIn("the next from", out)  # no date for what will not go
 
-    def test_written_a_moment_after_the_move_and_a_moment_before(self):
+    def test_written_a_moment_after_the_clean_started_and_a_moment_before(self):
         self.move()
         row, = [r for e in self.events() for r in e["items"] if "identity" in r]
         for gap, goes in ((10_000, 0), (-10_000, 1)):  # ten microseconds
             os.utime(self.trash / "com.example.old/sub/blob",
-                     ns=(0, row["identity"]["changed"] + gap))
+                     ns=(0, int(row["looked"] * 1e9) + gap))
             self.assertEqual(len(self.plan()["delete"]), goes, gap)
 
     def test_a_running_program_uses_it(self):
@@ -469,7 +469,8 @@ class TrashApplyTest(TrashCase):
         self.ok("clean")
         shutil.rmtree(self.trash / "com.example.old")
         letter = self.write(".Trash/com.example.old/letter.txt")
-        os.utime(letter, (0, 0))
+        for old in (letter, os.path.dirname(letter)):
+            os.utime(old, (0, 0))
         identity = self.tool.thing_identity(self.trash / "com.example.old")
         self.edit_log(lambda r: "identity" in r and r.update(identity=identity))
         self.assertIn("not the thing the dry run listed", self.ok("clean", "--apply"))
@@ -489,6 +490,29 @@ class TrashApplyTest(TrashCase):
             return res
         with patch.object(self.tool, "measure_many", late):
             return self.ok("clean", "--apply")
+
+    def test_written_between_the_last_look_and_the_move(self):
+        self.write(OLD + "/sub/blob")
+        self.clock(40)
+        self.ok("scan")
+        self.ok("clean")
+        remove = self.tool.remove_item
+
+        def late(home, path, *args, **more):  # all checks are done
+            self.write(OLD + "/sub/saved")
+            return remove(home, path, *args, **more)
+        with patch.object(self.tool, "remove_item", late):
+            self.assertIn("moved to the Trash", self.ok("clean", "--apply"))
+        self.clock(48)
+        self.assert_stays("something in it was written since the clean that moved it started")
+        self.assertTrue((self.trash / "com.example.old/sub/saved").exists())
+
+    def test_a_record_without_the_start_of_its_clean_proves_nothing(self):
+        self.move()
+        self.edit_log(lambda r: r.pop("looked", None))
+        self.assert_stays("the move could not be proven")
+        self.edit_log(lambda r: "identity" in r and r.update(looked=float("nan")))
+        self.assertIn("the clean log has a damaged line", self.ok("clean"))
 
     def test_checked_again_directly_before_deleting(self):
         self.move()

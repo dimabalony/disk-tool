@@ -4567,6 +4567,7 @@ def _valid_item(row):
     return (isinstance(row.get("name"), str) and isinstance(row.get("kind"), str)
             and (size is None or isinstance(size, int) and 0 <= size < 2**64)
             and ("identity" not in row or _valid_identity(row["identity"]))
+            and ("looked" not in row or isinstance(row["looked"], float) and row["looked"] > 0)
             and all(isinstance(row.get(k, ""), str) for k in
                     ("status", "container", "container_name", "image", "trash", "was", "moved")))
 
@@ -4616,6 +4617,7 @@ def _hide_paths(items, folders):
         if "trash" in r and _inside(r["trash"][2:], folders):
             del r["trash"]
             r.pop("identity", None)
+            r.pop("looked", None)
         if any(disp(f) + "/" in r.get("status", "") for f in folders):
             r["status"] = "skipped (private folder)"
         yield r
@@ -4792,7 +4794,7 @@ def trash_problem(home, place, thing, private=()):
     if thing.get("open_end"):
         return "a clean stopped before it recorded whether it moved this"
     known, now = thing.get("identity"), thing_identity(path)
-    if not known:
+    if not known or "looked" not in thing:
         return f"an older version of {NAME} moved it, or the move could not be proven"
     if now is None:
         return NOT_SHOWN
@@ -4817,7 +4819,7 @@ def trash_state(home, private):
         if reason:
             stays.append(dict(row, reason=reason))
         else:
-            waiting.append(dict(row, identity=thing["identity"],
+            waiting.append(dict(row, identity=thing["identity"], looked=thing["looked"],
                                 moved=thing["identity"]["changed"] / 1e9))
     return waiting, stays
 
@@ -4843,9 +4845,9 @@ def trash_check(home, rows, private, in_use, time_limit, stall_limit):
     for row in rows:
         m = measured[tuple(row["rel"].split("/"))]
         reason = _whole_problem(m)
-        # both times are floats, each less than half a microsecond off
-        if reason is None and m["newest"] > row["moved"] + 1e-6:
-            reason = "something in it was written since the tool moved it"
+        # not since the move: what was written while that clean still checked it counts too
+        if reason is None and m["newest"] > row["looked"]:
+            reason = "something in it was written since the clean that moved it started"
         reason = reason or in_use(TRASHED.id, tuple(row["rel"].split("/")))
         found[row["rel"]] = m["bytes"], reason
     return found
@@ -4920,7 +4922,7 @@ def delete_checked(home, row, private, in_use, time_limit, stall_limit):
     this safe. First it moves to a folder of the tool, so no program can open a file in it by
     the path it knows. Then the look at the open files: a program that still could write has
     something in it open, and the thing stays. So nothing writes any more when, last, the walk
-    looks for what was written since the clean moved it to the Trash.
+    looks for what was written since the clean that moved it to the Trash started.
     Coming back from there changes its identity, and no later clean deletes it. So the open
     files are looked at before the move too: what is in use now stays untouched, and the next
     clean tries again."""
@@ -5079,6 +5081,7 @@ def cmd_clean(args, home):
     only = [p[2:] if p.startswith("~/") else os.path.relpath(p, home) if os.path.isabs(p)
             else p for p in (args.path or [])]
     only = [_as_on_disk(home, p.rstrip("/")) for p in only]
+    looked = time.time()  # before the first look: files get their times from this clock
     in_use = in_use_check()
     rows, recent = build_plan(home, scan, policy, only, args.time_limit, args.stall_limit,
                               fresh=args.apply, in_use=in_use)
@@ -5212,6 +5215,8 @@ def cmd_clean(args, home):
                                                           args.time_limit, args.stall_limit)
             if not reason:
                 how, reason = remove_item(home, row["path"], row["rel"], extra, trash_only=chat)
+                if "identity" in extra:
+                    extra["looked"] = looked
         record(row, how, reason, extra)
         if how:
             row["done"] = how

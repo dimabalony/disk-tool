@@ -178,6 +178,24 @@ class ChatScratchTest(HomeTestCase):
             self.assertTrue(os.path.exists(chat))
             self.assertFalse(os.path.exists(os.path.join(self.home, SCRATCH, IDLE)))
 
+    def test_written_between_the_last_look_and_the_move(self):
+        self.ok("policy", "set", "moved-to-trash", "clean")
+        chat, remove = self.chat(), self.tool.remove_item
+        self.ok("scan")
+        self.ok("clean")
+
+        def late(home, path, *args, **more):  # git and lsof were asked for the last time
+            self.write(f"{SCRATCH}/{IDLE}/notes/saved")
+            return remove(home, path, *args, **more)
+        with patch.object(self.tool, "remove_item", late):
+            self.assertIn("moved to the Trash", self.ok("clean", "--apply"))
+        self.assertFalse(os.path.exists(chat))
+        self.shift_clock(8)
+        self.assertIn("something in it was written since the clean that moved it started",
+                      self.ok("clean"))
+        self.ok("clean", "--apply")
+        self.assertTrue(os.path.exists(os.path.join(self.home, ".Trash", IDLE, "notes/saved")))
+
     def test_closed_after_the_check(self):
         chat = self.chat()
         out = self.apply_with(lambda: os.chmod(chat + "/notes", 0))

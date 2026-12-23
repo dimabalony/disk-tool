@@ -236,8 +236,9 @@ that it is gone. It needs a clean to run: by hand,
 or `schedule on --clean daily`.
 
 The clean log is the only proof of what the tool moved. For each thing it holds the disk,
-the inode, when the thing was made and when it was moved, read from the thing itself. The
-tool compares them for the dry run, for `--apply`, and once more right before it deletes.
+the inode, when the thing was made and when it was moved, read from the thing itself, and
+when the clean that moved it started. The tool compares them for the dry run, for `--apply`,
+and once more right before it deletes.
 When a program has something in it open then, or macOS does not say what is open, the thing
 stays as it is, and the next clean tries again. For the very last look the tool moves it into a
 folder of its own in the Trash (`.disk-tool-checking`), where no program finds it by the path it
@@ -248,8 +249,9 @@ programs of your own account have open.
 These stay for as long as that is so, and the dry run says why for each one the log names:
 
 - anything you put in the Trash yourself, also under the same name, or took out and put back;
-- anything that changed or was written into since the move (a write that puts the old date
-  back is not seen), or that a running program uses;
+- anything that changed since the move, that something was written into since the clean that
+  moved it started (a write that puts the old date back is not seen), or that a running
+  program uses;
 - a link, a private folder, anything with another disk in it or that macOS kept closed (a
   scheduled run may need Full Disk Access to look into the Trash);
 - what a version before this one moved, or a clean that was stopped before it wrote it down;

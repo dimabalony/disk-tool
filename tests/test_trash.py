@@ -709,6 +709,33 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
         self.assertIn("Deleted for good from the Trash: 1 thing", self.ok("clean", "--apply"))
         self.assertEqual(os.listdir(self.trash), [])
 
+    def test_taken_out_and_put_back_during_the_first_look(self):
+        self.move()
+        self.ok("clean")
+        look, looks, thing = self.tool.files_in_use, [], self.trash / "com.example.old"
+
+        def out_and_back():
+            looks.append(None)
+            if len(looks) == 2:  # the plan's look, then the one before the move
+                os.rename(thing, Path(self.home, "back"))
+                os.rename(Path(self.home, "back"), thing)
+                looks.append(self.tool.thing_identity(thing))
+            return look()
+        with patch.object(self.tool, "files_in_use", out_and_back), \
+                patch.object(self.tool, "LOOK_MAX_AGE", 600):
+            self.assertIn("it changed while the tool looked", self.ok("clean", "--apply"))
+        self.assertEqual(self.tool.thing_identity(thing), looks[2])  # it did not even move
+        self.assert_back("com.example.old/sub/blob")
+
+    def test_nothing_is_put_back_through_a_linked_trash(self):
+        self.ok("scan")
+        there = Path(self.outside, "elsewhere", self.tool.CHECKING, "thing")
+        there.mkdir(parents=True)
+        shutil.rmtree(self.trash, ignore_errors=True)
+        self.trash.symlink_to(there.parent.parent)
+        self.ok("clean")
+        self.assertTrue(there.exists())
+
     def test_a_look_that_fails_once_costs_at_most_one_thing(self):
         look, names = self.tool.files_in_use, ("com.example.a", "com.example.b", "com.example.c")
         for failing in range(1, 8):  # the plan's look, then two for each thing

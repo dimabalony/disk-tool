@@ -4906,7 +4906,7 @@ def put_back(home):
     trash = os.path.join(home, ".Trash")
     held, back = os.path.join(trash, CHECKING), []
     with contextlib.suppress(OSError):  # not there; or it stays, and nothing else goes in
-        if stat.S_ISDIR(os.lstat(held).st_mode):
+        if check_path(home, held) is None and stat.S_ISDIR(os.lstat(held).st_mode):
             for name in os.listdir(held):
                 with contextlib.suppress(OSError):
                     back.append(os.path.basename(_into_trash(os.path.join(held, name), trash,
@@ -4926,6 +4926,9 @@ def delete_checked(home, row, private, in_use, time_limit, stall_limit):
     clean tries again."""
     name = row["rel"].split("/")[1]
     reason = in_use(TRASHED.id, (".Trash", name), fresh=True)
+    # the last moment to see that it was taken out and put back: the move changes that time
+    if reason is None and thing_identity(os.path.join(home, ".Trash", name)) != row["identity"]:
+        reason = "it changed while the tool looked at it"
     if reason:
         return reason
     key = (".Trash", CHECKING, name)

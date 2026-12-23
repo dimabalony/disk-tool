@@ -3400,7 +3400,8 @@ def chat_git_check(home, path, git_dirs, bare):
             for block in trees.split("\0\0"):
                 tree, *rest = block.split("\0")
                 tree = tree[len("worktree "):]
-                if tree and not os.path.realpath(tree).startswith(inside) and (
+                # the folder itself counts as inside: it may be the repository
+                if tree and not (os.path.realpath(tree) + os.sep).startswith(inside) and (
                         # locked: on a disk that is not always there. A line break in the
                         # name may have been another one, as Python reads \r as \n
                         any(field.split(" ")[0] == "locked" for field in rest)

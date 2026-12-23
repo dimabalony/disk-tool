@@ -432,6 +432,34 @@ class ChatScratchTest(HomeTestCase):
             self.assertIn("has a worktree outside", left[folders[where]])
 
     @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_a_chat_folder_that_is_itself_a_repository(self):
+        folders = {}
+        for n, state in enumerate(("pushed", "worktree inside", "unpushed", "loose",
+                                   "worktree elsewhere", "worktree next to it")):
+            name = folders[state] = str(n) * 32
+            repo = self.clone(name, pushed=state != "unpushed")
+            if state == "loose":
+                git(repo, "checkout", "-q", "--detach")
+                git(repo, "commit", "-q", "--allow-empty", "-m", "only here")
+            if state == "worktree inside":  # below .git, where it is no unsaved file
+                git(repo, "worktree", "add", "-q", "--detach", repo + "/.git/tree")
+            if state == "worktree elsewhere":
+                git(repo, "worktree", "add", "-q", "--detach", self.outside + "/tree")
+            if state == "worktree next to it":  # its name starts with the one of the chat
+                git(repo, "worktree", "add", "-q", "--detach", repo + "0")
+        remove, left = self.plan()
+        self.assertLessEqual({folders["pushed"], folders["worktree inside"]}, remove)
+        for state, reason in (("unpushed", "has commits that are not pushed"),
+                              ("loose", "has commits on no branch"),
+                              ("worktree elsewhere", "has a worktree outside this folder"),
+                              ("worktree next to it", "has a worktree outside this folder")):
+            self.assertIn(reason, left[folders[state]], state)
+        self.ok("clean")
+        self.ok("clean", "--apply")
+        there = set(os.listdir(os.path.join(self.home, SCRATCH)))
+        self.assertFalse(there & {folders["pushed"], folders["worktree inside"]})
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
     def test_a_commit_only_a_worktree_names_keeps_its_repository(self):
         folders = {}
         for n, state in enumerate(("gone", "gone, pushed", "gone, in the chat", "main", "unborn",

@@ -2213,8 +2213,8 @@ def _log_rows(changes, private):
                 continue
             what = "gone" if r.get("gone") else key
             rows.append({"change": CHANGE_WORDS[what], "path": disp(r["rel"]),
-                         "kind": r["kind"], "box": r.get("box"), "delta": r["change"], "bytes": r["bytes"],
-                         "on_disk": _disk(r)})
+                         "kind": r["kind"], "box": r.get("box"), "delta": r["change"],
+                         "bytes": r["bytes"], "on_disk": _disk(r)})
     rows.sort(key=lambda r: -abs(r["delta"]))
     return rows
 
@@ -2508,7 +2508,7 @@ def _window(entries, since):
                       and isinstance(e.get("free_now"), int)), key=lambda e: e["at_epoch"])
     try:
         if re.fullmatch(r"[1-9][0-9]*d", since):
-            end = datetime.date.fromtimestamp(entries[-1]["at_epoch"]) if entries else datetime.date.today()
+            end = datetime.date.fromtimestamp(entries[-1]["at_epoch"] if entries else _now())
             day = end - datetime.timedelta(days=int(since[:-1]))
         else:
             day = datetime.datetime.strptime(since, "%Y-%m-%d").date()
@@ -2531,22 +2531,28 @@ def _movements(entries, private):
         path = key.removeprefix("private:")
         return not path.startswith("~/") or _inside(path[2:], private) in (None, path[2:])
 
+    # Skip partial intermediate balances rather than counting a failed listing
+    # as a loss and its return as growth. Keep the requested endpoints.
+    if entries and all("boxes" in e for e in entries):
+        entries = [e for e in entries if e.get("complete", True) or e is entries[0]
+                   or e is entries[-1]]
     for before, after in zip(entries, entries[1:]):
         day = when(after["at_epoch"])[:10]
-        full = ("boxes" in before and "boxes" in after and before.get("complete", True)
-                and after.get("complete", True) and not after.get("newly_measured")
-                and not (after.get("not_readable") or {}).get("count"))
-        if full:
+        boxed = "boxes" in before and "boxes" in after
+        full_home = (boxed and before.get("complete", True) and after.get("complete", True)
+                     and not after.get("newly_measured")
+                     and not (after.get("not_readable") or {}).get("count"))
+        if boxed:
             a, b = before["boxes"], after["boxes"]
             for key in (a.keys() | b.keys()) - {"rest", "snapshots"}:
-                if visible(key):
+                if visible(key) and (full_home or key.startswith(("/", "volume:"))):
                     daily[key][day] += b.get(key, 0) - a.get(key, 0)
         for item in after.get("items", []):
             path = item["path"]
             key = item.get("box") or path
             if visible(path) and visible(key):
                 names[key][path] += item["delta"]
-                if not full:
+                if not full_home:
                     daily[key][day] += item["delta"]
     rows = []
     for key, changes in daily.items():
@@ -2640,7 +2646,7 @@ def cmd_why(args, home):
             if report["full_since"] else "No whole-disk totals yet."))
     if any(not e.get("complete", True) or e.get("newly_measured")
            or (e.get("not_readable") or {}).get("count") for e in entries):
-        print("Coverage changed or was incomplete. Only recorded item changes count across gaps.")
+        print("Coverage changed or was incomplete. Some changes can only be dated to the next full scan.")
     if None not in report["snapshots"]:
         print("Local snapshots: %s -> %s." % tuple(report["snapshots"]))
     print(f"Unexplained change in space used: {fmt_bytes(report['unexplained'], sign=True)}.")

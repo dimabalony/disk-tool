@@ -154,3 +154,22 @@ class History(HomeTestCase):
             self.assertLess(text.index("~/old"), text.index("~/new"))
             self.assertIn("7 days", text)
         self.assertNotIn("week", t.read_change_log(self.home)[-1])
+
+    def test_unreadable_home_does_not_hide_growth_elsewhere(self):
+        t = self.tool
+        first = self.line(1, 100, {"~/work": 5, "/opt": 1})
+        last = self.line(3, 90, {"/opt": 3, "volume:VM": 8})
+        last["not_readable"] = {"count": 1}
+        rows = t._movements([first, last], [])
+        self.assertEqual([(r["box"], r["delta"]) for r in rows],
+                         [("volume:VM", 8 * t.GB), ("/opt", 2 * t.GB)])
+
+    def test_partial_day_in_between(self):
+        t = self.tool
+        first = self.line(1, 100, {"~/work": 5})
+        middle = self.line(2, 95, {})
+        middle["complete"] = False
+        last = self.line(3, 90, {"~/work": 15})
+        report = t._why(self.home, [first, middle, last])
+        self.assertEqual(report["unexplained"], 0)
+        self.assertEqual(report["took"][0]["days"], {"2026-01-03": 10 * t.GB})

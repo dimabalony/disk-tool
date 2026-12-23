@@ -29,6 +29,11 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
    | user | your own files | Documents, Desktop, Downloads, Pictures, Movies, Music |
    | unknown | anything else that is big | you judge these |
 
+   On APFS, the Mac file system, copies can share space. The tool divides shared space
+   among the copies and adds each copy’s own blocks. In JSON, `on_disk` is this estimate
+   and `bytes` counts each copy in full. Small copies under 1 MB are treated as fully
+   shared. Where the disk cannot report sharing, each copy counts in full.
+
    It keeps the result, so the next scan can say what is new or has grown. Something the
    last scan skipped or measured only partly is shown apart, as *measured now, skipped last
    time*, and is not counted as new or grown. The other way round, something this scan
@@ -38,7 +43,9 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
    or per path: *keep*, *ask*, or *clean when unused for N days*. The defaults clean only caches that
    rebuild themselves, after 30 days unused. Claude writes it only after you agree.
 3. **Clean.** First a dry run: the exact list and how much it frees. Only after your yes to
-   that list does it remove them, moving them to the Trash where it can.
+   that list does it remove them, moving them to the Trash where it can. The estimate
+   separates space freed now from space freed when the Trash is emptied. Shared space
+   returns only when the last copy goes. The clean log also shows measured free space.
 
    What *unused for N days* means:
    - Some caches are cleaned part by part: Xcode DerivedData (per project), `~/.konan`
@@ -206,14 +213,24 @@ that opens only with Full Disk Access (`~/Library/Application Support/com.apple.
 at names only). Two equal numbers alone are *not known*: they can be different folders. The
 saved numbers hold counts and eight fixed folder names, never other paths.
 
-Each run scans, compares with the last scan and adds one line to
-`~/.local/state/disk-tool/changes.jsonl`: free space then and now, and the 20 biggest
+## Where did the space go?
+
+Run `disk-tool why` for the last seven days, or `disk-tool why --since 30d` for a month.
+A date such as `--since 2026-01-31` works too. It compares the nearest recorded day
+with the latest one, without scanning. It shows when space went, what gave space back,
+cleans and the unexplained difference. Use `--json` for the numbers. Older log entries
+cover only big changes, so more may be unexplained.
+
+Each watch run scans, compares with the last scan and adds one line to
+`~/.local/state/disk-tool/changes.jsonl`: free space, totals by catalog item, other home
+folders, private folder totals, outside folders, other disk volumes, snapshot count,
+the remaining space in use and the 20 biggest
 items that are new, grew, shrank or are gone. An item this run could not read, or read only
 partly, where the last run could, is not counted as shrunk or gone: the run says *not
 readable this time: N folders (X at the last scan); sizes there are not compared*. It alerts when free space is below 40 GB,
 dropped by more than 5 GB since the last scan, or one item grew by more than 3 GB
 (`--min-free-gb`, `--max-drop-gb`, `--max-item-growth-gb` change these). An alert prints
-the free space and the biggest causes, shows a macOS notification (`--no-notify` turns it
+free space and what grew most in seven days, shows a macOS notification (`--no-notify` turns it
 off) and exits with code 3; otherwise it prints one line and exits with 0. A run that could
 measure nothing (the home folder did not answer) saves nothing, adds no line and exits with 2.
 `watch --log [N]` prints the last N runs in plain words. Private folders appear there as
@@ -338,6 +355,7 @@ $T clean --log      # what the last 10 cleans removed or left alone
 $T watch            # for a schedule: scan, log what changed, alert when space runs low
 $T schedule on      # the plan for a daily watch (--clean daily adds a clean); --yes installs
 $T schedule check   # did the last scheduled run see everything?
+$T why              # where the space went in seven days (--since 30d for a month)
 $T watch --log      # what changed on the disk, and when
 $T undecided        # what nothing decided yet, biggest first (--since 30d: only new)
 $T policy set ~/Movies/old keep   # decide one item; it leaves the undecided list

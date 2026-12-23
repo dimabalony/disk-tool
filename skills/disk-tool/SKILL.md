@@ -1,6 +1,6 @@
 ---
 name: disk-tool
-description: Walks the user through what fills their Mac's disk and cleans what rebuilds itself, only with their yes. Use when the user says "what's on my disk", "what's taking space", "my disk is full", "free up space", "clean my Mac", "clean caches", "what changed on my disk", "set up disk-tool", or asks about a disk-tool scan, policy or clean.
+description: Walks the user through what fills their Mac's disk and cleans what rebuilds itself, only with their yes. Use when the user says "what's on my disk", "what's taking space", "my disk is full", "free up space", "clean my Mac", "clean caches", "what changed on my disk", "why is my disk full again", "set up disk-tool", or asks about a disk-tool scan, policy or clean.
 ---
 
 # Disk walk-through
@@ -12,7 +12,17 @@ worktree's repository keeps for it, and what `git` reads during clean's checks),
 the network, and removes nothing without `clean --apply`. You never remove files yourself:
 no `rm`, no Finder, no other cleaners. Everything goes through the tool.
 
-## Every time
+## Where did the space go?
+
+For “why is my disk full again?” or what changed, run `disk-tool why` first.
+It reads the watch and clean logs without scanning. The default is seven days.
+Use `--since 30d` or a date like `--since 2026-01-31` for another period.
+Give free space then and now, what grew most and when, what came back and what
+is unexplained. Clean results are already included. Older entries only cover big
+changes. If the history answers the question, stop here. If there is too little
+history, say so and start the walk-through below.
+
+## Disk walk-through
 
 1. Run `disk-tool explain`. If its last line is `Last scan: never`, this is the first run:
    tell the user in at most five plain lines how it works (what it measures, what it never
@@ -42,6 +52,8 @@ no `rm`, no Finder, no other cleaners. Everything goes through the tool.
    - Nothing outside the home folder is ever a clean candidate. If something there is big
      (Xcode in /Applications, Homebrew in /opt), say what it is and that removing it is
      the user's call, done with the app's own uninstaller or `brew`, not with this tool.
+   - Use `on_disk` for sizes. Copies share space, so `bytes` in Finder can be larger.
+     Where the disk cannot report sharing, each copy counts in full.
    - The biggest things, each with its kind in words: cache (comes back by itself),
      temporary, developer files, app data, your files, not in the catalog.
    - Say which space is cache and which is not.
@@ -86,8 +98,9 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
 
 ## Cleaning
 
-5. Run `disk-tool clean` (a dry run). Show its list and the total it frees, and what it
-   leaves alone and why. Some caches are cleaned part by part (Xcode DerivedData,
+5. Run `disk-tool clean` (a dry run). Show its list, what it leaves alone and why,
+   and the estimated space freed now and when the Trash is emptied. Shared space
+   returns with the last copy. Some caches are cleaned part by part (Xcode DerivedData,
    `~/.konan`, JetBrains, Swift packages, Gradle versions): the list names each part,
    and the parts in use stay. Build output goes only when its project is idle too.
    Git worktrees are `ask` until the user names them: `disk-tool policy set
@@ -182,9 +195,8 @@ scheduled `watch` uses these default limits (`watch --min-free-gb N`, `--max-dro
 Schedule only through `disk-tool schedule`: never edit the crontab, run `launchctl` or add
 login items yourself.
 
-When the user asks what changed on the disk, or why space went, run `disk-tool watch --log`
-(last 10 runs; `--log N` for more) and tell them in plain words what changed and when. It
-does not scan. If it says there is no change log yet, run step 2 instead.
+Alerts name what grew most in seven days. For individual runs after `why`, use
+`disk-tool watch --log` (last 10 runs, `--log N` for more).
 
 When the user asks why space came back or what the last clean removed, run
 `disk-tool clean --log` (last 10 cleans, newest last, `--log N` for more). Say what

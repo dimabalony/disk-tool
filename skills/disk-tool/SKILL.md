@@ -45,8 +45,9 @@ history, say so and start the walk-through below.
      partly (`last_time`): say it was measured now and skipped last time, never call it
      new or grown. `changes.kinds` already leaves it out.
    - Free space, and where the used space is (`disk`): home folder, the folders outside it
-     (`outside`: /Applications, /Library, /private/var, /opt …, each with its biggest
-     contents), and the rest it could not measure (other accounts, which it never looks
+     (`outside` includes /Applications, /Library, /Users/Shared, /private/var, /opt,
+     /usr/local and /System/Library/AssetsV2 for simulator systems, voices and updates),
+     and the rest it could not measure (other accounts, which it never looks
      into, and system data the account may not read). Free space is approximate: Finder
      also counts purgeable space as free. Mention local Time Machine snapshots if any.
    - Nothing outside the home folder is ever a clean candidate. If something there is big

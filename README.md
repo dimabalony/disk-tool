@@ -126,11 +126,11 @@ folder macOS holds for more than 20 seconds is skipped, and a whole scan stops a
 minutes (an hour when a schedule started it) with what it has and names what it did not
 reach, so it never hangs.
 
-Outside your home folder it only adds up sizes, read-only, of /Applications, /Library,
-/Users/Shared, /private/var, /opt and /usr/local, names other accounts on the Mac without
-looking inside them, and counts local Time Machine snapshots. Nothing outside your home
-folder is ever offered for cleaning. To measure those folders, give your terminal
-app Full Disk Access in System Settings › Privacy & Security.
+Outside your home folder it measures /Applications, /Library, /Users/Shared, /private/var,
+/opt, /usr/local and /System/Library/AssetsV2 (simulator systems, voices and updates).
+It names other accounts without looking inside them and counts local Time Machine snapshots.
+Nothing outside your home folder is ever offered for cleaning. If macOS blocks access,
+you can give your terminal app Full Disk Access in System Settings › Privacy & Security.
 
 ## Never surprised by a full disk
 
@@ -218,7 +218,8 @@ saved numbers hold counts and eight fixed folder names, never other paths.
 Run `disk-tool why` for the last seven days, or `disk-tool why --since 30d` for a month.
 A date such as `--since 2026-01-31` works too. It compares the nearest recorded day
 with the latest one, without scanning. It shows when space went, what gave space back,
-cleans and the unexplained difference. Use `--json` for the numbers. Older log entries
+cleans and the unexplained difference. It lists the ten biggest changes each way
+and adds up the rest. Use `--json` for the full list. Older log entries
 cover only big changes, so more may be unexplained.
 
 Each watch run scans, compares with the last scan and adds one line to

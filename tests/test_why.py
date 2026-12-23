@@ -94,7 +94,52 @@ class History(HomeTestCase):
         self.assertLess(out.index("100.0 GB"), out.index("~/cache/app"))
         self.assertLess(out.index("2026-01-05"), out.index("/opt"))
         self.assertLess(out.index("/opt"), out.index("2026-01-07"))
-        self.assertLess(out.index("2026-01-07"), out.index("Unexplained"))
+        self.assertLess(out.index("2026-01-07"), out.index(
+            "Another 2.0 GB went to places the log does not name."))
+        self.assertNotIn("Small changes together", out)
+        self.assertIn("1 smaller one: 30.0 MB", out)
+        self.assertIn("    on 2026-01-10\n", out)
+        self.assertIn("on 2026-01-05, 2026-01-10, most on 2026-01-05", out)
+
+    def test_ten_each_way_and_one_total_for_the_rest(self):
+        self.line(1, 100, {f"~/removed-{i}": i for i in range(1, 13)})
+        boxes = {f"~/added-{i}": i for i in range(1, 13)}
+        boxes.update({f"~/tiny-{i}": .05 for i in range(80)})
+        self.line(2, 96, boxes)
+        out = self.why()
+        self.assertEqual(out.count("~/added-"), 10)
+        self.assertEqual(out.count("~/removed-"), 10)
+        self.assertIn("~/added-3\n", out)
+        self.assertNotIn("Small changes together", out)
+        self.assertIn("  and 3 smaller ones: 7.0 GB (--json lists them all)", out)
+        self.assertIn("  and 2 smaller ones: 3.0 GB (--json lists them all)", out)
+        self.assertNotIn("most on", out)
+        report = json.loads(self.why("--json"))
+        self.assertEqual(len(report["took"]), 13)
+        self.assertEqual(len(report["gave_back"]), 12)
+        self.assertEqual(report["unexplained"], 0)
+
+    def test_old_log_and_unnamed_space_returned(self):
+        self.line(1, 100)
+        self.line(2, 107, items=[dict(path="~/work", delta=400000000)])
+        out = self.why()
+        self.assertIn("The log so far keeps only the largest changes of each day.", out)
+        self.assertIn("7.4 GB more came back than the log names.", out)
+
+    def test_only_small_changes(self):
+        self.line(1, 100, {})
+        self.line(2, 100, {"~/small": .02})
+        self.assertIn("What took space:\n  Smaller changes: 20.0 MB (--json shows it)", self.why())
+
+    def test_only_print_significant_differences(self):
+        self.line(1, 100, {})
+        self.line(2, 99, {"~/work": .91})
+        out = self.why()
+        self.assertNotIn("log", out)
+        self.assertNotIn("Unexplained", out)
+        self.assertEqual(json.loads(self.why("--json"))["unexplained"], 90000000)
+        self.line(3, 99, {"~/work": .9})
+        self.assertIn("Another 100.0 MB went to places the log does not name.", self.why())
 
     def test_mixed_and_old(self):
         t = self.tool
@@ -105,7 +150,8 @@ class History(HomeTestCase):
         report = json.loads(self.why("--since", "10d", "--json"))
         self.assertEqual(report["unexplained"], 5 * t.GB)
         self.assertEqual(report["took"][0]["delta"], 11 * t.GB)
-        self.assertIn("2026-01-06", self.why())
+        self.assertIn("The log before 2026-01-06 kept only the largest changes of each day.",
+                      self.why())
         self.assertEqual(self.run_tool("why", "--since", "0d")[0], 2)
         self.assertEqual(self.run_tool("why", "--since", "2026-02-30")[0], 2)
 

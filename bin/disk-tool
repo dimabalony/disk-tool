@@ -1555,6 +1555,8 @@ OUTSIDE = [  # folders outside the home folder, measured read-only, never cleane
     ("private/var", "System data: logs, caches, swap (only what your account may read)."),
     ("opt", "Homebrew on Apple silicon, and other tools in /opt."),
     ("usr/local", "Homebrew on Intel Macs, and other tools in /usr/local."),
+    ("System/Library/AssetsV2",
+     "Files macOS downloads for itself and for Xcode: simulator systems, voices, updates."),
 ]
 
 
@@ -2592,6 +2594,10 @@ def _recent_cleans(home, start, end):
                        frees_now=last.get("frees_now"))
 
 
+WHY_TEXT_TOP = 10
+WHY_SMALL = "Small changes together"
+
+
 def _why(home, entries):
     first, last = entries[0], entries[-1]
     rows = _movements(entries, load_private(home))
@@ -2600,8 +2606,7 @@ def _why(home, entries):
         rows = rows[:-len(small)]
         net = sum(r["delta"] for r in small)
         if net:
-            rows.append(dict(box="Small changes together", delta=net, days={}, items=[],
-                             biggest_day=None))
+            rows.append(dict(box=WHY_SMALL, delta=net, days={}, items=[], biggest_day=None))
             rows.sort(key=lambda r: -abs(r["delta"]))
     used = first["free_now"] - last["free_now"]
     return dict(since=first["at"], at=last["at"], free_before=first["free_now"],
@@ -2641,31 +2646,46 @@ def cmd_why(args, home):
           f"({fmt_bytes(report['free_change'], sign=True)}).")
     for key, label in (("took", "What took space"), ("gave_back", "What gave space back")):
         print(label + ":")
-        if not report[key]:
+        rows = report[key]
+        if not rows:
             print("  No recorded changes.")
-        for row in report[key]:
+        shown = [r for r in rows if r["box"] != WHY_SMALL][:WHY_TEXT_TOP]
+        for row in shown:
             name = _box_name(row)
             print(f"  {fmt_bytes(abs(row['delta'])):>10}  {name}")
             for item in row["items"]:
                 if item["path"] != name:
                     print(f"    {fmt_bytes(abs(item['delta'])):>10}  {item['path']}")
-            if row["days"]:
-                day = row["biggest_day"]
-                n = len(row["days"])
+            day = row["biggest_day"]
+            n = len(row["days"])
+            if n == 1:
+                print(f"    on {day}")
+            else:
                 dates = f"{n} days" if n > 3 else ", ".join(row["days"])
                 print(f"    on {dates}, most on {day} ({fmt_bytes(abs(row['days'][day]))})")
+        count = len(rows) - len(shown)
+        if count:
+            rest = sum(r["delta"] for r in rows) - sum(r["delta"] for r in shown)
+            what = f"and {count} smaller one{'s' if count != 1 else ''}"
+            hint = "--json lists them all" if count > 1 else "--json shows it"
+            print(f"  {what if shown else 'Smaller changes'}: {fmt_bytes(abs(rest))} ({hint})")
     for run in report["cleans"]:
         print(f"  Clean on {run['at'][:10]}: free space changed by "
               f"{fmt_bytes(run['free_change'], sign=True)} (already included).")
-    if report["full_since"] != report["since"]:
-        print("Older entries list only large changes. " + (
-            f"Whole-disk totals start on {report['full_since'][:10]}."
-            if report["full_since"] else "No whole-disk totals yet."))
+    if not report["full_since"]:
+        print("The log so far keeps only the largest changes of each day.")
+    elif report["full_since"] != report["since"]:
+        print(f"The log before {report['full_since'][:10]} kept only the largest changes "
+              "of each day.")
     if any(not e.get("complete", True) for e in entries):
         print("Coverage was incomplete. Some changes can only be dated to the next full scan.")
     if None not in report["snapshots"]:
         print("Local snapshots: %s -> %s." % tuple(report["snapshots"]))
-    print(f"Unexplained change in space used: {fmt_bytes(report['unexplained'], sign=True)}.")
+    gap = report["unexplained"]
+    if gap >= CHANGE_MIN_BYTES:
+        print(f"Another {fmt_bytes(gap)} went to places the log does not name.")
+    elif gap <= -CHANGE_MIN_BYTES:
+        print(f"{fmt_bytes(-gap)} more came back than the log names.")
     return 0
 
 
@@ -7094,9 +7114,10 @@ What it does
            Where the disk cannot say what is shared, each copy counts in full.
            It keeps the result, so the next scan can say what is new or has grown.
            It also adds up, read-only, the big folders outside your home folder
-           (/Applications, /Library, /Users/Shared, /private/var, /opt, /usr/local),
-           names other accounts without looking inside them, and counts local Time
-           Machine snapshots. Nothing outside your home folder is ever cleaned.
+           (/Applications, /Library, /Users/Shared, /private/var, /opt, /usr/local,
+           /System/Library/AssetsV2), names other accounts without looking inside them,
+           and counts local Time Machine snapshots. Nothing outside your home folder
+           is ever cleaned.
   policy   One small file with your rules, per kind, per catalog item or per path:
            keep, ask, or clean when nothing in it changed for a number of days.
   undecided  What your rules say "ask" for and nothing decided yet, biggest first,

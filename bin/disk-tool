@@ -1721,32 +1721,41 @@ def _base_record(it, home, now):
 
 
 def _volume_used(home):
-    """The data volume's own used space, as Finder counts it (APFS shares free space
-    between the volumes of one container). None when macOS does not say."""
+    """Home volume and its siblings by role. Never save volume names."""
     try:
-        env = dict(os.environ, LC_ALL="C")
         df = subprocess.run(["df", "-P", home], capture_output=True, text=True, timeout=10,
-                            env=env, stdin=subprocess.DEVNULL)
-        mount = df.stdout.splitlines()[1].split(None, 5)[5]
-        info = subprocess.run(["diskutil", "info", "-plist", mount], capture_output=True,
+                            env=dict(os.environ, LC_ALL="C"), stdin=subprocess.DEVNULL)
+        device = os.path.basename(df.stdout.splitlines()[1].split()[0])
+        info = subprocess.run(["diskutil", "apfs", "list", "-plist"], capture_output=True,
                               timeout=10, stdin=subprocess.DEVNULL)
-        used = plistlib.loads(info.stdout).get("CapacityInUse")
-        return int(used) if used else None
-    except (OSError, IndexError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException):
-        return None
+        for container in plistlib.loads(info.stdout)["Containers"]:
+            volumes = container["Volumes"]
+            for volume in volumes:
+                if volume["DeviceIdentifier"] == device:
+                    others = collections.Counter()
+                    for v in volumes:
+                        if v is not volume:
+                            role = (v.get("Roles") or ["Other"])[0]
+                            others[role] += int(v["CapacityInUse"])
+                    return int(volume["CapacityInUse"]), dict(others)
+    except (OSError, IndexError, KeyError, TypeError, ValueError, subprocess.SubprocessError,
+            plistlib.InvalidFileException):
+        pass
+    return None, {}
 
 
 def disk_numbers(home, measured, not_measured_count, outside=None):
     """used (the data volume, else the whole disk) = home_measured + outside_measured
     + rest. Without an outside summary, rest is everything outside home too."""
     usage = shutil.disk_usage(home)
-    volume_used = _volume_used(home)
+    volume_used, volumes = _volume_used(home)
     used = volume_used if volume_used is not None else usage.used
     return {
         "total": usage.total,
         "free": usage.free,
         "used": usage.used,
         "data_volume_used": volume_used,
+        "volumes": volumes,
         "home_measured": measured,
         "outside_measured": outside,
         "rest": max(0, used - measured - (outside or 0)),
@@ -1793,6 +1802,7 @@ def diff_scans(prev, cur):
     for rel, r in after.items():
         old = before.get(rel)
         row = {"rel": rel, "kind": r["kind"], "description": r["description"],
+               "box": _box(r) if "id" in r else None,
                "bytes": r["bytes"], "on_disk": _disk(r)}
         # Never compare a pre-upgrade paper size with a share.
         key = "on_disk" if "on_disk" in r and (not old or "on_disk" in old) else "bytes"
@@ -1828,6 +1838,7 @@ def diff_scans(prev, cur):
         if rel in after:
             continue
         row = {"rel": rel, "kind": r["kind"], "description": r["description"],
+               "box": _box(r) if "id" in r else None,
                "bytes": 0, "on_disk": 0, "before": _disk(r), "change": -_disk(r)}
         kinds[r["kind"]] -= _disk(r)
         # Not read this time (it, a folder around it, or one inside it): not gone.
@@ -2164,6 +2175,30 @@ def change_log_path(home):
     return os.path.join(state_dir(home), "changes.jsonl")
 
 
+def _box(row):
+    if row["kind"] == "private":
+        return "private:" + disp(row["rel"])
+    if row["kind"] == "unknown":
+        return disp(row["rel"].split("/", 1)[0])
+    return "catalog:" + row["id"]
+
+
+def _boxes(scan):
+    disk, outside = scan["disk"], scan.get("outside", {})
+    boxes = collections.Counter()
+    for r in scan.get("items", []):
+        if _inside(r["rel"], scan.get("private", ())) in (None, r["rel"]):
+            boxes[_box(r)] += _disk(r)
+    for location in outside.get("locations", ()):
+        boxes[location["path"]] = _disk(location)
+    for role, size in disk.get("volumes", {}).items():
+        boxes["volume:" + role] = size
+    # Free space belongs to the container. Its residual can be negative.
+    boxes["rest"] = disk["total"] - disk["free"] - sum(boxes.values())
+    boxes["snapshots"] = outside.get("local_snapshots")
+    return dict(boxes)
+
+
 def _log_rows(changes, private):
     """The changed items of one comparison, biggest change first: path, kind and change
     only. A private folder is one row (its total); nothing inside one is ever a row."""
@@ -2174,7 +2209,7 @@ def _log_rows(changes, private):
                 continue
             what = "gone" if r.get("gone") else key
             rows.append({"change": CHANGE_WORDS[what], "path": disp(r["rel"]),
-                         "kind": r["kind"], "delta": r["change"], "bytes": r["bytes"],
+                         "kind": r["kind"], "box": r.get("box"), "delta": r["change"], "bytes": r["bytes"],
                          "on_disk": _disk(r)})
     rows.sort(key=lambda r: -abs(r["delta"]))
     return rows
@@ -2223,6 +2258,7 @@ def watch_entry(prev, cur, changes, limits, unread_earlier=None):
         "free_before": free_before,
         "free_now": free_now,
         "free_change": free_now - free_before if free_before is not None else None,
+        "boxes": _boxes(cur),
         "items": rows[:WATCH_LOG_TOP],
         "items_total": len(rows),
         # not compared: measured now, not last time / read last time, not (fully) now
@@ -2293,6 +2329,10 @@ def scrub_change_log(home, folder):
             if key in e:
                 e[key] = [r for r in e[key]
                           if _inside(r.get("path", "")[2:], [folder]) in (None, folder)]
+        boxes = e.get("boxes", {})
+        for key in list(boxes):
+            if key.removeprefix("private:").startswith(disp(folder) + "/"):
+                boxes["rest"] += boxes.pop(key)
         # the reasons name item paths, so drop those that point inside the folder
         e["reasons"] = [t for t in e.get("reasons", [])
                         if not t.startswith(disp(folder) + "/")]

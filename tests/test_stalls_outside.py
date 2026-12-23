@@ -183,7 +183,7 @@ class OutsideTest(HomeTestCase):
         os.environ[ROOT_ENV] = self.root
         os.environ[HANG_ENV] = "alice"  # if anything walked into alice, it would hang there
         self.tool._snapshot_count = lambda root: 3
-        self.tool._volume_used = lambda home: 50 * 1000 * 1000
+        self.tool._volume_used = lambda home: (50 * 1000 * 1000, {})
 
     def test_outside_summary_sizes_and_other_accounts_by_name_only(self):
         self.build()

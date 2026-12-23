@@ -1803,6 +1803,14 @@ def diff_scans(prev, cur):
 
     new, grown, shrunk, newly, unread = [], [], [], [], []
     kinds = collections.Counter(dict.fromkeys(KINDS, 0))
+    uncompared = collections.Counter()
+
+    def exclude(row):
+        # Undo even a tiny change in coverage before trimming the displayed lists.
+        kinds[row["kind"]] -= row["change"]
+        if row["box"]:
+            uncompared[row["box"]] += row["change"]
+
     for rel, r in after.items():
         old = before.get(rel)
         row = {"rel": rel, "kind": r["kind"], "description": r["description"],
@@ -1823,13 +1831,13 @@ def diff_scans(prev, cur):
         # Not measured (or only partly) last time: its size now is not a change.
         if unseen(rel) if old is None else gained and row["change"] > 0:
             row["last_time"] = "not measured" if old is None else "partly measured"
-            kinds[r["kind"]] = kinds.get(r["kind"], 0) - row["change"]
+            exclude(row)
             if row["change"] >= CHANGE_MIN_BYTES:
                 newly.append(row)
         # Read only partly this time where last time read it: smaller is not a change.
         elif old is not None and lost and row["change"] < 0:
             row["this_time"] = "partly measured"
-            kinds[r["kind"]] = kinds.get(r["kind"], 0) - row["change"]
+            exclude(row)
             unread.append(row)
         elif old is None:
             if _disk(r) >= CHANGE_MIN_BYTES:
@@ -1849,7 +1857,7 @@ def diff_scans(prev, cur):
         if covered_now(rel) or any(g.startswith(rel + "/") for g, _ in gaps_now):
             if _disk(r) > 0:
                 row["this_time"] = "not measured"
-                kinds[r["kind"]] = kinds.get(r["kind"], 0) + _disk(r)
+                exclude(row)
                 unread.append(row)
         elif _disk(r) >= CHANGE_MIN_BYTES:
             row["gone"] = True
@@ -1859,7 +1867,7 @@ def diff_scans(prev, cur):
         available=True,
         free_before=prev["disk"]["free"], free_now=cur["disk"]["free"],
         free_change=cur["disk"]["free"] - prev["disk"]["free"],
-        kinds=kinds,
+        kinds=kinds, uncompared=dict(uncompared),
         new=sorted(new, key=lambda r: -r["change"]),
         grown=sorted(grown, key=lambda r: -r["change"]),
         shrunk=sorted(shrunk, key=lambda r: r["change"]),
@@ -2263,6 +2271,7 @@ def watch_entry(prev, cur, changes, limits, unread_earlier=None):
         "free_now": free_now,
         "free_change": free_now - free_before if free_before is not None else None,
         "boxes": _boxes(cur),
+        "uncompared": changes.get("uncompared", {}),
         "items": rows[:WATCH_LOG_TOP],
         "items_total": len(rows),
         # not compared: measured now, not last time / read last time, not (fully) now
@@ -2337,6 +2346,9 @@ def scrub_change_log(home, folder):
         for key in list(boxes):
             if key.removeprefix("private:").startswith(disp(folder) + "/"):
                 boxes["rest"] += boxes.pop(key)
+        for key in list(e.get("uncompared", {})):
+            if key.removeprefix("private:").startswith(disp(folder) + "/"):
+                del e["uncompared"][key]
         # the reasons name item paths, so drop those that point inside the folder
         e["reasons"] = [t for t in e.get("reasons", [])
                         if not t.startswith(disp(folder) + "/")]
@@ -2368,14 +2380,14 @@ def _weekly_causes(home):
     today = {r["path"]: r for r in entries[-1]["items"]}
     causes = []
     for row in changes:
-        if row["delta"] < CHANGE_MIN_BYTES:
+        if row["delta"] <= 0:
             continue
-        path = row["item"] or _box_name(row)
-        detail = today.get(path)
-        if detail and detail["delta"] == row["delta"]:
-            causes.append(detail)
-        else:
-            causes.append(dict(path=path, delta=row["delta"]))
+        cause = row["items"][0] if row["items"] else dict(path=_box_name(row), delta=row["delta"])
+        if cause["delta"] < CHANGE_MIN_BYTES:
+            continue
+        detail = today.get(cause["path"])
+        causes.append(detail if detail and detail["delta"] == cause["delta"] else cause)
+    causes.sort(key=lambda r: -r["delta"])
     return causes[:WATCH_CAUSES]
 
 
@@ -2531,28 +2543,28 @@ def _movements(entries, private):
         path = key.removeprefix("private:")
         return not path.startswith("~/") or _inside(path[2:], private) in (None, path[2:])
 
-    # Skip partial intermediate balances rather than counting a failed listing
-    # as a loss and its return as growth. Keep the requested endpoints.
-    if entries and all("boxes" in e for e in entries):
-        entries = [e for e in entries if e.get("complete", True) or e is entries[0]
-                   or e is entries[-1]]
+    # A partial day cannot show a loss or a recovery. Bridge it with the
+    # surrounding full balances, ignoring the last day's one-step correction.
+    anchor = entries[0] if entries and entries[0].get("complete", True) else None
     for before, after in zip(entries, entries[1:]):
         day = when(after["at_epoch"])[:10]
         boxed = "boxes" in before and "boxes" in after
-        full_home = (boxed and before.get("complete", True) and after.get("complete", True)
-                     and not after.get("newly_measured")
-                     and not (after.get("not_readable") or {}).get("count"))
-        if boxed:
-            a, b = before["boxes"], after["boxes"]
+        if boxed and anchor and after.get("complete", True):
+            a, b = anchor["boxes"], after["boxes"]
+            skipped = after.get("uncompared", {}) if anchor is before else {}
             for key in (a.keys() | b.keys()) - {"rest", "snapshots"}:
-                if visible(key) and (full_home or key.startswith(("/", "volume:"))):
-                    daily[key][day] += b.get(key, 0) - a.get(key, 0)
+                if visible(key):
+                    daily[key][day] += b.get(key, 0) - a.get(key, 0) - skipped.get(key, 0)
+        if not boxed:
+            anchor = None
+        if after.get("complete", True):
+            anchor = after
         for item in after.get("items", []):
             path = item["path"]
             key = item.get("box") or path
             if visible(path) and visible(key):
                 names[key][path] += item["delta"]
-                if not full_home:
+                if not boxed:
                     daily[key][day] += item["delta"]
     rows = []
     for key, changes in daily.items():
@@ -2560,11 +2572,11 @@ def _movements(entries, private):
         if not delta:
             continue
         days = {d: round(n) for d, n in changes.items() if n * delta > 0}
-        large = [path for path, n in names[key].items()
-                 if abs(n) >= CHANGE_MIN_BYTES and n * delta > 0]
+        items = [dict(path=path, delta=round(n)) for path, n in names[key].items()
+                 if n * delta > 0]
+        items.sort(key=lambda r: -abs(r["delta"]))
         rows.append(dict(box=key, delta=delta, days=days,
-                         biggest_day=max(days, key=lambda d: abs(days[d])),
-                         item=large[0] if len(large) == 1 else None))
+                         biggest_day=max(days, key=lambda d: abs(days[d])), items=items[:3]))
     return sorted(rows, key=lambda r: (-abs(r["delta"]), r["box"]))
 
 
@@ -2588,7 +2600,7 @@ def _why(home, entries):
         rows = rows[:-len(small)]
         net = sum(r["delta"] for r in small)
         if net:
-            rows.append(dict(box="Small changes together", delta=net, days={}, item=None,
+            rows.append(dict(box="Small changes together", delta=net, days={}, items=[],
                              biggest_day=None))
             rows.sort(key=lambda r: -abs(r["delta"]))
     used = first["free_now"] - last["free_now"]
@@ -2609,7 +2621,10 @@ def _box_name(row):
     if key.startswith("volume:"):
         role = key[7:]
         return volumes.get(role, role + " volume")
-    return key.removeprefix("catalog:").removeprefix("private:")
+    if key.startswith("catalog:"):
+        name = key[8:]
+        return f"{ENTRIES[name].description} [{name}]" if name in ENTRIES else name
+    return key.removeprefix("private:")
 
 
 def cmd_why(args, home):
@@ -2630,13 +2645,15 @@ def cmd_why(args, home):
             print("  No recorded changes.")
         for row in report[key]:
             name = _box_name(row)
-            if row["item"] and row["item"] != name:
-                name += f" ({row['item']})"
             print(f"  {fmt_bytes(abs(row['delta'])):>10}  {name}")
+            for item in row["items"]:
+                if item["path"] != name:
+                    print(f"    {fmt_bytes(abs(item['delta'])):>10}  {item['path']}")
             if row["days"]:
                 day = row["biggest_day"]
-                print(f"    {', '.join(row['days'])}. Biggest on {day} "
-                      f"({fmt_bytes(abs(row['days'][day]))}).")
+                n = len(row["days"])
+                dates = f"{n} days" if n > 3 else ", ".join(row["days"])
+                print(f"    on {dates}, most on {day} ({fmt_bytes(abs(row['days'][day]))})")
     for run in report["cleans"]:
         print(f"  Clean on {run['at'][:10]}: free space changed by "
               f"{fmt_bytes(run['free_change'], sign=True)} (already included).")
@@ -2644,9 +2661,8 @@ def cmd_why(args, home):
         print("Older entries list only large changes. " + (
             f"Whole-disk totals start on {report['full_since'][:10]}."
             if report["full_since"] else "No whole-disk totals yet."))
-    if any(not e.get("complete", True) or e.get("newly_measured")
-           or (e.get("not_readable") or {}).get("count") for e in entries):
-        print("Coverage changed or was incomplete. Some changes can only be dated to the next full scan.")
+    if any(not e.get("complete", True) for e in entries):
+        print("Coverage was incomplete. Some changes can only be dated to the next full scan.")
     if None not in report["snapshots"]:
         print("Local snapshots: %s -> %s." % tuple(report["snapshots"]))
     print(f"Unexplained change in space used: {fmt_bytes(report['unexplained'], sign=True)}.")

@@ -44,6 +44,8 @@ class History(HomeTestCase):
         entry = self.tool.read_change_log(self.home)[0]
         self.assertNotIn("secret", json.dumps(entry))
         self.assertGreater(entry["boxes"]["private:~/work/client"], 0)
+        entry["uncompared"] = {"private:~/work/client": 100}
+        self.tool.append_change_log(self.home, entry)
         self.run_tool("private", "add", "work")
         self.assertNotIn("client", json.dumps(self.tool.read_change_log(self.home)))
 
@@ -79,7 +81,7 @@ class History(HomeTestCase):
         self.assertEqual(report["since"], start["at"])
         first, second, small = report["took"]
         self.assertEqual(first["delta"], 18 * t.GB)
-        self.assertEqual(first["item"], "~/cache/app")
+        self.assertEqual(first["items"], [dict(path="~/cache/app", delta=14 * t.GB)])
         self.assertEqual(first["days"], {"2026-01-05": 15 * t.GB, "2026-01-10": 3 * t.GB})
         self.assertEqual(first["biggest_day"], "2026-01-05")
         self.assertEqual(second["box"], "volume:VM")
@@ -160,6 +162,7 @@ class History(HomeTestCase):
         first = self.line(1, 100, {"~/work": 5, "/opt": 1})
         last = self.line(3, 90, {"/opt": 3, "volume:VM": 8})
         last["not_readable"] = {"count": 1}
+        last["uncompared"] = {"~/work": -5 * t.GB}
         rows = t._movements([first, last], [])
         self.assertEqual([(r["box"], r["delta"]) for r in rows],
                          [("volume:VM", 8 * t.GB), ("/opt", 2 * t.GB)])
@@ -170,6 +173,72 @@ class History(HomeTestCase):
         middle = self.line(2, 95, {})
         middle["complete"] = False
         last = self.line(3, 90, {"~/work": 15})
+        last["uncompared"] = {"~/work": 15 * t.GB}
         report = t._why(self.home, [first, middle, last])
         self.assertEqual(report["unexplained"], 0)
         self.assertEqual(report["took"][0]["days"], {"2026-01-03": 10 * t.GB})
+
+    def test_one_small_gap_keeps_the_other_balances(self):
+        t = self.tool
+        limits = dict(min_free=0, max_drop=t.GB, max_item_growth=t.GB)
+
+        def scan(day, missing, size):
+            rows = [dict(rel=f"apps/{i}", kind="apps", id="app-support",
+                         description="", bytes=size, on_disk=size) for i in range(40)]
+            if not missing:
+                rows.append(dict(rel="work", kind="unknown", id="unknown",
+                                 description="", bytes=500, on_disk=500))
+            return dict(scanned_at=t.iso(day * 86400), scanned_at_epoch=day * 86400,
+                        complete=True, items=rows, kinds={}, not_reached=[],
+                        disk=dict(total=10 * t.GB, free=5 * t.GB - size * 40),
+                        not_measured=[dict(rel="work", reason="permission")] if missing else [])
+
+        entries, prev = [], None
+        for cur in [scan(1, False, 0), scan(2, True, 5000000), scan(3, False, 5000000)]:
+            entries.append(t.watch_entry(prev, cur, t.diff_scans(prev, cur), limits))
+            prev = cur
+        self.assertEqual(entries[1]["uncompared"], {"~/work": -500})
+        self.assertEqual(entries[2]["uncompared"], {"~/work": 500})
+        self.assertEqual(entries[1]["items"], [])
+        for window in (entries[:2], entries[1:], entries):
+            report = t._why(self.home, window)
+            self.assertEqual(report["unexplained"], 0)
+            self.assertFalse(report["gave_back"])
+            self.assertNotIn("~/work", str(report))
+        self.assertEqual(t._why(self.home, entries)["took"][0]["delta"], 200000000)
+
+    def test_names_and_dates(self):
+        t = self.tool
+        key = "catalog:app-support"
+        self.line(1, 100, {key: 40})
+        items = [dict(path="~/" + path, box=key, delta=n * t.GB)
+                 for path, n in [("a", 48), ("b", 4), ("c", 2), ("d", 1), ("e", -40)]]
+        self.line(2, 85, {key: 55}, items)
+        for day in (3, 4, 5):
+            self.line(day, 87 - day, {key: 53 + day},
+                      [dict(path="~/a", box=key, delta=t.GB)])
+        row = json.loads(self.why("--json"))["took"][0]
+        self.assertEqual(row["delta"], 18 * t.GB)
+        self.assertEqual(len(row["days"]), 4)
+        self.assertEqual([(r["path"], r["delta"]) for r in row["items"]],
+                         [("~/a", 51 * t.GB), ("~/b", 4 * t.GB), ("~/c", 2 * t.GB)])
+        out = self.why()
+        self.assertIn("An app's data and settings. [app-support]", out)
+        self.assertIn("on 4 days, most on 2026-01-02 (15.0 GB)", out)
+        self.assertNotIn("2026-01-03", out)
+        self.assertIn("51.0 GB", out)
+        self.assertNotIn("~/d", out)
+        entry = dict(week=t._weekly_causes(self.home), free_now=t.GB, reasons=["low"])
+        for text in (t.render_alert(entry, "log"), t._notification_text(entry)):
+            self.assertIn("~/a", text)
+            self.assertIn("51.0 GB", text)
+            self.assertNotIn("18.0 GB", text)
+
+    def test_biggest_losses(self):
+        t = self.tool
+        key = "catalog:app-support"
+        self.line(1, 1, {key: 15})
+        self.line(2, 10, {key: 6}, [dict(path="~/first", box=key, delta=-10 * t.GB),
+                                    dict(path="~/second", box=key, delta=t.GB)])
+        row = json.loads(self.why("--json"))["gave_back"][0]
+        self.assertEqual(row["items"], [dict(path="~/first", delta=-10 * t.GB)])

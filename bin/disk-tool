@@ -3893,8 +3893,12 @@ def in_use_check():
         # by its path under home: macOS may write what is before that in another way
         inside = "/" + "/".join(key) + "/"
         # lsof writes a line break, a backslash or a new emoji in its own way (\n, \\, \xf0):
-        # whatever stands in the place of such a character counts as that character
-        inside = re.compile("[^/]*".join(map(re.escape, re.split(r"[^ -\[\]-~]+", inside))))
+        # whatever stands in the place of such a character counts as that character. Each
+        # fixed piece counts where it first comes and is not tried further on, which is what
+        # the lookahead is for: a long name has practically endless combinations.
+        first, *rest = map(re.escape, re.split(r"[^ -\[\]-~]+", inside))
+        inside = re.compile(first + "".join(f"(?=(?P<g{n}>[^/]*?{piece}))(?P=g{n})"
+                                            for n, piece in enumerate(rest)))
         return ("a running program uses it" if any(inside.search(f + "/") for f in look["names"])
                 else None)
     return test

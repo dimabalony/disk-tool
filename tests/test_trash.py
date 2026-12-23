@@ -851,6 +851,23 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
                 self.ok("clean", "--apply")
                 self.assertEqual(os.listdir(self.trash), [])
 
+    def test_a_name_with_many_such_characters_is_compared_at_once(self):
+        code = r"""
+from helpers import load_tool
+t = load_tool()
+for name, shown, same in (
+        ("\u00fca" * 32 + "b", "a" * 64, False), ("\u00fca" * 32 + "b", "xa" * 32 + "b", True),
+        ("a\u00fc1" * 60, "a" * 900, False), ("a\u00fc1" * 60, "ax1" * 60, True),
+        ("\u00fca" * 120, "xa" * 120, True), ("\u00fca" * 120, "xa" * 119, False),
+        ("\u00fcab\u00fcb", "xabxab", True), ("\u00fcab\u00fcb", "xabab", True),
+        ("\u00fcab\u00fcb", "xab", False), ("\u00fcab\u00fcb", "xab/xb", False),
+        ("\u00fcab\u00fcb", "xabxb.txt", False)):
+    t.files_in_use = lambda: ["/home/.Trash/" + shown + "/sub/file"]
+    assert bool(t.in_use_check()("", (".Trash", name))) == same, ascii((name, shown))
+"""
+        subprocess.run([sys.executable, "-c", code], check=True, timeout=10,
+                       cwd=os.path.dirname(os.path.abspath(__file__)))
+
     def test_the_rule_turned_off_between_list_and_apply(self):
         self.move()
         self.ok("clean")

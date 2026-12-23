@@ -2343,21 +2343,21 @@ def scrub_change_log(home, folder):
     entries = read_change_log(home)
     if not entries:
         return
+    prefix = disp(folder) + "/"
     for e in entries:
-        for key in ("items", "not_readable_items"):
-            if key in e:
+        for key in ("items", "not_readable_items", "newly_measured_items",
+                    "newly_measured", "not_readable"):
+            if isinstance(e.get(key), list):
                 e[key] = [r for r in e[key]
-                          if _inside(r.get("path", "")[2:], [folder]) in (None, folder)]
+                          if not r.get("path", disp(r.get("rel", ""))).startswith(prefix)]
         boxes = e.get("boxes", {})
         for key in list(boxes):
-            if key.removeprefix("private:").startswith(disp(folder) + "/"):
+            if key.removeprefix("private:").startswith(prefix):
                 boxes["rest"] += boxes.pop(key)
         for key in list(e.get("uncompared", {})):
-            if key.removeprefix("private:").startswith(disp(folder) + "/"):
+            if key.removeprefix("private:").startswith(prefix):
                 del e["uncompared"][key]
-        # the reasons name item paths, so drop those that point inside the folder
-        e["reasons"] = [t for t in e.get("reasons", [])
-                        if not t.startswith(disp(folder) + "/")]
+        e["reasons"] = [t for t in e.get("reasons", []) if not t.startswith(prefix)]
     path = change_log_path(home)
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

@@ -49,6 +49,21 @@ class History(HomeTestCase):
         self.run_tool("private", "add", "work")
         self.assertNotIn("client", json.dumps(self.tool.read_change_log(self.home)))
 
+    def test_private_add_scrubs_old_names_and_keeps_the_folder(self):
+        t = self.tool
+        folder = "~/work/client"
+        rows = [dict(path=folder), dict(path=folder + "/hidden")]
+        t.append_change_log(self.home, dict(items=rows, not_readable_items=rows,
+                            newly_measured=rows, not_readable=rows,
+                            reasons=[folder + "/hidden grew by 1 GB", "low"],
+                            uncompared={"private:" + folder + "/hidden": 500}))
+        self.run_tool("private", "add", "work/client")
+        entry, = t.read_change_log(self.home)
+        self.assertNotIn("hidden", json.dumps(entry))
+        self.assertEqual(entry["reasons"], ["low"])
+        for key in ("items", "not_readable_items", "newly_measured", "not_readable"):
+            self.assertEqual(entry[key], [rows[0]])
+
     def line(self, day, free, boxes=None, items=()):
         import datetime
 

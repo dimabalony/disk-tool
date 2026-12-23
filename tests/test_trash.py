@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -48,6 +49,12 @@ class TrashCase(HomeTestCase):
         for rel in rels:
             self.assertTrue((self.trash / os.path.basename(rel) / "sub/blob").exists())
         self.clock(8)
+
+    def move_own(self, end=""):
+        """move() with a name no other run has, for the real lsof: tests may run side by side."""
+        name = f"com.example.{uuid.uuid4().hex}{end}"
+        self.move("Library/Caches/" + name)
+        return name
 
     def plan(self):
         return json.loads(self.ok("clean", "--json"))["trash"]
@@ -659,10 +666,10 @@ class TrashApplyTest(TrashCase):
         return proc
 
     def test_a_write_the_last_walk_has_passed_is_not_lost(self):
-        self.move()
+        name = self.move_own()
         self.ok("clean")
         self.tool.LSOF = "/usr/sbin/lsof"
-        file = self.trash / "com.example.old/sub/blob"
+        file = self.trash / name / "sub/blob"
         writer = self.program(f"""
 try:
     with open({str(file)!r}, "r+b") as f:
@@ -680,14 +687,14 @@ except FileNotFoundError:
         self.assertEqual(os.listdir(self.trash), [])
 
     def test_a_program_that_has_its_folder_open_keeps_it(self):
-        self.move()
+        name = self.move_own()
         self.ok("clean")
         self.tool.LSOF, self.tool.LOOK_MAX_AGE = "/usr/sbin/lsof", 600
         delete, started = self.tool.delete_from_trash, []
 
         def late(*args):  # it starts after the plan's look at the open files
             started.append(self.program("open('new', 'w').write('made in the open folder')",
-                                        cwd=self.trash / "com.example.old/sub"))
+                                        cwd=self.trash / name / "sub"))
             return delete(*args)
 
         def go(_path=None):  # after the last walk, or, when there is none, after the clean
@@ -697,7 +704,7 @@ except FileNotFoundError:
             out = self.apply_with(go)
         go()
         self.assertIn("a running program uses it", out)
-        self.assert_back("com.example.old/sub/new", b"made in the open folder")
+        self.assert_back(name + "/sub/new", b"made in the open folder")
 
     def test_killed_between_the_rename_and_the_delete(self):
         child = """
@@ -813,10 +820,10 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
                         self.assertFalse(there(os.path.join(self.home, rel)))
 
     def test_what_is_open_before_the_move_is_not_touched(self):
-        self.move()
+        name = self.move_own()
         self.ok("clean")
         self.tool.LSOF = "/usr/sbin/lsof"
-        delete, thing = self.tool.delete_from_trash, self.trash / "com.example.old"
+        delete, thing = self.tool.delete_from_trash, self.trash / name
         before, started = self.tool.thing_identity(thing), []
 
         def late(*args):  # it starts after the plan's look at the open files
@@ -830,7 +837,7 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
         started[0].stdin.write("go\n")
         started[0].stdin.flush()
         self.assertEqual(started[0].stdout.readline(), "closed\n")
-        self.assertIn("com.example.old", self.ok("clean"))
+        self.assertIn(name, self.ok("clean"))
         self.assertIn("Deleted for good from the Trash: 1 thing", self.ok("clean", "--apply"))
         self.assertEqual(os.listdir(self.trash), [])
 
@@ -926,9 +933,9 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
         for name in ("line\nbreak", "line\rbreak", "back\\slash", "tab\t", "\u2028x", "\u00fc",
                      "new emoji \U0001fadf"):
             with self.subTest(name=ascii(name)):
-                self.move("Library/Caches/com.example." + name)
-                with open(self.trash / ("com.example." + name) / "sub/blob"):
-                    self.assert_stays("a running program uses it", "com.example." + name)
+                name = self.move_own("." + name)
+                with open(self.trash / name / "sub/blob"):
+                    self.assert_stays("a running program uses it", name)
                 self.assertEqual(len(self.plan()["delete"]), 1)  # closed: it may go
                 self.ok("clean")
                 self.ok("clean", "--apply")

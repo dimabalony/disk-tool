@@ -2382,17 +2382,26 @@ def _weekly_causes(home):
     entries = _window(read_change_log(home) or [], "7d")
     if len(entries) < 2:
         return None
-    changes = _movements(entries, load_private(home))
+    changes = _movements(entries, load_private(home), item_limit=None)
     today = {r["path"]: r for r in entries[-1]["items"]}
-    causes = []
+    totals = collections.Counter()
     for row in changes:
         if row["delta"] <= 0:
             continue
-        cause = row["items"][0] if row["items"] else dict(path=_box_name(row), delta=row["delta"])
-        if cause["delta"] < CHANGE_MIN_BYTES:
-            continue
-        detail = today.get(cause["path"])
-        causes.append(detail if detail and detail["delta"] == cause["delta"] else cause)
+        named = 0
+        for item in row["items"]:
+            totals[item["path"]] += item["delta"]
+            if item["delta"] >= CHANGE_MIN_BYTES:
+                named += item["delta"]
+        if 2 * named <= row["delta"]:
+            name = _box_name(row)
+            totals[name] = max(totals[name], row["delta"])
+    causes = []
+    for path, delta in totals.items():
+        if delta >= CHANGE_MIN_BYTES:
+            detail = today.get(path)
+            causes.append(detail if detail and detail["delta"] == delta
+                          else dict(path=path, delta=delta))
     causes.sort(key=lambda r: -r["delta"])
     return causes[:WATCH_CAUSES]
 
@@ -2522,7 +2531,9 @@ def render_log(entries, n):
 
 def _window(entries, since):
     """Start on the nearest recorded day, preferring the earlier one on ties."""
+    tomorrow = _now() + 86400
     entries = sorted((e for e in entries if isinstance(e.get("at_epoch"), (int, float))
+                      and e["at_epoch"] <= tomorrow
                       and isinstance(e.get("free_now"), int)), key=lambda e: e["at_epoch"])
     try:
         if re.fullmatch(r"[1-9][0-9]*d", since):
@@ -2539,11 +2550,13 @@ def _window(entries, since):
     return entries[start:]
 
 
-def _movements(entries, private):
+def _movements(entries, private, item_limit=3):
     """Use whole balances where both endpoints have them, item deltas otherwise.
     Never mix a pre-upgrade balance with one that accounts for copies."""
     daily = collections.defaultdict(collections.Counter)
     names = collections.defaultdict(collections.Counter)
+    # Older item-only lines have paths but no box. Use the same box across an upgrade.
+    known = {r["path"]: r["box"] for e in entries for r in e.get("items", ()) if r.get("box")}
 
     def visible(key):
         path = key.removeprefix("private:")
@@ -2567,7 +2580,7 @@ def _movements(entries, private):
             anchor = after
         for item in after.get("items", []):
             path = item["path"]
-            key = item.get("box") or path
+            key = item.get("box") or known.get(path, path)
             if visible(path) and visible(key):
                 names[key][path] += item["delta"]
                 if not boxed:
@@ -2582,7 +2595,7 @@ def _movements(entries, private):
                  if n * delta > 0]
         items.sort(key=lambda r: -abs(r["delta"]))
         rows.append(dict(box=key, delta=delta, days=days,
-                         biggest_day=max(days, key=lambda d: abs(days[d])), items=items[:3]))
+                         biggest_day=max(days, key=lambda d: abs(days[d])), items=items[:item_limit]))
     return sorted(rows, key=lambda r: (-abs(r["delta"]), r["box"]))
 
 

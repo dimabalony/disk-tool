@@ -295,6 +295,38 @@ class History(HomeTestCase):
             self.assertIn("51.0 GB", text)
             self.assertNotIn("18.0 GB", text)
 
+    def test_week_lists_multiple_apps_and_combines_old_and_new_paths(self):
+        t = self.tool
+        key = "catalog:app-support"
+        self.line(1, 100)
+        self.line(2, 97, items=[dict(path="~/a", delta=3 * t.GB)])
+        self.line(3, 96, {key: 50}, [dict(path="~/a", box=key, delta=t.GB)])
+        self.line(4, 85, {key: 61}, [dict(path="~/a", box=key, delta=2 * t.GB),
+                                    dict(path="~/b", box=key, delta=9 * t.GB)])
+        self.assertEqual(t._weekly_causes(self.home), [dict(path="~/b", box=key, delta=9 * t.GB),
+                                                      dict(path="~/a", delta=6 * t.GB)])
+
+    def test_week_names_collective_growth(self):
+        t = self.tool
+        t.CHANGE_MIN_BYTES = 50000000
+        key = "catalog:node-modules"
+        self.line(1, 100, {key: 100})
+        self.line(2, 96, {key: 104.02}, [dict(path="~/a/node_modules", box=key, delta=60000000)])
+        big, small = t._weekly_causes(self.home)
+        self.assertIn("[node-modules]", big["path"])
+        self.assertEqual(big["delta"], 4020000000)
+        self.assertEqual(small["delta"], 60000000)
+
+    def test_later_than_tomorrow_is_ignored_and_kept(self):
+        t = self.tool
+        now = self.line(1, 100, {})["at_epoch"]
+        self.line(2, 97, {"~/work": 3})
+        self.line(3, 20, {"~/future": 80})
+        with patch.object(t, "_now", return_value=now):
+            self.assertNotIn("future", self.why())
+            self.assertEqual(t._weekly_causes(self.home), [dict(path="~/work", delta=3 * t.GB)])
+        self.assertEqual(len(t.read_change_log(self.home)), 3)
+
     def test_biggest_losses(self):
         t = self.tool
         key = "catalog:app-support"

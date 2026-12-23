@@ -887,7 +887,7 @@ def _unpack_entries(buf, count):
         yield name, None, kind, size, m + mn / 1e9, c + cn / 1e9, links, ino, clone, refs
 
 
-def _bulk_entries(path):
+def _bulk_entries(path, out=None):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         while True:
@@ -897,6 +897,8 @@ def _bulk_entries(path):
             if not count:
                 return
             yield from _unpack_entries(_buffer, count)
+            if out is not None:
+                out.send({"h": 1})
     finally:
         os.close(fd)
 
@@ -914,11 +916,11 @@ def _stat_entries(path, dev):
                    0 if kind else st.st_nlink, st.st_ino, 0, 0)
 
 
-def _entries(path, dev):
+def _entries(path, dev, out=None):
     if _bulk:
         try:
             # A refusal partway through must not count the first batch twice.
-            return list(_bulk_entries(path))
+            return list(_bulk_entries(path, out))
         except OSError:
             pass
     return _stat_entries(path, dev)
@@ -933,7 +935,7 @@ def _private_total(path, dev, out, hang):
             while True:
                 time.sleep(3600)
         try:
-            for name, error, kind, size, _, _, links, ino, _, refs in _entries(p, dev):
+            for name, error, kind, size, _, _, links, ino, _, refs in _entries(p, dev, out):
                 count += 1
                 if count % 1000 == 0:
                     out.send({"h": 1})
@@ -1004,7 +1006,7 @@ def walker_main(base):
                         continue
                 rows, subdirs, files = [], [], [0, 0.0, 0, 0]
                 try:
-                    for count, entry in enumerate(_entries(path, dev), 1):
+                    for count, entry in enumerate(_entries(path, dev, out), 1):
                         if count % 1000 == 0:
                             out.send({"h": 1})
                         name, error, kind, size, mtime, ctime, links, ino, clone, refs = entry
@@ -1017,18 +1019,20 @@ def walker_main(base):
                         if freeing and not kind and (links > 1 or refs > 1):
                             msg.setdefault("shared", []).append(
                                 [name, ino, links, clone, refs, size, own])
-                        if match and name in (".git", VERSION_CATALOG):
+                        if match and (name == ".git" or (name == VERSION_CATALOG and rel
+                                      and rel[-1] == "gradle" and rel[0] not in NO_READ_TOP)):
                             file = os.path.join(path, name)
                             try:
                                 st = os.lstat(file)
                             except OSError as exc:
-                                msg.setdefault("x", []).append([name, _refusal(exc)])
+                                if _refusal(exc) != "gone":
+                                    msg.setdefault("x", []).append([name, _refusal(exc)])
                                 continue
                             if name == ".git":
                                 msg["g"] = 1
                                 if stat.S_ISREG(st.st_mode) and _is_worktree_link(file, st):
                                     msg["wt"] = 1
-                            elif rel and rel[-1] == "gradle" and rel[0] not in NO_READ_TOP:
+                            else:
                                 msg["kv"] = _read_version_catalog(file, st)
                         if kind:
                             markers = 0

@@ -137,3 +137,71 @@ class Sizes(HomeTestCase):
         self.assertEqual(t._freed(rows, blocks), os.stat(a).st_blocks * 512)
         for row in rows:
             self.assertEqual(t._freed([row], blocks), 0)
+
+    def walk_messages(self, root=(), private=()):
+        import json
+        from unittest.mock import Mock
+
+        t, out = self.tool, Mock()
+        job = dict(roots=[root], match=True, private=private)
+        with patch.object(t, "_Out", return_value=out), patch.object(t.signal, "signal"), \
+                patch.object(t.sys, "stdin", [json.dumps(job)]):
+            t.walker_main(self.home)
+        return [c.args[0] for c in out.send.call_args_list]
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "macOS attributes")
+    def test_heartbeat_while_listing(self):
+        t = self.tool
+        for i in range(120):
+            self.write("big/" + str(i), 0)
+        root = ("big",)
+        with patch.object(t, "_buffer", t.ctypes.create_string_buffer(4096)):
+            for private in ([], [root]):
+                messages = self.walk_messages(root, private)
+                end = next(i for i, m in enumerate(messages) if "d" in m)
+                self.assertGreater(messages[:end].count({"h": 1}), 1)
+                if private:
+                    self.assertNotIn("e", messages[end])
+
+    def test_vanished_marker_is_not_an_error(self):
+        t = self.tool
+        self.write("gradle/.git")
+        self.write("gradle/" + t.VERSION_CATALOG)
+        real = os.lstat
+
+        def vanish(path, *args, **kwargs):
+            if os.path.basename(path) in (".git", t.VERSION_CATALOG):
+                raise FileNotFoundError(errno.ENOENT, "gone")
+            return real(path, *args, **kwargs)
+
+        with patch.object(os, "lstat", vanish):
+            messages = self.walk_messages(("gradle",))
+        listing = next(m for m in messages if "d" in m)
+        self.assertNotIn("x", listing)
+        self.assertEqual(listing["e"], [])
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "macOS path limit")
+    def test_too_long_path_keeps_container(self):
+        import json
+
+        cache = "Library/Caches/example"
+        path = self.mkdir(cache)
+        name = "x" * 200
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            while len(os.fsencode(path)) <= 1024:
+                os.mkdir(name, dir_fd=fd)
+                child = os.open(name, os.O_RDONLY, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                path += "/" + name
+        finally:
+            os.close(fd)
+        self.shift_clock(40)
+        self.run_tool("policy", "init")
+        self.run_tool("scan")
+        data = json.loads(self.run_tool("clean", "--json")[1])
+        self.assertEqual(data["remove"], [])
+        self.assertIn(cache, [r["rel"] for r in data["left_alone"]])
+        measured = self.tool.measure_many(self.home, [tuple(cache.split("/"))], 60, 20)
+        self.assertTrue(measured[tuple(cache.split("/"))]["unreadable"])

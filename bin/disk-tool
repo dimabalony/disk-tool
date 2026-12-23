@@ -3070,8 +3070,8 @@ def _git_proc(repo, *argv, timeout=60):
                  "-c", "log.showSignature=false"]
     try:
         return subprocess.run(["git"] + hardening + ["-C", repo] + list(argv),
-                              capture_output=True,
-                              text=True, env=env, timeout=timeout, stdin=subprocess.DEVNULL)
+                              capture_output=True, text=True, errors="surrogateescape",
+                              env=env, timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -3886,7 +3886,7 @@ def in_use_check():
     def test(_entry_id, key, fresh=False):
         if not look or (look["names"] is not None  # one that failed is not tried again
                         and (fresh or time.monotonic() - look["at"] > LOOK_MAX_AGE)):
-            look.update(at=time.monotonic(), names=files_in_use())
+            look.update(names=files_in_use(), at=time.monotonic())
         if look["names"] is None:
             return "could not see which files running programs use"
         # by its path under home: macOS may write what is before that in another way

@@ -195,6 +195,15 @@ class ChatScratchTest(HomeTestCase):
         self.assertIn("a running program uses it", self.apply_with(lambda: self.lsof(chat)))
         self.assertTrue(os.path.exists(chat))
 
+    def test_a_slow_look_is_not_old_when_it_arrives(self):
+        self.tool.LOOK_MAX_AGE, looks, now = 5, [], [0]
+        with patch.object(self.tool, "files_in_use", lambda: (looks.append(None), now.append(
+                now[-1] + 20), [])[2]), patch.object(self.tool.time, "monotonic", lambda: now[-1]):
+            in_use = self.tool.in_use_check()
+            for _ in range(3):
+                self.assertIsNone(in_use("", ("a",)))
+        self.assertEqual(len(looks), 1)
+
     def test_a_look_that_says_in_use_is_not_asked_again(self):
         looks = iter([["/somewhere" + self.chat()[len(self.home):] + "/notes"]])
         self.tool.LOOK_MAX_AGE = -1
@@ -403,6 +412,22 @@ class ChatScratchTest(HomeTestCase):
             self.assertIn("/clone has commits on no branch", left[folders[state]], state)
         for state in ("unknown", "unreadable"):
             self.assertIn("/clone could not be checked", left[folders[state]], state)
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_a_commit_title_that_is_not_utf_8_does_not_stop_the_clean(self):
+        for name in ("1" * 32, "2" * 32):
+            repo = self.clone(f"{name}/clone")
+            git(repo, "checkout", "-q", "--detach")
+            if name[0] == "1":  # as other tools write one: git itself would convert it
+                raw = subprocess.run(["git", "cat-file", "commit", "HEAD"], cwd=repo,
+                                     check=True, capture_output=True).stdout + b"caf\xe9\n"
+                raw = raw.replace(b"first\n", b"")
+                new = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+                                     cwd=repo, check=True, capture_output=True, input=raw).stdout
+                git(repo, "update-ref", "--no-deref", "HEAD", new.decode().strip())
+        remove, left = self.plan()
+        self.assertEqual(remove, {"2" * 32})
+        self.assertIn("has commits on no branch", left["1" * 32])
 
     @unittest.skipUnless(HAS_GIT, "needs git")
     def test_other_worktrees_of_a_repository_elsewhere_do_not_count(self):

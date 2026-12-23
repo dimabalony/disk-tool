@@ -32,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 import uuid
 from collections import namedtuple
 
@@ -450,6 +451,11 @@ def load_private(home):
     return sorted({f for f in folders if isinstance(f, str) and f and not f.startswith("/")})
 
 
+def _outer_private(folders):
+    """A private parent hides even the names of its private children."""
+    return sorted(p for p in folders if not any(p.startswith(q + "/") for q in folders))
+
+
 def _attribute(path, common, volume, size):
     """The bytes getattrlist gives for one attribute of `path` (never of what a link points
     to), or None."""
@@ -505,7 +511,8 @@ def tool_dir():
 
 def _write_json(path, data):
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    tmp = path + ".tmp"
+    # Concurrent watches must not truncate one another's pending records.
+    tmp = f"{path}.{os.getpid()}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
@@ -588,12 +595,13 @@ def _add_size(counts, key, size, disk):
 
 class Item:
     __slots__ = ("rel", "entry", "bytes", "on_disk", "newest", "partial", "unreadable", "children",
-                 "grandchildren", "private_children")
+                 "grandchildren", "private_children", "not_measured")
 
     def __init__(self, rel, entry):
         self.rel, self.entry = rel, entry
         self.bytes, self.on_disk, self.newest = 0, 0, 0.0
         self.partial = self.unreadable = False
+        self.not_measured = 0
         self.children = {}
         self.grandchildren = {} if entry is UNKNOWN else None
         self.private_children = []  # private folders inside: shown as one entry each
@@ -1296,7 +1304,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
     started, t0 = _now(), time.monotonic()
     outside_budget = min(OUTSIDE_TIME_LIMIT, time_limit * 0.1) if root else 0
     private = load_private(home) if private is None else private
-    private_rels = {tuple(p.split("/")) for p in private}
+    private_rels = {tuple(p.split("/")) for p in _outer_private(private)}
     private_as = {_any_capitals(rel): rel for rel in private_rels}  # then as the disk spells it
     items, unknown, not_measured, seen, no_answer = {}, {}, [], set(), []
     pins = []  # Kotlin versions projects name in gradle/libs.versions.toml
@@ -1358,6 +1366,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
             total, unread, disk = msg["p"]
             owner.bytes += total
             owner.on_disk += disk
+            owner.not_measured = unread
             owner.partial = owner.partial or unread > 0
             stats["bytes"] += disk
             return {}
@@ -1532,7 +1541,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
         "outside": outside,
         "not_reached": not_reached,
         "private": sorted(map("/".join, private_as.values())),
-        "catalog_ids": sorted(ENTRIES),
+        "catalog": CATALOG_MARKS,
         "kinds": {k: sum(_disk(r) for r in records if r["kind"] == k) for k in KINDS},
         "not_measured": sorted(not_measured, key=lambda r: r["rel"]),
         "kotlin_pins": sorted(pins, key=lambda r: (r["version"], r["project"])),
@@ -1591,6 +1600,12 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
                           "partial": False, "not_measured": 0, "children": {}}
     seen = set()
 
+    def blocked(m, rel):
+        m["not_measured"] += 1
+        m["partial"] = True
+        # Independent of directory order. Keep no names from inside these places.
+        m["gap_mark"] = m.get("gap_mark", 0) ^ zlib.crc32(os.fsencode("/".join(rel)))
+
     def on_listing(rel, loc, msg):
         m = found[loc]
         if "self" in msg:
@@ -1598,12 +1613,10 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
             m["on_disk"] += msg["self"][1]
         if "err" in msg:
             if msg["err"] != "gone":
-                m["not_measured"] += 1
-                m["partial"] = True
+                blocked(m, rel)
             return {}
         if "x" in msg:
-            m["not_measured"] += 1
-            m["partial"] = True
+            blocked(m, rel)
         subs, depth = {}, len(loc)
         for name, kind, size, _newest, link, _, disk in msg.get("e") or ():
             if kind == 2:
@@ -1629,13 +1642,13 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
     def on_no_answer(rel, loc, why, waited):
         if loc in found:
             found[loc]["not_measured"] += 1
-            found[loc]["partial"] = True
+            found[loc]["partial"] = found[loc]["cut"] = True
 
     def on_skipped(parent, rows, why):
         for _rel, loc in rows:
             if loc in found:
                 found[loc]["not_measured"] += 1
-                found[loc]["partial"] = True
+                found[loc]["partial"] = found[loc]["cut"] = True
 
     cut, pending = walk(root, {rel: rel for rel in found}, on_listing, time_limit,
                         min(stall_limit, SIBLING_STALL_LIMIT), describe=True, skip_slow=False,
@@ -1643,7 +1656,7 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
                         on_skipped=on_skipped)
     for loc in pending.values():
         if loc in found:
-            found[loc]["partial"] = True
+            found[loc]["partial"] = found[loc]["cut"] = True
 
     users = os.path.join(root, "Users")
     mine = os.path.basename(home) if os.path.dirname(home) == os.path.realpath(users) else None
@@ -1713,7 +1726,8 @@ def _base_record(it, home, now):
                 "kind": "private", "bytes": it.bytes, "on_disk": it.on_disk, "last_changed": None,
                 "last_changed_epoch": None, "days_unchanged": None,
                 "description": PRIVATE.description, "comes_back": RETURNS["no"],
-                "protected": True, "partial": it.partial, "biggest_inside": []}
+                "protected": True, "partial": it.partial, "not_measured": it.not_measured,
+                "biggest_inside": []}
     return {
         "rel": "/".join(it.rel),
         "path": os.path.join(home, *it.rel),
@@ -1783,50 +1797,17 @@ def _short(rel):
     return disp("/".join(rel[:3])) + ("/..." if len(rel) > 3 else "")
 
 
-def _reclassify(prev, cur, before, after):
-    """Compare like with like when an item starts counting on its own."""
-    moved = collections.Counter()
-    changed = set(prev.get("private", ())) ^ set(cur.get("private", ()))
-    skip = set()
-    if changed:
-        # Scrubbing already erased the paths of any catalog items now inside.
-        skip = set(prev.get("private_boxes", ()))
-        for rows in (before, after):
-            for rel, r in rows.items():
-                if _inside(rel, changed) or any(p.startswith(rel + "/") for p in changed):
-                    skip.add(_box(r))
-        for rows in (before, after):
-            for rel in list(rows):
-                if _box(rows[rel]) in skip:
-                    del rows[rel]
-    ids = set(cur.get("catalog_ids", ()))
-    added = ids - set(prev.get("catalog_ids", ids))
-    if added:
-        original = set(before)
-        for rel, r in after.items():
-            if r.get("id") not in added or rel in before:
-                continue
-            parent = os.path.dirname(rel)
-            while parent and parent not in original:
-                parent = os.path.dirname(parent)
-            if parent:
-                old = before[parent].copy()
-                for key in ("bytes", "on_disk"):
-                    if key in old:
-                        old[key] = max(0, old[key] - r[key])
-                before[parent] = old
-                before[rel] = r
-                moved[_box(old)] -= _disk(r)
-                moved[_box(r)] += _disk(r)
-    return {**moved, **dict.fromkeys(skip)}
-
-
-def diff_scans(prev, cur, history=False):
+def diff_scans(prev, cur):
     if prev is None:
         return {"since": None, "available": False, "reason": "first scan"}
     out = {"since": prev.get("scanned_at"), "since_epoch": prev.get("scanned_at_epoch")}
+    if (("catalog" in prev and prev["catalog"] != cur.get("catalog"))
+            or set(prev.get("private", ())) != set(cur.get("private", ()))):
+        out.update(available=False, reason="the catalog or private folders changed, "
+                                           "so changes are not compared this once")
+        return out
     stopped = prev.get("timed_out", not prev.get("complete")) or cur.get("timed_out")
-    if stopped and not history:
+    if stopped:
         out.update(available=False, reason="one of the two scans stopped early, so "
                                            "changes are not compared")
         return out
@@ -1834,16 +1815,6 @@ def diff_scans(prev, cur, history=False):
     before = {r["rel"]: r for r in prev.get("items", [])
               if not (_inside(r["rel"], private) and r["rel"] not in private)}
     after = {r["rel"]: r for r in cur["items"]}
-    if history:
-        before.update(prev.get("held", {}))
-        after.update(cur.get("held", {}))
-    moved = _reclassify(prev, cur, before, after)
-    # A manual scan can see the change before the next watch line is written.
-    for key, amount in prev.get("pending_moves", {}).items():
-        change = moved.get(key, 0)
-        moved[key] = None if amount is None or change is None else amount + change
-    if moved:
-        out["reclassified"] = moved
     unseen = _not_measured_in(prev)
     covered_now = _not_measured_in(cur)
     gaps_before, gaps_now = _gaps(prev), _gaps(cur)
@@ -1859,13 +1830,10 @@ def diff_scans(prev, cur, history=False):
 
     new, grown, shrunk, newly, unread = [], [], [], [], []
     kinds = collections.Counter(dict.fromkeys(KINDS, 0))
-    uncompared = collections.Counter()
 
     def exclude(row):
         # Undo even a tiny change in coverage before trimming the displayed lists.
         kinds[row["kind"]] -= row["change"]
-        if row["box"] and "last_time" in row:
-            uncompared[row["box"]] += row["change"]
 
     for rel, r in after.items():
         old = before.get(rel)
@@ -1880,7 +1848,7 @@ def diff_scans(prev, cur, history=False):
         if old:
             kinds[old["kind"]] -= old[key]
         gained = lost = False
-        if old is not None and not (history and rel in prev.get("held", {})):
+        if old is not None:
             m_before, m_now = marks(owned_before, old), marks(owned_now, r)
             gained = bool(m_before - m_now)  # read now, not read last time
             lost = bool(m_now - m_before)  # not read now, read last time
@@ -1924,7 +1892,7 @@ def diff_scans(prev, cur, history=False):
         available=True,
         free_before=prev["disk"]["free"], free_now=cur["disk"]["free"],
         free_change=cur["disk"]["free"] - prev["disk"]["free"],
-        kinds=kinds, uncompared=dict(uncompared),
+        kinds=kinds,
         new=sorted(new, key=lambda r: -r["change"]),
         grown=sorted(grown, key=lambda r: -r["change"]),
         shrunk=sorted(shrunk, key=lambda r: r["change"]),
@@ -2005,7 +1973,7 @@ def scan_view(result, changes, top):
     blocked = result["not_measured"]
     view = {k: v for k, v in result.items()
             if k not in ("items", "kinds", "not_measured", "kotlin_pins", "kotlin_catalogs",
-                         "projects", "held", "catalog_ids", "private_boxes", "pending_moves")}
+                         "projects", "catalog")}
     view["outside"] = result.get("outside", {"scanned": False})
     view["kinds"] = kinds
     view["not_measured"] = [{k: v for k, v in r.items() if k != "names"}
@@ -2014,7 +1982,6 @@ def scan_view(result, changes, top):
     if any(r["reason"] in ("privacy", "no-answer") for r in blocked):
         view["not_measured_hint"] = FDA_HINT
     trimmed = dict(changes)
-    trimmed.pop("reclassified", None)
     for key in ("new", "grown", "shrunk", "newly_measured", "not_readable"):
         if key in trimmed:
             trimmed[key] = trimmed[key][:top]
@@ -2181,12 +2148,12 @@ def render_changes(ch):
     return lines
 
 
-def not_readable_text(total):
+def not_readable_text(total, previous="scan"):
     """'not readable this time: N folders (X at the last scan); sizes there are not
     compared'. total: a changes' not_readable_total."""
     n = total["count"]
     return (f"not readable this time: {n} folder{'s' if n != 1 else ''} "
-            f"({fmt_bytes(total['bytes_before'])} at the last scan); sizes there are not "
+            f"({fmt_bytes(total['bytes_before'])} at the last {previous}); sizes there are not "
             "compared")
 
 
@@ -2200,24 +2167,12 @@ def _duration(seconds):
 
 
 def scan_and_save(args, home, progress):
-    """One scan as `scan` and `watch` run it: measure, compare with the saved scan, save.
-    Returns (previous scan or None, this scan, changes between them)."""
+    """Measure and save. Only a manual scan compares with the last saved scan."""
     prev, earlier = latest_scan(home), previous_scan(home)
     by, config, dispatched = run_origin(home)
     result = scan_home(home, args.time_limit, args.stall_limit, progress=progress,
                        root=outside_root(args.home is not None or ENV_HOME in os.environ))
-    if prev and "held" not in prev:  # upgrade during a gap
-        _hold_sizes(earlier, prev)
-        seen = (load_first_seen(home) or {}).get("items", {})
-        for r in prev["items"]:
-            e = seen.get(r["rel"], {})
-            if r.get("partial") and "full_on_disk" in e:
-                prev["held"][r["rel"]] = dict(r, bytes=e["full_bytes"], on_disk=e["full_on_disk"],
-                                               partial=False)
-    _hold_sizes(prev, result)
-    changes = diff_scans(prev, result)
-    if args.cmd == "scan" and changes.get("reclassified"):
-        result["pending_moves"] = changes["reclassified"]
+    changes = diff_scans(prev, result) if args.cmd == "scan" else None
     save_scan(home, result)  # previous.json now holds prev; `earlier` is read already
     update_first_seen(home, prev, result, earlier)
     try:
@@ -2244,7 +2199,7 @@ def cmd_scan(args, home):
 
 GB = 1000 * MB  # the same unit the reports print
 WATCH_MIN_FREE_GB = 40  # alert when free space is below this
-WATCH_MAX_DROP_GB = 5  # alert when free space dropped by more than this since the last scan
+WATCH_MAX_DROP_GB = 5  # drop since the last watch
 WATCH_MAX_ITEM_GROWTH_GB = 3  # alert when one item grew (or appeared) by more than this
 WATCH_LOG_TOP = 20  # changed items kept per change-log line, biggest first
 WATCH_CAUSES = 5  # causes named in an alert
@@ -2265,99 +2220,264 @@ def _box(row):
     return "catalog:" + row["id"]
 
 
-def _hold_sizes(prev, cur):
-    """Keep only missing whole measurements, separate from what clean may use."""
-    held = cur["held"] = {}
-    if not prev:
-        return
-    unread = _unread_now(cur)
-    now = {r["rel"]: r for r in cur["items"]}
-    for r in itertools.chain(prev.get("items", ()), prev.get("held", {}).values()):
-        rel = r["rel"]
-        if r.get("partial") or _inside(rel, cur.get("private", ())) not in (None, rel):
+def _catalog_marks():
+    """Stable marks of the patterns that decide what counts on its own."""
+    marks = {e.id: e.pattern for e in ENTRIES.values()}
+    marks.update((p.entry.id, p[1:]) for p in PROJECT_FOLDERS)
+    marks.update(("/" + rel, "") for rel, _ in OUTSIDE)
+    return {k: zlib.crc32(repr(v).encode()) for k, v in marks.items()}
+
+
+def _catalog_of(scan):
+    if "catalog" in scan:
+        return scan["catalog"]
+    # An older version did not say: the items it found, it knew. Places start anew.
+    return {r["id"]: CATALOG_MARKS.get(r["id"]) for r in scan.get("items", [])}
+
+
+def ledger_path(home):
+    return os.path.join(state_dir(home), "watched.json")
+
+
+Reading = namedtuple("Reading", "box kind size gaps")
+Change = namedtuple("Change", "box kind delta size word")
+
+
+def _readings(scan, paper=False):
+    """An empty list means fully read. None means coverage cannot be compared."""
+    size = (lambda r: r["bytes"]) if paper else _disk
+    private = scan.get("private", ())
+    items = {r["rel"]: r for r in scan.get("items", [])
+             if _inside(r["rel"], private) in (None, r["rel"])}
+    owned = _owned_gaps(_gaps(scan), items)
+    areas = [r["rel"] for r in scan.get("not_reached", [])]
+    # A changing error beyond the path limit gives no information about coverage.
+    too_long = {r["rel"] for r in scan.get("not_measured", [])
+                if r["reason"] == "error" and
+                len(os.fsencode(os.path.join(scan.get("home", ""), r["rel"]))) >= 1024}
+    rows = {}
+    for rel, r in items.items():
+        gaps = []
+        if r.get("partial"):
+            names = owned.get(rel, set())
+            if (scan.get("timed_out") and not areas or _inside(rel, areas)
+                    or any(a.startswith(rel + "/") for a in areas)):
+                gaps = None
+            elif r["kind"] == "private":
+                gaps = [r["not_measured"]] if r.get("not_measured") else None
+            elif names:
+                gaps = sorted(names - too_long)
+            else:
+                gaps = None
+        rows[rel] = Reading(_box(r), r["kind"], size(r), gaps)
+    if not paper:  # outside totals from published scans count copies in full
+        for place in scan.get("outside", {}).get("locations", ()):
+            key, gaps = place["path"], []
+            if place.get("cut"):
+                gaps = None
+            elif place.get("partial"):
+                count = place.get("not_measured") or 1
+                gaps = [count, place["gap_mark"]] if "gap_mark" in place else count
+            rows[key] = Reading(key, "outside", size(place), gaps)
+        for role, used in scan["disk"].get("volumes", {}).items():
+            # Keep a legal home filename like "volume:VM" distinct from a disk role.
+            rows["/volume:" + role] = Reading("volume:" + role, "volume", used, [])
+    return rows
+
+
+def _new_ledger(scan, rows, paper=False):
+    return {"at": scan.get("scanned_at"), "at_epoch": scan.get("scanned_at_epoch"),
+            "free": scan["disk"]["free"], "paper": paper, "catalog": _catalog_of(scan),
+            "private": _outer_private(scan.get("private", [])), "anew": [],
+            "gaps": [[g, inside, False] for g, inside in _gaps(scan)],
+            "privacy_blocked": _privacy_blocks(scan), "rows": rows}
+
+
+def _start(reading):
+    """Record a first measurement without treating it as growth."""
+    box, kind, size, gaps = reading
+    return {"box": box, "kind": kind, "size": size, "known": gaps == [],
+            "whole": gaps == [], "read": [[gaps, size]] if gaps else []}
+
+
+def _same_view(a, b):
+    # Allow small fluctuations in older outside readings with only a large count.
+    if isinstance(a, int) and isinstance(b, int):
+        return abs(a - b) <= max(a, b) // 10
+    return a is not None and a == b
+
+
+def _advance(row, reading):
+    """Decide one change. A whole reading settles any outstanding difference.
+    A partial reading can show growth beyond the known size, or a change in
+    the visible part if exactly that part was measured before."""
+    before, known, read = row["size"], row["known"], row["read"]
+    box, kind, size, gaps = reading
+    if gaps == []:
+        change = size - before if known else min(0, size - before)
+        return change, _start(reading)
+    alike = next((n for view, n in read if _same_view(view, gaps)), None)
+    if alike is not None:
+        change = size - alike
+        now = before + change
+    else:
+        change = max(0, size - before) if known else 0
+        now = max(before, size)
+    # A change invalidates the other partial readings: using one again could
+    # count the change twice. Bound how many different views an item keeps.
+    if change:
+        read = []
+    if gaps and (change or alike is None):
+        read = read + [[gaps, size]]
+    return change, {"box": box, "kind": kind, "size": now, "known": known,
+                    "whole": False, "read": read[-3:]}
+
+
+CATALOG_MARKS = _catalog_marks()
+
+
+def _above(rel, rows):
+    """The item that counted what is at `rel` before it counted on its own."""
+    while "/" in rel:
+        rel = rel.rsplit("/", 1)[0]
+        if rel in rows:
+            return rel
+    return None
+
+
+def _new_baselines(base, scan, rows, seen, unread):
+    """Settle changes in ownership before comparing sizes. Return paths for
+    which neither side of a transfer could be compared reliably."""
+    private = set(base["anew"]) | (set(base["private"]) ^ set(scan.get("private", ())))
+    reset = {k for k in rows.keys() | seen.keys() if not k.startswith("/") and _inside(k, private)}
+    reset.update(parent for p in private for r in (rows, seen) if (parent := _above(p, r)))
+    then, now = base["catalog"], _catalog_of(scan)
+    moved = {k for k in then.keys() | now.keys() if then.get(k) != now.get(k)}
+    if not moved:
+        return reset, private, moved
+
+    # A new pattern may match inside a place we cannot see today.
+    reset.update(k for k in rows if rows[k]["kind"] not in ("outside", "volume")
+                 and (seen[k].gaps != [] if k in seen else unread(k)))
+    reset.update(k for k in moved if k.startswith("/"))
+    for key in sorted(rows.keys() ^ seen.keys(), key=lambda k: (-seen[k].size if k in seen else 0, k)):
+        box = rows[key]["box"] if key in rows else seen[key].box
+        if box.removeprefix("catalog:") not in moved:
             continue
-        missing = rel not in now and unread(rel)
-        if missing or now.get(rel, {}).get("partial"):
-            held[rel] = {k: r[k] for k in ("rel", "bytes", "on_disk", "kind", "id", "description")
-                         if k in r}
+        parent = _above(key, seen if key in rows else rows)
+        if not parent:
+            continue
+        if (parent in reset or key in reset or
+                any(not rows[p]["whole"] for p in (parent, key) if p in rows) or
+                any(seen[p].gaps != [] for p in (parent, key) if p in seen)):
+            reset.update((key, parent))
+        elif key in rows:  # no longer counted separately
+            old = rows.pop(key)
+            if parent not in rows:
+                rows[parent] = _start(seen[parent]._replace(size=0))
+            rows[parent]["size"] += old["size"]
+        else:  # split the old parent without inventing bytes it never had
+            old = rows[parent]
+            part = seen[key].size
+            if part > old["size"]:
+                part = max(0, old["size"] - (seen[parent].size if parent in seen else 0))
+            old["size"] -= part
+            rows[key] = _start(seen[key]._replace(size=part))
+    return reset, private, moved
 
 
-def _boxes(scan):
-    disk, outside = scan["disk"], scan.get("outside", {})
-    boxes = collections.Counter()
-    rows = {r["rel"]: r for r in scan.get("items", [])}
-    rows.update(scan.get("held", {}))
-    for r in rows.values():
-        if _inside(r["rel"], scan.get("private", ())) in (None, r["rel"]):
-            boxes[_box(r)] += _disk(r)
-    for location in outside.get("locations", ()):
-        boxes[location["path"]] = _disk(location)
-    for role, size in disk.get("volumes", {}).items():
-        boxes["volume:" + role] = size
-    # Free space belongs to the container. Its residual can be negative.
-    boxes["rest"] = disk["total"] - disk["free"] - sum(boxes.values())
-    boxes["snapshots"] = outside.get("local_snapshots")
-    return dict(boxes)
+def next_ledger(base, scan):
+    """Return the new watch record and the changes to put in this line."""
+    if base is None:
+        return _new_ledger(scan, {k: _start(r) for k, r in _readings(scan).items()}), {}
+    seen = _readings(scan, base["paper"])
+    rows = {k: dict(r) for k, r in base["rows"].items()}
+    unread = _unread_now(scan)
+
+    def blind(key):
+        return any(not known and (not g or key.startswith(g + "/") or (key == g and not inside))
+                   for g, inside, known in base["gaps"])
+
+    def missing(key, kind):
+        if kind == "outside":
+            return not scan.get("outside", {}).get("scanned")
+        if kind == "volume":
+            return not scan["disk"].get("volumes") and scan["disk"].get("data_volume_used") is None
+        return unread(key)
+
+    reset, private, moved = _new_baselines(base, scan, rows, seen, unread)
+    volumes = any(r["kind"] == "volume" for r in rows.values())
+    ledger, changes = {}, {}
+    for key, reading in seen.items():
+        before = rows.pop(key, None)
+        first = before is None and (not volumes if reading.kind == "volume" else blind(key))
+        if key in reset or first:
+            ledger[key] = _start(reading)
+            continue
+        change, ledger[key] = _advance(before or {"size": 0, "known": True, "read": []}, reading)
+        if change:
+            word = "new" if before is None else "grown" if change > 0 else "shrunk"
+            changes[key] = Change(reading.box, reading.kind, change, reading.size, word)
+    for key, row in rows.items():
+        if key in reset:
+            continue
+        if missing(key, row["kind"]):
+            row["whole"] = False
+            ledger[key] = row
+        elif row["size"]:
+            changes[key] = Change(row["box"], row["kind"], -row["size"], 0, "gone")
+    if base["paper"]:  # comparisons on paper stop at the upgrade
+        ledger = {k: _start(r) for k, r in _readings(scan).items()}
+    after = _new_ledger(scan, ledger)
+    # An item appearing after a gap is new only if we once saw the place
+    # without it. Remember narrower unknown gaps under a wider one.
+    for gap in after["gaps"]:
+        gap[2] = not (moved or blind(gap[0]) or _inside(gap[0], private)
+                      or any(p.startswith(gap[0] + "/") for p in private))
+    covered = _not_measured_in(scan)
+    after["gaps"] += [g for g in base["gaps"] if not g[2] and covered(g[0])
+                      and g not in after["gaps"]]
+    return after, changes
 
 
-def _log_rows(changes, private):
-    """The changed items of one comparison, biggest change first: path, kind and change
-    only. A private folder is one row (its total); nothing inside one is ever a row."""
+def load_ledger(home):
+    """A published watch has no record. Use its saved scan only if the times match."""
+    data = _read_json(ledger_path(home))
+    if data is not None:
+        return data
+    prev = latest_scan(home)
+    if prev and "catalog" not in prev:
+        log = read_change_log(home)
+        if log and log[-1].get("at_epoch") == prev.get("scanned_at_epoch"):
+            return _new_ledger(prev, {k: _start(r) for k, r in _readings(prev, True).items()}, True)
+    return None
+
+
+def _log_rows(changes, seen):
+    """The changed items of one step, biggest change first: path, kind and change only."""
     rows = []
-    for key in ("new", "grown", "shrunk"):
-        for r in changes.get(key) or []:
-            if _inside(r["rel"], private) not in (None, r["rel"]):
-                continue
-            what = "gone" if r.get("gone") else key
-            rows.append({"change": CHANGE_WORDS[what], "path": disp(r["rel"]),
-                         "kind": r["kind"], "box": r.get("box"), "delta": r["change"],
-                         "bytes": r["bytes"], "on_disk": _disk(r)})
+    for key, (box, kind, change, size, word) in changes.items():
+        if abs(change) >= CHANGE_MIN_BYTES and kind not in ("outside", "volume"):
+            item = seen.get(key, {"bytes": size})
+            rows.append({"change": CHANGE_WORDS[word], "path": disp(key), "kind": kind, "box": box,
+                         "delta": change, "bytes": item["bytes"], "on_disk": _disk(item)})
     rows.sort(key=lambda r: -abs(r["delta"]))
     return rows
 
 
-def watch_entry(prev, cur, changes, limits, unread_earlier=None):
-    """One change-log line, with the alert decision. limits: bytes, by name.
-    unread_earlier: unread_since_earlier for this scan (any earlier scan, not only the
-    last one: two blocked runs in a row still say what they could not read)."""
-    if "held" not in cur:
-        _hold_sizes(prev, cur)
-    history = changes
-    if prev and (prev.get("held") or cur["held"] or not changes.get("available")):
-        history = diff_scans(prev, cur, history=True)
-    boxes = _boxes(cur)
-    uncompared = history.get("uncompared", {}).copy()
-    held = bool(cur["held"])
-    partial = {r["path"] for r in cur.get("outside", {}).get("locations", [])
-               if r.get("partial")}
-    no_volumes = not cur["disk"].get("volumes") and cur["disk"].get("data_volume_used") is None
-    if prev:
-        home = cur.get("home")
-        log = read_change_log(home) if home else None
-        prior = log[-1] if log else {}
-        last = prior.get("boxes") or _boxes(prev)
-        # A location that has always been partial can still be compared as measured.
-        unknown = set(prior.get("partial_outside", ()))
-        missing = partial - unknown
-        for key in (unknown & boxes.keys() & last.keys()) - partial:
-            uncompared[key] = boxes[key] - last[key]
-        if prior.get("no_volumes"):
-            uncompared.update((k, v) for k, v in boxes.items() if k.startswith("volume:"))
-        if no_volumes:
-            missing.update(k for k in last if k.startswith("volume:"))
-        for key in missing & last.keys():
-            boxes["rest"] += boxes.get(key, 0) - last[key]
-            boxes[key] = last[key]
-            partial.discard(key)
-            held = True
-    moved = history.get("reclassified", {}).copy()
-    for key, amount in moved.items():
-        if amount is None:  # privacy changed: skip this box for one step
-            moved[key] = boxes.get(key, 0) - last.get(key, 0)
-            uncompared.pop(key, None)
+def watch_entry(base, cur, ledger, steps, limits, unread_earlier=None):
+    """Write the decisions, including small changes, before trimming the named items."""
+    disk, boxes, moves = cur["disk"], collections.Counter(), collections.Counter()
+    for row in ledger["rows"].values():
+        boxes[row["box"]] += row["size"]
+    boxes["rest"] = disk["total"] - disk["free"] - sum(boxes.values())
+    boxes["snapshots"] = cur.get("outside", {}).get("local_snapshots")
+    for box, _kind, change, _size, _word in steps.values():
+        moves[box] += change
     free_now = cur["disk"]["free"]
-    free_before = prev["disk"]["free"] if prev and prev.get("disk") else None
-    rows = _log_rows(history, cur.get("private", []))
+    free_before = base["free"] if base else None
+    measured = {r["rel"]: r for r in cur["items"]}
+    rows = _log_rows(steps, measured)
     reasons = []
     if free_now < limits["min_free"]:
         reasons.append(f"free space {fmt_bytes(free_now)} is below "
@@ -2370,45 +2490,54 @@ def watch_entry(prev, cur, changes, limits, unread_earlier=None):
             verb = "appeared with" if r["change"] == "new" else "grew by"
             reasons.append(f"{r['path']} {verb} {fmt_bytes(r['delta'])} "
                            f"(more than {fmt_bytes(limits['max_item_growth'])})")
-    note = None
-    if prev is None:
-        note = "first run: baseline"
-    elif not changes.get("available"):
-        note = changes.get("reason")
-    total = changes.get("not_readable_total") or {"count": 0, "bytes_before": 0, "bytes_now": 0}
-    private = cur.get("private", [])
-    unread = [{"path": disp(r["rel"]), "kind": r["kind"], "before": r["before"],
-               "bytes": r["bytes"], "on_disk": _disk(r)}
-              for r in changes.get("not_readable") or []
-              if _inside(r["rel"], private) in (None, r["rel"])]
-    blocks_now, blocks_before = _privacy_blocks(cur), _privacy_blocks(prev)
+    # Coverage notes compare the same two watches as the moves, even when
+    # a manual scan in between had different access.
+    unread, newly, deferred = [], 0, 0
+    earlier = unread_earlier or {"count": 0, "bytes": 0}
+    for key, row in ledger["rows"].items():
+        old = base["rows"].get(key) if base else None
+        if row["known"] and not row["whole"]:
+            deferred += 1
+        if not old or row["kind"] in ("outside", "volume"):
+            continue
+        if row["whole"] and not old["whole"]:
+            newly += 1
+        if not row["whole"] and row["known"]:
+            item = measured.get(key, {"bytes": 0})
+            if old["size"] - _disk(item) >= LIST_MIN_BYTES:
+                earlier["count"] += 1
+                earlier["bytes"] += old["size"]
+            if old["whole"] and _disk(item) < old["size"]:
+                unread.append(dict(path=disp(key), kind=row["kind"], before=old["size"],
+                                   bytes=item["bytes"], on_disk=_disk(item)))
+    unread.sort(key=lambda r: r["on_disk"] - r["before"])
+    total = {"count": len(unread), "bytes_before": sum(r["before"] for r in unread),
+             "bytes_now": sum(r["on_disk"] for r in unread)}
+    blocks_now = _privacy_blocks(cur)
+    blocks_before = base["privacy_blocked"] if base else None
     return {
         "at": cur["scanned_at"],
         "at_epoch": cur["scanned_at_epoch"],
-        "since": prev.get("scanned_at") if prev else None,
-        "since_epoch": prev.get("scanned_at_epoch") if prev else None,
-        "baseline": prev is None,
+        "since": base["at"] if base else None,
+        "since_epoch": base["at_epoch"] if base else None,
+        "baseline": base is None,
         "complete": cur["complete"],
-        "compared": bool(changes.get("available")),
-        "note": note,
+        "compared": base is not None,
+        "note": None if base else "first run: baseline",
         "free_before": free_before,
         "free_now": free_now,
         "free_change": free_now - free_before if free_before is not None else None,
         "boxes": boxes,
-        "held": held,
-        "partial_outside": sorted(partial),
-        "no_volumes": no_volumes and not any(k.startswith("volume:") for k in boxes),
-        "uncompared": uncompared,
-        "reclassified": moved,
+        "moves": {k: v for k, v in moves.items() if v},
+        "deferred": deferred,
         "items": rows[:WATCH_LOG_TOP],
         "items_total": len(rows),
-        # not compared: measured now, not last time / read last time, not (fully) now
-        "newly_measured": len(changes.get("newly_measured") or []),
+        "newly_measured": newly,
         "not_readable": total,
         "not_readable_items": unread[:WATCH_LOG_TOP],
-        "not_readable_since_earlier": unread_earlier or {"count": 0, "bytes": 0},
+        "not_readable_since_earlier": earlier,
         "privacy_blocked": blocks_now,
-        "fda_hint": (prev is not None and blocks_before is not None
+        "fda_hint": (base is not None and blocks_before is not None
                      and _markedly_more(blocks_now, blocks_before)),
         "alert": bool(reasons),
         "reasons": reasons,
@@ -2475,11 +2604,10 @@ def scrub_change_log(home, folder):
         boxes = e.get("boxes", {})
         for key in list(boxes):
             if key.removeprefix("private:").startswith(prefix):
-                boxes["rest"] += boxes.pop(key)
-        for field in ("uncompared", "reclassified"):
-            for key in list(e.get(field, {})):
-                if key.removeprefix("private:").startswith(prefix):
-                    del e[field][key]
+                boxes["rest"] = boxes.get("rest", 0) + boxes.pop(key)
+        for key in list(e.get("moves", {})):
+            if key.removeprefix("private:").startswith(prefix):
+                del e["moves"][key]
         e["reasons"] = [t for t in e.get("reasons", []) if not t.startswith(prefix)]
     path = change_log_path(home)
     tmp = path + ".tmp"
@@ -2552,7 +2680,7 @@ def render_alert(e, log_path, undecided=None):
         out.append(f"No recorded net growth of {fmt_bytes(CHANGE_MIN_BYTES)} or more in 7 days.")
     elif e.get("compared"):
         text = (f"Nothing in the home folder grew by more than {fmt_bytes(CHANGE_MIN_BYTES)}"
-                " since the last scan")
+                " since the last watch")
         if (e.get("free_change") or 0) < -CHANGE_MIN_BYTES:
             text += ": the space went outside it (apps, system data, other accounts)"
         out.append(text + ".")
@@ -2569,7 +2697,7 @@ def _unread_line(e):
     """What a watch run could not read, compared with the last run or, when the last run
     could not read it either, with an earlier scan. None when it read everything."""
     if (e.get("not_readable") or {}).get("count"):
-        return not_readable_text(e["not_readable"])
+        return not_readable_text(e["not_readable"], "watch")
     since = e.get("not_readable_since_earlier") or {}
     if since.get("count"):
         n = since["count"]
@@ -2636,12 +2764,12 @@ def render_log(entries, n):
         more = e.get("items_total", 0) - len(e.get("items", []))
         if more > 0:
             out.append(f"    ... and {more} smaller change{'s' if more != 1 else ''}")
-        if e.get("compared") and not e.get("items"):
+        if (e.get("compared") and not e.get("items")
+                and all(abs(n) < CHANGE_MIN_BYTES for n in e.get("moves", {}).values())):
             out.append(f"    nothing changed by more than {fmt_bytes(CHANGE_MIN_BYTES)}")
         if e.get("newly_measured"):
             n = e["newly_measured"]
-            out.append(f"    measured now, skipped last time: {n} item{'s' if n != 1 else ''}"
-                       " (not counted as changes)")
+            out.append(f"    measured now, skipped last time: {n} item{'s' if n != 1 else ''}")
         if _unread_line(e):
             out.append("    " + _unread_line(e))
             for r in e.get("not_readable_items", [])[:WATCH_CAUSES]:
@@ -2666,6 +2794,7 @@ def _window(entries, since):
             day = datetime.datetime.strptime(since, "%Y-%m-%d").date()
     except (ValueError, OverflowError):
         raise PolicyError("use --since with a date like 2026-01-31 or a period like 7d")
+    entries = _chain(entries)
     if len(entries) < 2:
         return []
     start = min(range(len(entries)), key=lambda i: abs(
@@ -2673,34 +2802,40 @@ def _window(entries, since):
     return entries[start:]
 
 
+def _chain(entries):
+    """The lines that follow each other. A line counts from the line it names, so what an
+    older version wrote in between is in it already."""
+    chain, until = [], None
+    for e in reversed(entries):
+        if until is None or e["at_epoch"] <= until:
+            chain.append(e)
+            until = e.get("since_epoch") if "moves" in e else None
+    return chain[::-1]
+
+
 def _movements(entries, private, item_limit=3):
-    """Use whole balances where both endpoints have them, item deltas otherwise.
-    Never mix a pre-upgrade balance with one that accounts for copies."""
+    """Add up the changes each line decided on; an older line has only its items."""
     daily = collections.defaultdict(collections.Counter)
     names = collections.defaultdict(collections.Counter)
     # Older item-only lines have paths but no box. Use the same box across an upgrade.
+    entries = _chain(entries)
     known = {r["path"]: r["box"] for e in entries for r in e.get("items", ()) if r.get("box")}
 
     def visible(key):
         path = key.removeprefix("private:")
         return not path.startswith("~/") or _inside(path[2:], private) in (None, path[2:])
 
-    for before, after in zip(entries, entries[1:]):
-        day = when(after["at_epoch"])[:10]
-        boxed = "boxes" in before and "boxes" in after
-        if boxed:
-            a, b = before["boxes"], after["boxes"]
-            skipped = collections.Counter(after.get("uncompared", {}))
-            skipped.update(after.get("reclassified", {}))
-            for key in (a.keys() | b.keys()) - {"rest", "snapshots"}:
-                if visible(key):
-                    daily[key][day] += b.get(key, 0) - a.get(key, 0) - skipped.get(key, 0)
-        for item in after.get("items", []):
+    for e in entries[1:]:
+        day = when(e["at_epoch"])[:10]
+        for key, change in e.get("moves", {}).items():
+            if visible(key):
+                daily[key][day] += change
+        for item in e.get("items", []):
             path = item["path"]
             key = item.get("box") or known.get(path, path)
             if visible(path) and visible(key):
                 names[key][path] += item["delta"]
-                if not boxed:
+                if "moves" not in e:
                     daily[key][day] += item["delta"]
     rows = []
     for key, changes in daily.items():
@@ -2811,7 +2946,7 @@ def cmd_why(args, home):
     elif report["full_since"] != report["since"]:
         print(f"The log before {report['full_since'][:10]} kept only the largest changes "
               "of each day.")
-    if any(e.get("held") for e in entries):
+    if any(e.get("deferred") for e in entries):
         print("Some folders could not be read on some days. Their changes count on the day "
               "they were read again.")
     if None not in report["snapshots"]:
@@ -2838,9 +2973,14 @@ def cmd_watch(args, home):
                         ("--max-item-growth-gb", args.max_item_growth_gb)):
         if value < 0:
             raise PolicyError(f"{flag} must be 0 or more")
-    prev, result, changes = scan_and_save(args, home, progress=False)
-    entry = watch_entry(prev, result, changes, limits, unread_since_earlier(home, result))
+    # Read first: another watch can finish while this one is walking.
+    base = load_ledger(home)
+    _, result, _ = scan_and_save(args, home, progress=False)
+    ledger, steps = next_ledger(base, result)
+    earlier = unread_since_earlier(home, result) if base is None else None
+    entry = watch_entry(base, result, ledger, steps, limits, earlier)
     append_change_log(home, entry)
+    _write_json(ledger_path(home), ledger)
     if not entry["alert"]:
         if entry["baseline"]:
             print(f"{NAME} watch: first run, baseline saved; {_free_text(entry)}. No alert.")
@@ -3391,11 +3531,8 @@ def scrub_saved(home, folder):
         if not data:
             continue
         kept = []
-        hidden = set(data.get("private_boxes", ()))
         for r in data.get("items", []):
             if r["rel"].startswith(folder + "/"):
-                if r["kind"] != "private":
-                    hidden.add(_box(r))
                 continue
             if r["rel"] == folder or folder.startswith(r["rel"] + "/"):
                 base = r["rel"]
@@ -3408,13 +3545,7 @@ def scrub_saved(home, folder):
                     r["counted_elsewhere"]["names"] = []
             kept.append(r)
         data["items"] = kept
-        data["private_boxes"] = sorted(hidden)
-        for key in list(data.get("pending_moves", {})):
-            if key.removeprefix("private:").startswith(disp(folder) + "/"):
-                del data["pending_moves"][key]
         data["private"] = [p for p in data.get("private", ()) if not p.startswith(folder + "/")]
-        if "held" in data:
-            data["held"] = {k: v for k, v in data["held"].items() if not _inside(k, [folder])}
         data["not_measured"] = [r for r in data.get("not_measured", [])
                                 if not r["rel"].startswith(folder + "/")]
         for r in data["not_measured"]:
@@ -3431,6 +3562,19 @@ def scrub_saved(home, folder):
                              and not _inside(catalog_rel(r["project"]), [folder])]
         _write_json(path, data)
     scrub_change_log(home, folder)
+    ledger = _read_json(ledger_path(home))
+    if ledger:
+        inside = folder + "/"
+        ledger["rows"] = {k: r for k, r in ledger["rows"].items() if not k.startswith(inside)}
+        for r in ledger["rows"].values():
+            r["read"] = [x for x in r["read"] if not isinstance(x[0], list)
+                         or not any(isinstance(g, str) and g.startswith(inside) for g in x[0])]
+        for key in ("private", "anew"):
+            ledger[key] = [p for p in ledger[key] if not p.startswith(inside)]
+        ledger["gaps"] = [g for g in ledger["gaps"] if not g[0].startswith(inside)]
+        if not _inside(folder, ledger["private"]):
+            ledger["anew"] = _outer_private({*ledger["anew"], folder})
+        _write_json(ledger_path(home), ledger)
     policy = _read_json(policy_path(home))
     if isinstance(policy, dict) and isinstance(policy.get("paths"), dict):
         inside = [rel for rel in policy["paths"] if rel.startswith(folder + "/")]
@@ -7343,8 +7487,10 @@ What it does
   why      Shows where the space went in the last seven days, using the watch log
            without scanning. Try `{name} why --since 30d` or use a date like 2026-01-31.
            It shows what grew, what gave space back, cleans and what is unexplained.
-  watch    Logs totals across the disk and the biggest individual changes. Alerts
-           name what grew most over seven days. A run sends a macOS notification
+  watch    Compares with the last watch, even after a manual scan. It keeps sizes
+           and what it could read in watched.json. Changes in blocked folders can
+           show up on the day they are read again. Alerts name what grew most
+           over seven days. A run sends a macOS notification
            and exits with code 3 when free space
            is below {min_free} GB, dropped by more than {max_drop} GB, or one item grew by more
            than {max_item} GB (change these with --min-free-gb, --max-drop-gb, --max-item-growth-gb).

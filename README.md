@@ -226,14 +226,20 @@ cleans and the unexplained difference. It lists the ten biggest changes each way
 and adds up the rest. Use `--json` for the full list. Older log entries
 cover only big changes, so more may be unexplained.
 
-Each watch run scans, compares with the last scan and adds one line to
-`~/.local/state/disk-tool/changes.jsonl`: free space, totals by catalog item, other home
-folders, private folder totals, outside folders, other disk volumes, snapshot count,
-the remaining space in use and the 20 biggest
-items that are new, grew, shrank or are gone. If a run cannot read a folder it read in
-full before, the log keeps its last known size. Any change counts on the day it can read
-the folder again. It alerts when free space is below 40 GB,
-dropped by more than 5 GB since the last scan, or one item grew by more than 3 GB
+Each `watch` compares with the last `watch`. A manual `scan` in between does not
+change that comparison. The file `~/.local/state/disk-tool/watched.json` keeps each
+item’s last known size and which parts the tool could read. Each watch adds one line
+to `changes.jsonl` with the changes, free space, totals across the disk, the local
+snapshot count and up to 20 large item changes.
+
+If a folder stays partly readable, the tool can compare the same parts each day.
+Changes it could not see count when it can read the folder again. A first reading
+cannot say when the files arrived. Changes during a catalog update or a change of
+privacy settings can also go unexplained. A manual `scan` compares with the latest
+scan and skips that comparison once if the catalog or private folders changed.
+
+A watch alerts when free space is below 40 GB, dropped by more than 5 GB since
+the last watch, or one item grew by more than 3 GB
 (`--min-free-gb`, `--max-drop-gb`, `--max-item-growth-gb` change these). An alert prints
 free space and what grew most in seven days, shows a macOS notification (`--no-notify` turns it
 off) and exits with code 3; otherwise it prints one line and exits with 0. A run that could
@@ -300,7 +306,7 @@ For `docker rm -v`, “gone with the container” means an attached volume was a
 when checked afterwards on the same Docker socket. Another program could have
 removed it. “Not known” means the tool could not confirm what happened.
 
-The state folder holds the scan history in `changes.jsonl` and the clean log in
+The state folder holds the watch history in `changes.jsonl` and the clean log in
 `~/.local/state/disk-tool/cleans.jsonl` (owner only, up to 200 runs or 5 MB).
 The newest run is always kept whole, even if it alone exceeds 5 MB. Of older runs it
 keeps what still waits in the Trash, so `moved-to-trash` can find it.

@@ -1,0 +1,266 @@
+"""What watch can tell, even when two runs saw different parts of the disk."""
+import json
+import os
+import random
+from unittest.mock import patch
+
+from helpers import HomeTestCase
+
+
+MB = 1000000
+
+
+def item(rel, mb, name="unknown", partial=False):
+    kind = name if name in ("private", "unknown") else "cache"
+    return dict(rel=rel, bytes=mb * MB, on_disk=mb * MB, id=name, kind=kind,
+                partial=partial, description="")
+
+
+def place(mb, missing=0):
+    return dict(path="/private/var", bytes=mb * MB, on_disk=mb * MB,
+                partial=bool(missing), not_measured=missing)
+
+
+class Watched(HomeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.tool.CHANGE_MIN_BYTES = 1
+        self.day = 0
+
+    def run_day(self, *items, gap=None, cut=None, outside=None, volumes=None, new=False,
+                manual=False, free=100000, error=False):
+        t = self.tool
+        self.day += 1
+        epoch = 1767268800 + self.day * 86400
+        catalog = dict(t.CATALOG_MARKS)
+        if new:
+            catalog["added"] = 1
+        scan = dict(home=self.home, scanned_at_epoch=epoch, scanned_at=t.iso(epoch),
+                    catalog=catalog, private=t.load_private(self.home), items=list(items),
+                    kinds=dict.fromkeys(t.KINDS, 0), complete=not cut, timed_out=bool(cut),
+                    not_measured=[dict(rel=gap, reason="permission")] if gap else [],
+                    not_reached=[dict(rel=cut, status="partly")] if cut else [],
+                    disk=dict(total=500000 * MB, free=free * MB, volumes=volumes or {}),
+                    outside=dict(scanned=True, locations=[outside] if outside else []))
+        if error:
+            scan["not_measured"].append(dict(rel="work/" + "x" * 1024 + str(self.day), reason="error"))
+        with patch.object(t, "scan_home", return_value=scan):
+            rc, out = self.run_tool(*(("scan", "--json") if manual else ("watch", "--no-notify")))
+        self.assertIn(rc, (0, 3), out)
+        if manual:
+            return json.loads(out)["changes"]
+        return t.read_change_log(self.home)[-1]
+
+    def changes(self):
+        rc, out = self.run_tool("why", "--since", "60d", "--json")
+        self.assertEqual(rc, 0, out)
+        report = json.loads(out)
+        return {r["box"]: r["delta"] // MB for r in report["took"] + report["gave_back"]}
+
+    def test_new_pattern_matches_an_item_already_counted_separately(self):
+        path = "Library/Caches/B"
+        self.run_day(item(path, 60, "library-caches"))
+        self.run_day(item(path, 60, "added"), new=True)
+        self.assertEqual(self.changes(), {})
+
+    def test_manual_scan_cannot_turn_first_measurement_into_growth(self):
+        first = self.run_day(gap="dotnew")
+        self.run_day(item("dotnew", 400), manual=True)
+        last = self.run_day(item("dotnew", 400))
+        self.assertEqual(last["since_epoch"], first["at_epoch"])
+        self.assertEqual(self.changes(), {})
+
+    def test_new_item_and_unreadable_parent_never_count_the_same_space(self):
+        big = item("Library/Big", 570, "added")
+        self.run_day(item("Library", 620))
+        second = self.run_day(item("Library", 0, partial=True), big, new=True, gap="Library/misc")
+        self.assertLessEqual(second["boxes"]["~/Library"] + second["boxes"]["catalog:added"],
+                             620 * MB)
+        self.assertEqual(self.changes(), {})
+        self.run_day(item("Library", 50), big, new=True)
+        self.assertEqual(self.changes(), {})
+
+    def test_partly_read_then_not_at_all(self):
+        self.run_day(item("Library", 190, partial=True), gap="Library/misc")
+        self.run_day(gap="Library")
+        self.assertEqual(self.changes(), {})
+
+    def test_time_limit_in_caches_does_not_hide_growth_next_to_it(self):
+        cache = item("Library/Caches/A", 70, "library-caches")
+        self.run_day(item("Library", 50), cache)
+        self.run_day(item("Library", 50), cut="Library/Caches")
+        self.run_day(item("Library", 330), cache)
+        self.assertEqual(self.changes(), {"~/Library": 280})
+
+    def test_make_private_and_public_after_an_unreadable_day(self):
+        self.run_day(item("stuff", 460))
+        for action, name in (("add", "private"), ("remove", "unknown")):
+            self.run_day(gap="stuff")
+            self.run_tool("private", action, "stuff")
+            self.run_day(item("stuff", 460, name))
+            self.assertEqual(self.changes(), {})
+
+    def test_first_watch_after_manual_scan_has_no_whole_outside_size(self):
+        self.run_day(outside=place(800, 1), manual=True)
+        first = self.run_day(outside=place(800, 1))
+        self.assertTrue(first["baseline"])
+        self.run_day(outside=place(1000))
+        self.assertEqual(self.changes(), {})
+
+    def test_older_watch_in_between_counts_growth_once(self):
+        t = self.tool
+        first = self.run_day(item("work", 100))
+        epoch = first["at_epoch"] + 3600
+        t.append_change_log(self.home, dict(at_epoch=epoch, at=t.iso(epoch), free_now=99000 * MB,
+                                            items=[dict(path="~/work", delta=290 * MB)]))
+        self.run_day(item("work", 390, partial=True), gap="work/unread")
+        self.assertEqual(self.changes(), {"~/work": 290})
+        self.assertEqual(t._weekly_causes(self.home)[0]["delta"], 290 * MB)
+
+    def test_same_partial_outside_reading_shows_growth_on_the_day(self):
+        old = self.line_from_published_scan()
+        first = self.run_day(outside=place(800, 2))
+        self.assertEqual(first["since_epoch"], old["scanned_at_epoch"])
+        self.assertEqual(first["boxes"]["/private/var"], 800 * MB)
+        self.assertEqual(self.changes(), {})
+        day = self.run_day(outside=place(6800, 2))
+        self.assertEqual(day["moves"], {"/private/var": 6000 * MB})
+        self.assertEqual(self.changes(), {"/private/var": 6000})
+
+    def line_from_published_scan(self):
+        t = self.tool
+        self.run_day(outside=place(800, 2), manual=True)
+        old = t.latest_scan(self.home)
+        old.pop("catalog")
+        location, = old["outside"]["locations"]
+        location.pop("on_disk")
+        location["bytes"] = 30000 * MB
+        t.save_scan(self.home, old)
+        t.append_change_log(self.home, dict(at=old["scanned_at"], at_epoch=old["scanned_at_epoch"],
+                                            free_now=old["disk"]["free"], items=[]))
+        return old
+
+    def test_deletion_and_later_creation_belong_to_different_catalogs(self):
+        t = self.tool
+        first = self.run_day(item("project", 450))
+        epoch = first["at_epoch"] + 3600
+        t.append_change_log(self.home, dict(at=t.iso(epoch), at_epoch=epoch, free_now=100000 * MB,
+                                           items=[dict(path="~/project", delta=-450 * MB)]))
+        self.run_day()
+        self.run_day(new=True)
+        self.run_day(item("project", 250, "added"), new=True)
+        self.assertEqual(self.changes(), {"~/project": -450, "catalog:added": 250})
+
+    def test_crash_after_appending_the_line_counts_nothing_twice(self):
+        t = self.tool
+        first = self.run_day(item("work", 100))
+        record = t._read_json(t.ledger_path(self.home))
+        self.run_day(item("work", 200))
+        t._write_json(t.ledger_path(self.home), record)
+        last = self.run_day(item("work", 400))
+        self.assertEqual(last["since_epoch"], first["at_epoch"])
+        self.assertEqual(self.changes(), {"~/work": 300})
+
+    def test_different_outside_gaps_are_not_a_loss(self):
+        self.run_day(outside=place(100, 1))
+        self.run_day(outside=place(50, 2))
+        self.assertEqual(self.changes(), {})
+
+    def test_home_name_cannot_overwrite_a_volume(self):
+        self.run_day(item("volume:VM", 50), volumes={"VM": 90 * MB})
+        self.run_day(item("volume:VM", 80), volumes={"VM": 70 * MB})
+        self.assertEqual(self.changes(), {"~/volume:VM": 30, "volume:VM": -20})
+
+    def test_two_watches_start_with_the_same_record(self):
+        t = self.tool
+        self.run_day(item("work", 100))
+        day = self.run_day(item("work", 200))
+        later = dict(day, at_epoch=day["at_epoch"] + 1, moves={"~/work": 300 * MB}, items=[])
+        t.append_change_log(self.home, later)
+        self.assertEqual(self.changes(), {"~/work": 300})
+
+    def test_two_different_blocked_folders_with_the_same_count(self):
+        for name, size in (("a", 1000000), ("b", 4000000)):
+            self.write("Library/" + name + "/data", size)
+        with patch.dict(os.environ, DISK_TOOL_ROOT=self.home):
+            for closed in ("a", "b"):
+                path = self.home + "/Library/" + closed
+                os.chmod(path, 0)
+                try:
+                    self.run_tool("watch", "--no-notify")
+                finally:
+                    os.chmod(path, 0o700)
+        self.assertNotIn("/Library", self.changes())
+
+    def test_new_item_under_a_previously_visible_parent(self):
+        self.run_day(item("work", 100))
+        self.run_day(gap="work")
+        self.run_day(item("work", 100), item("work/cache", 400, "library-caches"))
+        self.assertEqual(self.changes(), {"catalog:library-caches": 400})
+
+    def test_scan_skips_one_comparison_when_patterns_or_privacy_change(self):
+        self.run_day(item("work", 100), manual=True)
+        for action in ("catalog", "private"):
+            if action == "private":
+                self.run_tool("private", "add", "stuff")
+            changes = self.run_day(item("work", 100), new=True, manual=True)
+            self.assertIn("not compared this once", changes["reason"])
+            self.assertTrue(self.run_day(item("work", 100), new=True, manual=True)["available"])
+
+    def test_private_totals_include_only_a_count_of_blocked_folders(self):
+        t = self.tool
+        self.run_tool("private", "add", "work/client")
+        self.write("work/client/open")
+        closed = self.mkdir("work/client/closed")
+        os.chmod(closed, 0)
+        self.run_tool("watch", "--no-notify")
+        scan = t.latest_scan(self.home)
+        row = next(r for r in scan["items"] if r["kind"] == "private")
+        self.assertEqual(row["not_measured"], 1)
+        self.assertNotIn("closed", json.dumps(t._read_json(t.ledger_path(self.home))))
+        self.run_tool("scan")
+        self.run_tool("private", "add", "work")
+        for data in (t.latest_scan(self.home), t.previous_scan(self.home),
+                     t._read_json(t.ledger_path(self.home)), self.run_tool("scan", "--json")[1]):
+            self.assertNotIn("work/client", json.dumps(data))
+
+    def test_mixed_histories_match_the_bytes_written(self):
+        # The library and private folder never grow, only their boundaries move.
+        # The other three balances change while readings can be missing.
+        t = self.tool
+        for seed in (1, 9, 31, 82):
+            rng = random.Random(seed)
+            start = len(t.read_change_log(self.home) or [])
+            work = outside = swap = 1000
+            for day in range(20):
+                edge = day in (0, 19)
+                new, private = day >= 10, 5 <= day < 15
+                if day in (5, 15):
+                    self.run_tool("private", "add" if private else "remove", "stuff")
+                if day:
+                    work, outside, swap = [rng.randrange(700, 1400) for _ in range(3)]
+                mode = "full" if edge or day == 10 else rng.choice(("full", "cut", "gap", "error"))
+                rows = [item("stuff", 460, "private" if private else "unknown"),
+                        item("Library", 50 if new else 620)]
+                if new:
+                    rows.append(item("Library/Big", 570, "added"))
+                if mode != "gap":
+                    rows.append(item("work", 0 if mode == "cut" else work, partial=mode != "full"))
+                if not edge and rng.randrange(3) == 0:
+                    self.run_day(item("work", work), manual=True)
+                if not edge and rng.randrange(4) == 0:
+                    epoch = 1767268800 + self.day * 86400 + 1
+                    t.append_change_log(self.home, dict(at=t.iso(epoch), at_epoch=epoch,
+                        free_now=100000 * MB, items=[dict(path="~/work", delta=900 * MB)]))
+                partial = not edge and rng.choice((True, False))
+                self.run_day(*rows, new=new, gap="work" if mode == "gap" else None,
+                             cut="work" if mode == "cut" else None, error=mode == "error",
+                             outside=place(outside - 500, 2) if partial else place(outside),
+                             volumes={"VM": swap * MB} if edge or rng.randrange(3) else {},
+                             free=103000 - work - outside - swap)
+            entries = t.read_change_log(self.home)[start:]
+            rows = t._movements(entries, [])
+            expected = {"~/work": work - 1000, "/private/var": outside - 1000,
+                        "volume:VM": swap - 1000}
+            self.assertEqual({r["box"]: r["delta"] for r in rows},
+                             {k: v * MB for k, v in expected.items() if v}, seed)

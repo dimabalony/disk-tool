@@ -33,7 +33,7 @@ class History(HomeTestCase):
                            item("private", "work/client"), item("cache", "work/client/secret")],
                     private=["work/client"], outside=dict(local_snapshots=2,
                     locations=[dict(path="/opt", bytes=15)]))
-        self.assertEqual(t._boxes(scan), {"catalog:cache": 20, "~/work": 10,
+        self.assertEqual(self.history(scan)[0]["boxes"], {"catalog:cache": 20, "~/work": 10,
                          "private:~/work/client": 10, "/opt": 15, "volume:Recovery": 7,
                          "snapshots": 2, "rest": -12})
 
@@ -44,7 +44,7 @@ class History(HomeTestCase):
         entry = self.tool.read_change_log(self.home)[0]
         self.assertNotIn("secret", json.dumps(entry))
         self.assertGreater(entry["boxes"]["private:~/work/client"], 0)
-        entry["uncompared"] = {"private:~/work/client": 100}
+        entry["moves"] = {"private:~/work/client": 100}
         self.tool.append_change_log(self.home, entry)
         self.run_tool("private", "add", "work")
         self.assertNotIn("client", json.dumps(self.tool.read_change_log(self.home)))
@@ -56,7 +56,7 @@ class History(HomeTestCase):
         t.append_change_log(self.home, dict(items=rows, not_readable_items=rows,
                             newly_measured=rows, not_readable=rows,
                             reasons=[folder + "/hidden grew by 1 GB", "low"],
-                            uncompared={"private:" + folder + "/hidden": 500}))
+                            moves={"private:" + folder + "/hidden": 500}))
         self.run_tool("private", "add", "work/client")
         entry, = t.read_change_log(self.home)
         self.assertNotIn("hidden", json.dumps(entry))
@@ -64,14 +64,15 @@ class History(HomeTestCase):
         for key in ("items", "not_readable_items", "newly_measured", "not_readable"):
             self.assertEqual(entry[key], [rows[0]])
 
-    def line(self, day, free, boxes=None, items=()):
+    def line(self, day, free, moves=None, items=()):
         import datetime
 
         t = self.tool
         epoch = datetime.datetime(2026, 1, day, 12).timestamp()
         line = dict(at_epoch=epoch, at=t.iso(epoch), free_now=free * t.GB, items=items)
-        if boxes is not None:
-            line["boxes"] = {k: v * t.GB if k != "snapshots" else v for k, v in boxes.items()}
+        if moves is not None:
+            line["boxes"] = {"snapshots": moves.get("snapshots")}
+            line["moves"] = {k: round(v * t.GB) for k, v in moves.items() if k != "snapshots"}
         t.append_change_log(self.home, line)
         return line
 
@@ -85,9 +86,9 @@ class History(HomeTestCase):
         t = self.tool
         self.line(1, 120, {})
         start = self.line(3, 100, {"catalog:cache": 5, "/opt": 6, "snapshots": 2})
-        self.line(5, 80, {"catalog:cache": 20, "/opt": 6, "volume:VM": 4},
+        self.line(5, 80, {"catalog:cache": 15, "volume:VM": 4},
                   [dict(path="~/cache/app", box="catalog:cache", delta=14 * t.GB)])
-        self.line(10, 81, {"catalog:cache": 23, "/opt": 1, "volume:VM": 4,
+        self.line(10, 81, {"catalog:cache": 3, "/opt": -5,
                             "snapshots": 3, "~/small": .01, "~/tiny": .02})
         log = t.CleanLog(self.home)
         log.write("start", started="2026-01-07T00:00:00", by="terminal", free_before=0)
@@ -117,8 +118,9 @@ class History(HomeTestCase):
         self.assertIn("on 2026-01-05, 2026-01-10, most on 2026-01-05", out)
 
     def test_ten_each_way_and_one_total_for_the_rest(self):
-        self.line(1, 100, {f"~/removed-{i}": i for i in range(1, 13)})
+        self.line(1, 100, {})
         boxes = {f"~/added-{i}": i for i in range(1, 13)}
+        boxes.update({f"~/removed-{i}": -i for i in range(1, 13)})
         boxes.update({f"~/tiny-{i}": .05 for i in range(80)})
         self.line(2, 96, boxes)
         out = self.why()
@@ -153,15 +155,15 @@ class History(HomeTestCase):
         self.assertNotIn("log", out)
         self.assertNotIn("Unexplained", out)
         self.assertEqual(json.loads(self.why("--json"))["unexplained"], 90000000)
-        self.line(3, 99, {"~/work": .9})
+        self.line(3, 99, {"~/work": -.01})
         self.assertIn("Another 100.0 MB went to places the log does not name.", self.why())
 
     def test_mixed_and_old(self):
         t = self.tool
         self.line(1, 100)
         self.line(4, 90, items=[dict(path="~/work", delta=7 * t.GB)])
-        self.line(6, 88, {"~/work": 10}, [dict(path="~/work", delta=t.GB)])
-        self.line(8, 84, {"~/work": 13}, [dict(path="~/work", delta=3 * t.GB)])
+        self.line(6, 88, {"~/work": 1}, [dict(path="~/work", delta=t.GB)])
+        self.line(8, 84, {"~/work": 3}, [dict(path="~/work", delta=3 * t.GB)])
         report = json.loads(self.why("--since", "10d", "--json"))
         self.assertEqual(report["unexplained"], 5 * t.GB)
         self.assertEqual(report["took"][0]["delta"], 11 * t.GB)
@@ -193,12 +195,12 @@ class History(HomeTestCase):
         for day, scan in enumerate(scans, 1):
             epoch = 1767268800 + day * 86400
             cur = dict(scanned_at=t.iso(epoch), scanned_at_epoch=epoch,
-                       complete=True, items=[], not_measured=[], not_reached=[],
+                       complete=True, items=[], not_measured=[], not_reached=[], catalog=t.CATALOG_MARKS,
                        disk=dict(total=500 * t.GB, free=100 * t.GB))
             cur.update(scan)
-            e = t.watch_entry(prev, cur, t.diff_scans(prev, cur), limits)
-            t.append_change_log(self.home, e)
-            prev = cur
+            ledger, steps = t.next_ledger(prev, cur)
+            t.append_change_log(self.home, t.watch_entry(prev, cur, ledger, steps, limits))
+            prev = ledger
         return t.read_change_log(self.home)
 
     def work(self, size, **kwargs):
@@ -207,8 +209,8 @@ class History(HomeTestCase):
 
     def test_new_catalog_row_moves_space_and_compares_the_remainder(self):
         t = self.tool
-        old = self.work(10 * t.GB, catalog_ids=["unknown"])
-        cur = self.work(7 * t.GB, catalog_ids=["unknown", "app-support"])
+        old = self.work(10 * t.GB, catalog={"unknown": 1})
+        cur = self.work(7 * t.GB, catalog={"unknown": 1, "app-support": 1})
         cur["items"].append(dict(rel="work/app", kind="apps", id="app-support",
                                  bytes=4 * t.GB, on_disk=4 * t.GB, description=""))
         first, second = self.history(old, cur)
@@ -218,16 +220,15 @@ class History(HomeTestCase):
                          [("~/work", t.GB)])
         self.assertEqual(old["items"][0]["bytes"], 10 * t.GB)
 
-    def test_known_catalog_row_or_older_scan_still_reports_new(self):
+    def test_known_catalog_row_still_reports_new(self):
         t = self.tool
-        cur = self.work(t.GB, catalog_ids=["unknown", "app-support"])
+        cur = self.work(t.GB, catalog={"unknown": 1, "app-support": 1})
         cur["items"].append(dict(rel="work/app", kind="apps", id="app-support",
                                  bytes=4 * t.GB, on_disk=4 * t.GB, description=""))
-        for old in (self.work(t.GB), self.work(t.GB, catalog_ids=cur["catalog_ids"])):
-            first, second = self.history(old, cur)
-            self.assertEqual(second["items"][0]["change"], "new")
-            self.assertEqual(t._movements([first, second], [])[0]["delta"], 4 * t.GB)
-            os.unlink(t.change_log_path(self.home))
+        old = self.work(t.GB, catalog=cur["catalog"])
+        first, second = self.history(old, cur)
+        self.assertEqual(second["items"][0]["change"], "new")
+        self.assertEqual(t._movements([first, second], [])[0]["delta"], 4 * t.GB)
 
     def test_private_changes_skip_only_the_affected_boxes_once(self):
         t = self.tool
@@ -238,7 +239,7 @@ class History(HomeTestCase):
         self.write("work/file")
         self.write("other/file")
         self.run_tool("watch", "--no-notify")
-        self.assertEqual(t.latest_scan(self.home)["catalog_ids"], sorted(t.ENTRIES))
+        self.assertEqual(t.latest_scan(self.home)["catalog"], t.CATALOG_MARKS)
         for action in ("add", "remove"):
             self.run_tool("private", action, "work/client")
             if action == "remove":
@@ -277,7 +278,7 @@ class History(HomeTestCase):
         t = self.tool
         gap = dict(not_measured=[dict(rel="work", reason="permission")])
         entries = self.history(gap, dict(gap, complete=False), self.work(5 * t.GB))
-        self.assertEqual(entries[-1]["uncompared"], {"~/work": 5 * t.GB})
+        self.assertFalse(json.loads(self.why("--json"))["took"])
         self.assertFalse(t._movements(entries, []))
         self.assertNotIn("could not be read", self.why())
 
@@ -321,22 +322,20 @@ class History(HomeTestCase):
         self.assertFalse(t._movements(entries, []))
         self.assertIn("could not be read", self.why())
 
-    def test_upgrade_during_a_partial_read_uses_first_seen(self):
+    def test_published_watch_compares_paper_once(self):
         t = self.tool
-        self.write("work/a")
-        self.run_tool("watch", "--no-notify")
-        prev = t.latest_scan(self.home)
-        original = next(r for r in prev["items"] if r["rel"] == "work")
-        size = original["on_disk"]
-        original.update(partial=True, bytes=0, on_disk=0)
-        prev.pop("held")
-        t._write_json(os.path.join(t.state_dir(self.home), "latest.json"), prev)
-        scan = dict(prev, scanned_at_epoch=prev["scanned_at_epoch"] + 86400)
-        with patch.object(t, "scan_home", return_value=scan):
-            self.run_tool("watch", "--no-notify")
-        self.assertEqual(t.read_change_log(self.home)[-1]["boxes"]["~/work"], size)
-        self.run_tool("private", "add", "work")
-        self.assertNotIn("work", t.latest_scan(self.home)["held"])
+        old = self.line(1, 100)
+        before = self.work(4 * t.GB, scanned_at=old["at"], scanned_at_epoch=old["at_epoch"],
+                           disk={"free": 100 * t.GB}, complete=True)
+        del before["items"][0]["on_disk"]
+        t.save_scan(self.home, before)
+        base = t.load_ledger(self.home)
+        scan = dict(before, catalog=t.CATALOG_MARKS, items=[
+            dict(before["items"][0], on_disk=t.GB)])
+        ledger, changes = t.next_ledger(base, scan)
+        self.assertEqual(changes, {})
+        self.assertEqual(ledger["rows"]["work"]["size"], t.GB)
+        self.assertEqual(t.next_ledger(ledger, scan)[1], {})
 
     def test_no_whole_size_for_outside_or_volumes_yet(self):
         t = self.tool
@@ -350,15 +349,15 @@ class History(HomeTestCase):
                 self.shift_clock(1)
         first, second, third = t.read_change_log(self.home)
         self.assertEqual(second["boxes"]["/Library"], 2 * t.GB)
-        self.assertEqual(third["uncompared"]["volume:VM"], t.GB)
-        self.assertEqual(third["uncompared"]["/Library"], t.GB)
-        self.assertFalse(any(e["held"] for e in (first, second, third)))
+        self.assertFalse(any(r["box"] in ("/Library", "volume:VM")
+                             for r in t._movements([second, third], [])))
+        self.assertNotIn("could not be read", self.why())
 
     def test_old_version_among_partial_runs(self):
         t = self.tool
         entries = self.history(self.work(5 * t.GB), self.work(8 * t.GB, complete=False),
                                self.work(12 * t.GB), self.work(12 * t.GB))
-        del entries[2]["boxes"]
+        del entries[2]["boxes"], entries[2]["moves"]
         row, = t._movements(entries, [])
         self.assertEqual(row["delta"], 7 * t.GB)
         self.assertEqual(list(row["days"].values()), [3 * t.GB, 4 * t.GB])
@@ -369,14 +368,14 @@ class History(HomeTestCase):
         t = self.tool
         self.line(1, 100, {"~/old": 0})
         self.line(2, 90, {"~/old": 10})
-        self.line(7, 90, {"~/old": 10})
+        self.line(7, 90, {})
         now = datetime.datetime(2026, 1, 8, 12).timestamp()
         entry = dict(at_epoch=now, at=t.iso(now), free_now=20 * t.GB,
                      free_before=90 * t.GB, free_change=-70 * t.GB, compared=True,
-                     boxes={"~/old": 10 * t.GB, "~/new": t.GB}, alert=True,
+                     boxes={"~/old": 10 * t.GB, "~/new": t.GB}, moves={"~/new": t.GB}, alert=True,
                      items=[dict(path="~/new", kind="unknown", bytes=t.GB,
                                  change="new", delta=t.GB)], reasons=["low"])
-        with patch.object(t, "scan_and_save", return_value=(None, {}, {})), \
+        with patch.object(t, "scan_and_save", return_value=(None, {"disk": {"free": 0}}, None)), \
                 patch.object(t, "watch_entry", return_value=entry), \
                 patch.object(t, "undecided_summary", return_value=None), \
                 patch.object(t, "notify") as notify:
@@ -390,16 +389,14 @@ class History(HomeTestCase):
     def test_unreadable_home_does_not_hide_growth_elsewhere(self):
         t = self.tool
         first = self.line(1, 100, {"~/work": 5, "/opt": 1})
-        last = self.line(3, 90, {"/opt": 3, "volume:VM": 8})
+        last = self.line(3, 90, {"/opt": 2, "volume:VM": 8})
         last["not_readable"] = {"count": 1}
-        last["uncompared"] = {"~/work": -5 * t.GB}
         rows = t._movements([first, last], [])
         self.assertEqual([(r["box"], r["delta"]) for r in rows],
                          [("volume:VM", 8 * t.GB), ("/opt", 2 * t.GB)])
 
     def test_one_small_gap_keeps_the_other_balances(self):
         t = self.tool
-        limits = dict(min_free=0, max_drop=t.GB, max_item_growth=t.GB)
 
         def scan(day, missing, size):
             rows = [dict(rel=f"apps/{i}", kind="apps", id="app-support",
@@ -412,12 +409,7 @@ class History(HomeTestCase):
                         disk=dict(total=10 * t.GB, free=5 * t.GB - size * 40),
                         not_measured=[dict(rel="work", reason="permission")] if missing else [])
 
-        entries, prev = [], None
-        for cur in [scan(1, False, 0), scan(2, True, 5000000), scan(3, False, 5000000)]:
-            entries.append(t.watch_entry(prev, cur, t.diff_scans(prev, cur), limits))
-            prev = cur
-        self.assertEqual(entries[1]["uncompared"], {})
-        self.assertEqual(entries[2]["uncompared"], {})
+        entries = self.history(scan(1, False, 0), scan(2, True, 5000000), scan(3, False, 5000000))
         self.assertEqual(entries[1]["items"], [])
         for window in (entries[:2], entries[1:], entries):
             report = t._why(self.home, window)
@@ -432,9 +424,9 @@ class History(HomeTestCase):
         self.line(1, 100, {key: 40})
         items = [dict(path="~/" + path, box=key, delta=n * t.GB)
                  for path, n in [("a", 48), ("b", 4), ("c", 2), ("d", 1), ("e", -40)]]
-        self.line(2, 85, {key: 55}, items)
+        self.line(2, 85, {key: 15}, items)
         for day in (3, 4, 5):
-            self.line(day, 87 - day, {key: 53 + day},
+            self.line(day, 87 - day, {key: 1},
                       [dict(path="~/a", box=key, delta=t.GB)])
         row = json.loads(self.why("--json"))["took"][0]
         self.assertEqual(row["delta"], 18 * t.GB)
@@ -458,8 +450,8 @@ class History(HomeTestCase):
         key = "catalog:app-support"
         self.line(1, 100)
         self.line(2, 97, items=[dict(path="~/a", delta=3 * t.GB)])
-        self.line(3, 96, {key: 50}, [dict(path="~/a", box=key, delta=t.GB)])
-        self.line(4, 85, {key: 61}, [dict(path="~/a", box=key, delta=2 * t.GB),
+        self.line(3, 96, {key: 1}, [dict(path="~/a", box=key, delta=t.GB)])
+        self.line(4, 85, {key: 11}, [dict(path="~/a", box=key, delta=2 * t.GB),
                                     dict(path="~/b", box=key, delta=9 * t.GB)])
         self.assertEqual(t._weekly_causes(self.home), [dict(path="~/b", box=key, delta=9 * t.GB),
                                                       dict(path="~/a", delta=6 * t.GB)])
@@ -469,7 +461,7 @@ class History(HomeTestCase):
         t.CHANGE_MIN_BYTES = 50000000
         key = "catalog:node-modules"
         self.line(1, 100, {key: 100})
-        self.line(2, 96, {key: 104.02}, [dict(path="~/a/node_modules", box=key, delta=60000000)])
+        self.line(2, 96, {key: 4.02}, [dict(path="~/a/node_modules", box=key, delta=60000000)])
         big, small = t._weekly_causes(self.home)
         self.assertIn("[node-modules]", big["path"])
         self.assertEqual(big["delta"], 4020000000)
@@ -489,7 +481,7 @@ class History(HomeTestCase):
         t = self.tool
         key = "catalog:app-support"
         self.line(1, 1, {key: 15})
-        self.line(2, 10, {key: 6}, [dict(path="~/first", box=key, delta=-10 * t.GB),
+        self.line(2, 10, {key: -9}, [dict(path="~/first", box=key, delta=-10 * t.GB),
                                     dict(path="~/second", box=key, delta=t.GB)])
         row = json.loads(self.why("--json"))["gave_back"][0]
         self.assertEqual(row["items"], [dict(path="~/first", delta=-10 * t.GB)])

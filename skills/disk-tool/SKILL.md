@@ -16,6 +16,11 @@ no `rm`, no Finder, no other cleaners. Everything goes through the tool.
 
 For “why is my disk full again?” or what changed, run `disk-tool why` first.
 It reads the watch and clean logs without scanning. The default is seven days.
+Each `watch` compares with the last `watch`, even after a manual scan. Its record
+in `~/.local/state/disk-tool/watched.json` keeps sizes and what could be read.
+If the same part was readable twice, the tool can report changes there. A change
+inside a blocked folder can show up on the day it was read again. The log cannot
+date files seen for the first time or explain every change in coverage.
 Use `--since 30d` or a date like `--since 2026-01-31` for another period.
 Give free space then and now, what grew most and when, what came back and what
 is unexplained. Clean results are already included. Older entries only cover big
@@ -186,7 +191,7 @@ after they gave the access, say so plainly and show what it printed. A run that 
 read folders the run before could lists them as *not readable this time*, never as shrunk or
 gone.
 
-An alert means free space is below 40 GB, dropped by more than 5 GB since the last scan,
+An alert means free space is below 40 GB, dropped by more than 5 GB since the last watch,
 or one item grew by more than 3 GB. Then `watch` exits with code 3 and shows a macOS
 notification naming the free space and the biggest causes; its last line counts the
 undecided items. An item set to keep still alerts when it grows past the limit. The

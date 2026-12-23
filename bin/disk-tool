@@ -2976,7 +2976,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
             for name, _reason in msg.get("x") or ():
                 part(root, rel + (name,))["unreadable"] = True
             if ".git" not in map(str.lower, rel) and {"objects", "refs"} <= {
-                    row[0] for row in msg.get("e") or () if row[1] == 1}:
+                    row[0].lower() for row in msg.get("e") or () if row[1] == 1}:
                 part(root, rel)["bare"].append(os.path.join(home, *rel))
             subs = {}
             for name, kind, size, newest, link, _markers in msg.get("e") or ():
@@ -3314,7 +3314,7 @@ def _is_repository(folder):
     try:
         st = os.lstat(path)
         if stat.S_ISDIR(st.st_mode):
-            return not {"HEAD", "objects"}.isdisjoint(os.listdir(path))
+            return not {"head", "objects"}.isdisjoint(map(str.lower, os.listdir(path)))
         if not stat.S_ISREG(st.st_mode):
             return None if stat.S_ISLNK(st.st_mode) else False
         if getattr(st, "st_flags", 0) & SF_DATALESS:

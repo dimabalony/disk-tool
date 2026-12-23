@@ -397,7 +397,15 @@ class ChatScratchTest(HomeTestCase):
             if state in ("loose", "worktree"):
                 git(repo, "commit", "-q", "--allow-empty", "-m", "only here")
             os.rename(repo + "/.git", repo + "/.GIT")
+            if state != "worktree":
+                os.rename(repo + "/.git/HEAD", repo + "/.git/head")
+                os.rename(repo + "/.git/objects", repo + "/.git/Objects")
+        bare = os.path.join(self.chat("9" * 32), "work.git")
+        git(self.home, "clone", "-q", "--bare", elsewhere, bare)
+        os.rename(bare + "/objects", bare + "/OBJECTS")
+        os.rename(bare + "/refs", bare + "/Refs")
         remove, left = self.plan()
+        self.assertIn("it holds a bare git repository", left.get("9" * 32, "it goes"))
         self.assertEqual(remove, {folders["pushed"]})
         self.assertIn("not pushed", left[folders["unpushed"]])
         for state in ("loose", "worktree"):

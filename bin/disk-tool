@@ -568,33 +568,52 @@ def days_since(t, now=None):
 
 # ----------------------------------------------------------------------------- scan
 
+def _disk(row):
+    return row.get("on_disk", row["bytes"])
+
+
+def _size_text(row):
+    disk, paper = _disk(row), row["bytes"]
+    text = fmt_bytes(disk)
+    if paper - disk > max(paper * 0.1, 500000000):
+        text += f" ({fmt_bytes(paper)} in Finder, copies share their space)"
+    return text
+
+
+def _add_size(counts, key, size, disk):
+    row = counts.setdefault(key, {"name": key, "bytes": 0, "on_disk": 0})
+    row["bytes"] += size
+    row["on_disk"] += disk
+
+
 class Item:
-    __slots__ = ("rel", "entry", "bytes", "newest", "partial", "unreadable", "children",
+    __slots__ = ("rel", "entry", "bytes", "on_disk", "newest", "partial", "unreadable", "children",
                  "grandchildren", "private_children")
 
     def __init__(self, rel, entry):
         self.rel, self.entry = rel, entry
-        self.bytes, self.newest = 0, 0.0
+        self.bytes, self.on_disk, self.newest = 0, 0, 0.0
         self.partial = self.unreadable = False
         self.children = {}
         self.grandchildren = {} if entry is UNKNOWN else None
         self.private_children = []  # private folders inside: shown as one entry each
 
-    def add(self, rel, size, changed):
+    def add(self, rel, size, changed, disk):
         self.bytes += size
+        self.on_disk += disk
         if changed > self.newest:
             self.newest = changed
         depth = len(self.rel)
         if len(rel) > depth:
             key = rel[depth]
-            self.children[key] = self.children.get(key, 0) + size
+            _add_size(self.children, key, size, disk)
             if self.grandchildren is not None:
                 key = "/".join(rel[depth:depth + 2])
-                self.grandchildren[key] = self.grandchildren.get(key, 0) + size
+                _add_size(self.grandchildren, key, size, disk)
 
-    def add_files(self, folder, size, changed):
+    def add_files(self, folder, size, changed, disk):
         """Plain files the walker summed for one folder."""
-        self.add(folder + ("(files)",), size, changed)
+        self.add(folder + ("(files)",), size, changed, disk)
 
 
 def _refusal(exc):
@@ -787,39 +806,140 @@ class _Out:
             self.flush()
 
 
+# Darwin sys/attr.h. The returned bitmap precedes the optional per-entry error,
+# then name, type, modification and change times, file id and type-specific fields.
+_COMMON = 0x80000000 | 1 | 8 | 0x400 | 0x800 | 0x2000000
+_ERROR = 0x20000000
+_CLONES = 0x100 | 0x1000  # clone id and reference count
+# Without asking for extended security, APFS can silently return attributes even
+# for an entry whose ACL denies readattr. Ignore the ACL itself.
+_SECURITY = 0x400000
+_BULK = struct.pack("=HH5I", 5, 0, _COMMON | _ERROR | _SECURITY, 0, 4, 1 | 4, _CLONES)
+_PRIVATE = struct.pack("=HH5I", 5, 0, 0, 0, 0, 0, 8)
+_libc = ctypes.CDLL(None, use_errno=True)
+_bulk = getattr(_libc, "getattrlistbulk", None)
+_buffer = ctypes.create_string_buffer(256 * 1024)  # one listing at a time per child
+
+
+def _private_size(path):
+    buf = ctypes.create_string_buffer(12)
+    if not _libc.getattrlist(os.fsencode(path), _PRIVATE, buf, 12, 0x21):  # extended, nofollow
+        return struct.unpack_from("=Q", buf, 4)[0]
+
+
+def _share(folder, name, size, refs):
+    if refs <= 1 or not size:
+        return size, size
+    own = 0 if size < 1000000 else _private_size(os.path.join(folder, name))
+    if own is None or own > size:
+        return size, size
+    return own + (size - own) / refs, own
+
+
+def _unpack_entries(buf, count):
+    at = 0
+    for _ in range(count):
+        length, common, _, dirs, files, ext = struct.unpack_from("=6I", buf, at)
+        pos = at + 24
+        at += length
+        error = 0
+        if common & _ERROR:
+            error, = struct.unpack_from("=I", buf, pos)
+            pos += 4
+        if not common & 1:
+            raise OSError(error or errno.ENOTSUP, "missing name")
+        offset, n = struct.unpack_from("=iI", buf, pos)
+        name = os.fsdecode(buf[pos + offset:pos + offset + n - 1])
+        if error:
+            yield name, _refusal(OSError(error, "")), 0, 0, 0, 0, 0, 0, 0, 0
+            continue
+        if common & _COMMON != _COMMON:
+            raise OSError(errno.ENOTSUP, "incomplete attributes")
+        if common & _SECURITY:
+            kind, m, mn, c, cn, ino = struct.unpack_from("=I4q8xQ", buf, pos + 8)
+            pos += 8
+        else:
+            kind, m, mn, c, cn, ino = struct.unpack_from("=I4qQ", buf, pos + 8)
+        pos += 52
+        if kind == 2 and dirs & 4:
+            mount, = struct.unpack_from("=I", buf, pos)
+            kind, links, size = (2 if mount & 1 else 1), 0, 0
+            pos += 4
+        elif kind != 2 and files & 5 == 5:
+            links, size = struct.unpack_from("=IQ", buf, pos)
+            kind = 0
+            pos += 12
+        else:
+            raise OSError(errno.ENOTSUP, "missing mount or file attributes")
+        clone, refs = struct.unpack_from("=QI", buf, pos) if ext == _CLONES else (0, 0)
+        yield name, None, kind, size, m + mn / 1e9, c + cn / 1e9, links, ino, clone, refs
+
+
+def _bulk_entries(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        while True:
+            count = _bulk(fd, _BULK, _buffer, ctypes.c_size_t(len(_buffer)), ctypes.c_uint64(32))
+            if count < 0:
+                raise OSError(ctypes.get_errno(), "getattrlistbulk")
+            if not count:
+                return
+            yield from _unpack_entries(_buffer, count)
+    finally:
+        os.close(fd)
+
+
+def _stat_entries(path, dev):
+    with os.scandir(path) as it:
+        for de in it:
+            try:
+                st = de.stat(follow_symlinks=False)
+            except OSError as exc:
+                yield de.name, _refusal(exc), 0, 0, 0, 0, 0, 0, 0, 0
+                continue
+            kind = (1 if st.st_dev == dev else 2) if stat.S_ISDIR(st.st_mode) else 0
+            yield (de.name, None, kind, st.st_blocks * 512, st.st_mtime, st.st_ctime,
+                   0 if kind else st.st_nlink, st.st_ino, 0, 0)
+
+
+def _entries(path, dev):
+    if _bulk:
+        try:
+            # A refusal partway through must not count the first batch twice.
+            return list(_bulk_entries(path))
+        except OSError:
+            pass
+    return _stat_entries(path, dev)
+
+
 def _private_total(path, dev, out, hang):
-    """Total allocated size under a private folder, and how many folders in it could not
-    be read. Nothing about what is inside leaves this function."""
-    total, unread, seen, stack, count = 0, 0, set(), [path], 0
+    """Only totals leave this function."""
+    total, disk, unread, seen, stack, count = 0, 0, 0, set(), [path], 0
     while stack:
         p, hidden = stack.pop(), False
         if hang and os.path.basename(p) in hang:
             while True:
                 time.sleep(3600)
         try:
-            with os.scandir(p) as it:
-                for de in it:
-                    count += 1
-                    if count % 1000 == 0:
-                        out.send({"h": 1})
-                    try:
-                        st = de.stat(follow_symlinks=False)
-                    except OSError as exc:
-                        hidden = hidden or _refusal(exc) != "gone"
+            for name, error, kind, size, _, _, links, ino, _, refs in _entries(p, dev):
+                count += 1
+                if count % 1000 == 0:
+                    out.send({"h": 1})
+                if error or kind == 2:
+                    hidden = hidden or bool(error and error != "gone")
+                    continue
+                if kind == 1:
+                    stack.append(os.path.join(p, name))
+                elif links > 1:
+                    if ino in seen:
                         continue
-                    if stat.S_ISDIR(st.st_mode):
-                        if st.st_dev != dev:
-                            continue
-                        stack.append(de.path)
-                    elif st.st_nlink > 1:
-                        if (st.st_dev, st.st_ino) in seen:
-                            continue
-                        seen.add((st.st_dev, st.st_ino))
-                    total += st.st_blocks * 512
+                    seen.add(ino)
+                total += size
+                disk += _share(p, name, size, refs)[0]
         except OSError:
             hidden = True
         unread += hidden
-    return total, unread
+    return total, unread, disk
 
 
 def walker_main(base):
@@ -843,8 +963,8 @@ def walker_main(base):
                 out.send({"o": rel})  # if open() blocks now, the parent knows where
                 if private and _any_capitals(rel) in private:
                     # one message with the total: no names, no folders
-                    total, unread = _private_total(os.path.join(base, *rel), dev, out, hang)
-                    out.send({"d": rel, "p": [total, unread]})
+                    total, unread, disk = _private_total(os.path.join(base, *rel), dev, out, hang)
+                    out.send({"d": rel, "p": [total, unread, disk]})
                     continue
                 if rel and rel[-1] in hang:
                     while True:
@@ -867,47 +987,50 @@ def walker_main(base):
                     if kind != "dir":
                         out.send(msg)
                         continue
-                rows, subdirs, files = [], [], [0, 0.0, 0]
+                rows, subdirs, files = [], [], [0, 0.0, 0, 0]
                 try:
-                    with os.scandir(path) as it:
-                        for count, de in enumerate(it, 1):
-                            if count % 1000 == 0:
-                                out.send({"h": 1})
+                    for count, entry in enumerate(_entries(path, dev), 1):
+                        if count % 1000 == 0:
+                            out.send({"h": 1})
+                        name, error, kind, size, mtime, ctime, links, ino, clone, refs = entry
+                        if error:
+                            if error != "gone":
+                                msg.setdefault("x", []).append([name, error])
+                            continue
+                        newest = mtime if written else max(mtime, ctime)
+                        disk, own = _share(path, name, size, refs)
+                        if match and name in (".git", VERSION_CATALOG):
+                            file = os.path.join(path, name)
                             try:
-                                st = de.stat(follow_symlinks=False)
+                                st = os.lstat(file)
                             except OSError as exc:
-                                if _refusal(exc) != "gone":  # listed, but nothing is known
-                                    msg.setdefault("x", []).append([de.name, _refusal(exc)])
+                                msg.setdefault("x", []).append([name, _refusal(exc)])
                                 continue
-                            size = st.st_blocks * 512
-                            newest = (st.st_mtime if written or st.st_mtime > st.st_ctime
-                                      else st.st_ctime)
-                            if match and de.name == ".git":
+                            if name == ".git":
                                 msg["g"] = 1
-                                if stat.S_ISREG(st.st_mode) and _is_worktree_link(de.path, st):
+                                if stat.S_ISREG(st.st_mode) and _is_worktree_link(file, st):
                                     msg["wt"] = 1
-                            if (match and de.name == VERSION_CATALOG and rel
-                                    and rel[-1] == "gradle" and rel[0] not in NO_READ_TOP):
-                                msg["kv"] = _read_version_catalog(de.path, st)  # None: unread
-                            if stat.S_ISDIR(st.st_mode):
-                                kind = 1 if st.st_dev == dev else 2  # 2: another disk
-                                markers = 0
-                                if kind == 1 and de.name in _CONTAINS:
-                                    markers = [m for m in _CONTAINS[de.name]
-                                               if os.path.lexists(os.path.join(de.path, m))]
-                                rows.append([de.name, kind, size, newest, 0, markers])
-                                if kind == 1:
-                                    subdirs.append(rel + (de.name,))
-                            elif (st.st_nlink > 1 or len(rel) < 3 or de.name in _MARKER_FILES
-                                  or de.name.lower() in (".git", "objects", "refs")
-                                  or (match and match_path(rel + (de.name,)))):
-                                link = [st.st_dev, st.st_ino] if st.st_nlink > 1 else 0
-                                rows.append([de.name, 0, size, newest, link, 0])
-                            else:
-                                files[0] += size
-                                files[2] += 1
-                                if newest > files[1]:
-                                    files[1] = newest
+                            elif rel and rel[-1] == "gradle" and rel[0] not in NO_READ_TOP:
+                                msg["kv"] = _read_version_catalog(file, st)
+                        if kind:
+                            markers = 0
+                            if kind == 1 and name in _CONTAINS:
+                                markers = [m for m in _CONTAINS[name]
+                                           if os.path.lexists(os.path.join(path, name, m))]
+                            rows.append([name, kind, size, newest, 0, markers, disk])
+                            if kind == 1:
+                                subdirs.append(rel + (name,))
+                        elif (links > 1 or len(rel) < 3 or name in _MARKER_FILES
+                              or name.lower() in (".git", "objects", "refs")
+                              or (match and match_path(rel + (name,)))):
+                            link = [dev, ino] if links > 1 else 0
+                            rows.append([name, 0, size, newest, link, 0, disk])
+                        else:
+                            files[0] += size
+                            files[2] += 1
+                            files[3] += disk
+                            if newest > files[1]:
+                                files[1] = newest
                 except OSError as exc:
                     msg["err"] = _refusal(exc)
                     out.send(msg)
@@ -1206,10 +1329,11 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
             return {}
         if "p" in msg:  # a private folder: its total, nothing else
             unseen(chain)
-            total, unread = msg["p"]
+            total, unread, disk = msg["p"]
             owner.bytes += total
+            owner.on_disk += disk
             owner.partial = owner.partial or unread > 0
-            stats["bytes"] += total
+            stats["bytes"] += disk
             return {}
         rows, names, subs = msg["e"], None, {}
         if "kv" in msg:
@@ -1221,7 +1345,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
             owner = items[rel] = Item(rel, WORKTREE)  # takes what is inside from the owner
         in_output = owner is not None and owner.entry.id in _PROJECT_IDS
         own, every, is_project, hidden = 0.0, 0.0, bool(msg.get("g")), False
-        for name, kind, size, newest, link, markers in rows:
+        for name, kind, size, newest, link, markers, disk in rows:
             crel = rel + (name,)
             if kind == 2:
                 not_measured.append({"rel": "/".join(crel), "reason": "other-disk"})
@@ -1234,7 +1358,8 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
                 item = items[crel] = Item(crel, PRIVATE)
                 (owner if owner is not None else anchor(crel[0])).private_children.append(item)
                 item.bytes += size
-                stats["bytes"] += size
+                item.on_disk += disk
+                stats["bytes"] += disk
                 subs[name] = item
                 continue
             child_owner = owner
@@ -1253,18 +1378,18 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
             if link:
                 key = tuple(link)
                 if key in seen:
-                    size = 0
+                    size = disk = 0
                 else:
                     seen.add(key)
             target = child_owner if child_owner is not None else anchor(crel[0])
-            target.add(crel, size, newest)
-            stats["bytes"] += size
+            target.add(crel, size, newest, disk)
+            stats["bytes"] += disk
             if kind == 1:
                 subs[name] = child_owner
         if "f" in msg:  # plain files summed by the child
-            size, newest, _count = msg["f"]
-            (owner if owner is not None else anchor(rel[0])).add_files(rel, size, newest)
-            stats["bytes"] += size
+            size, newest, _count, disk = msg["f"]
+            (owner if owner is not None else anchor(rel[0])).add_files(rel, size, newest, disk)
+            stats["bytes"] += disk
             every = max(every, newest)
             if not in_output:
                 own = max(own, newest)
@@ -1346,7 +1471,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
     all_items = list(items.values()) + list(unknown.values())
     records = [_record(it, home, started, nested.get(it.rel[0]) if it.entry is UNKNOWN else None)
                for it in all_items if not it.unreadable]
-    records.sort(key=lambda r: -r["bytes"])
+    records.sort(key=lambda r: -_disk(r))
     reasons = []
     if cut:
         reasons.append(f"stopped {cut_why}; sizes are at least what is shown")
@@ -1357,7 +1482,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
         if skipped:
             text += f" and {skipped} more next to them were skipped"
         reasons.append(text + "; listed as not measured")
-    measured = sum(r["bytes"] for r in records)
+    measured = sum(_disk(r) for r in records)
     outside = {"scanned": False}
     if root:
         left = time_limit - (time.monotonic() - t0)
@@ -1376,12 +1501,12 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
         "timed_out": bool(cut),  # stopped early; incomplete_reason says why
         "incomplete_reason": "; ".join(reasons) or None,
         "disk": disk_numbers(home, measured, missing,
-                             outside["bytes"] if outside["scanned"] else None),
+                             outside["on_disk"] if outside["scanned"] else None),
         "measured_bytes": measured,
         "outside": outside,
         "not_reached": not_reached,
         "private": sorted(map("/".join, private_as.values())),
-        "kinds": {k: sum(r["bytes"] for r in records if r["kind"] == k) for k in KINDS},
+        "kinds": {k: sum(_disk(r) for r in records if r["kind"] == k) for k in KINDS},
         "not_measured": sorted(not_measured, key=lambda r: r["rel"]),
         "kotlin_pins": sorted(pins, key=lambda r: (r["version"], r["project"])),
         "kotlin_catalogs": sorted(catalogs, key=lambda r: r["project"]),
@@ -1433,7 +1558,7 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
         rel = tuple(rel_text.split("/"))
         path = os.path.join(root, *rel)
         if os.path.isdir(path) and not os.path.islink(path):
-            found[rel] = {"path": "/" + rel_text, "description": description, "bytes": 0,
+            found[rel] = {"path": "/" + rel_text, "description": description, "bytes": 0, "on_disk": 0,
                           "partial": False, "not_measured": 0, "children": {}}
     seen = set()
 
@@ -1441,6 +1566,7 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
         m = found[loc]
         if "self" in msg:
             m["bytes"] += msg["self"][1]
+            m["on_disk"] += msg["self"][1]
         if "err" in msg:
             if msg["err"] != "gone":
                 m["not_measured"] += 1
@@ -1450,22 +1576,25 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
             m["not_measured"] += 1
             m["partial"] = True
         subs, depth = {}, len(loc)
-        for name, kind, size, _newest, link, _ in msg.get("e") or ():
+        for name, kind, size, _newest, link, _, disk in msg.get("e") or ():
             if kind == 2:
                 continue
             if link:
                 key = tuple(link)
-                size = 0 if key in seen else size
+                if key in seen:
+                    size = disk = 0
                 seen.add(key)
             m["bytes"] += size
+            m["on_disk"] += disk
             key = (rel + (name,))[depth]
-            m["children"][key] = m["children"].get(key, 0) + size
+            _add_size(m["children"], key, size, disk)
             if kind == 1:
                 subs[name] = loc
         if "f" in msg:
             m["bytes"] += msg["f"][0]
+            m["on_disk"] += msg["f"][3]
             key = rel[depth] if len(rel) > depth else "(files)"
-            m["children"][key] = m["children"].get(key, 0) + msg["f"][0]
+            _add_size(m["children"], key, msg["f"][0], msg["f"][3])
         return subs
 
     def on_no_answer(rel, loc, why, waited):
@@ -1497,15 +1626,15 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
     except OSError:
         pass
     locations = []
-    for m in sorted(found.values(), key=lambda m: -m["bytes"]):
-        top = sorted(m.pop("children").items(), key=lambda kv: -kv[1])[:3]
-        m["biggest_inside"] = [{"name": k, "bytes": v} for k, v in top if v > 0]
+    for m in sorted(found.values(), key=lambda m: -_disk(m)):
+        m["biggest_inside"] = _biggest(m.pop("children"), 3)
         locations.append(m)
     return {
         "scanned": True,
         "complete": not cut,
         "seconds": round(time.monotonic() - t0, 1),
         "bytes": sum(m["bytes"] for m in locations),
+        "on_disk": sum(m["on_disk"] for m in locations),
         "locations": locations,
         "other_accounts": accounts,
         "local_snapshots": _snapshot_count(root),
@@ -1519,32 +1648,40 @@ def _record(it, home, now, nested=None):
     nested = nested or []
     by_kind, names = {}, {}
     for n in nested:
-        by_kind[n.entry.kind] = by_kind.get(n.entry.kind, 0) + n.bytes
-        names[n.rel[-1]] = names.get(n.rel[-1], 0) + n.bytes
+        by_kind[n.entry.kind] = by_kind.get(n.entry.kind, 0) + n.on_disk
+        names[n.rel[-1]] = names.get(n.rel[-1], 0) + n.on_disk
     elsewhere = sum(by_kind.values())
-    rec["whole_folder_bytes"] = it.bytes + elsewhere
+    paper = sum(n.bytes for n in nested)
+    rec["whole_folder_bytes"] = it.bytes + paper
+    rec["whole_folder_on_disk"] = it.on_disk + elsewhere
     rec["counted_elsewhere"] = {
-        "bytes": elsewhere,
+        "bytes": paper, "on_disk": elsewhere,
         "by_kind": dict(sorted(by_kind.items(), key=lambda kv: -kv[1])),
         "names": [k for k, v in sorted(names.items(), key=lambda kv: -kv[1])[:3] if v > 0],
     }
-    if rec["whole_folder_bytes"] >= BIG_UNKNOWN_BYTES:
+    if rec["whole_folder_on_disk"] >= BIG_UNKNOWN_BYTES:
         rec["biggest_inside"] = _inside_entries(it, it.grandchildren, 5)
     return rec
 
 
+def _biggest(counts, top):
+    return sorted((r for r in counts.values() if _disk(r)), key=lambda r: -_disk(r))[:top]
+
+
 def _inside_entries(it, counts, top):
-    """The biggest entries of a breakdown, with private folders as one entry each."""
-    rows = [{"name": k, "bytes": v} for k, v in counts.items() if v > 0]
-    rows += [{"name": "/".join(p.rel[len(it.rel):]), "bytes": p.bytes, "private": True}
-             for p in it.private_children]
-    return sorted(rows, key=lambda r: -r["bytes"])[:top]
+    for p in it.private_children:
+        key = "/".join(p.rel[len(it.rel):])
+        row = {"name": key, "bytes": p.bytes, "private": True}
+        if p.on_disk != p.bytes:
+            row["on_disk"] = p.on_disk
+        counts[key] = row
+    return _biggest(counts, top)
 
 
 def _base_record(it, home, now):
     if it.entry is PRIVATE:
         return {"rel": "/".join(it.rel), "path": os.path.join(home, *it.rel), "id": "private",
-                "kind": "private", "bytes": it.bytes, "last_changed": None,
+                "kind": "private", "bytes": it.bytes, "on_disk": it.on_disk, "last_changed": None,
                 "last_changed_epoch": None, "days_unchanged": None,
                 "description": PRIVATE.description, "comes_back": RETURNS["no"],
                 "protected": True, "partial": it.partial, "biggest_inside": []}
@@ -1553,7 +1690,7 @@ def _base_record(it, home, now):
         "path": os.path.join(home, *it.rel),
         "id": it.entry.id,
         "kind": it.entry.kind,
-        "bytes": it.bytes,
+        "bytes": it.bytes, "on_disk": it.on_disk,
         "last_changed": iso(it.newest) if it.newest else None,
         "last_changed_epoch": it.newest,
         "days_unchanged": days_since(it.newest, now) if it.newest else None,
@@ -1634,12 +1771,18 @@ def diff_scans(prev, cur):
         return found or ({"?"} if rec.get("partial") else set())
 
     new, grown, shrunk, newly, unread = [], [], [], [], []
-    kinds = {k: cur["kinds"][k] - prev.get("kinds", {}).get(k, 0) for k in KINDS}
+    kinds = collections.Counter(dict.fromkeys(KINDS, 0))
     for rel, r in after.items():
         old = before.get(rel)
         row = {"rel": rel, "kind": r["kind"], "description": r["description"],
-               "bytes": r["bytes"], "before": old["bytes"] if old else 0}
-        row["change"] = row["bytes"] - row["before"]
+               "bytes": r["bytes"], "on_disk": _disk(r)}
+        # Never compare a pre-upgrade paper size with a share.
+        key = "on_disk" if "on_disk" in r and (not old or "on_disk" in old) else "bytes"
+        row["before"] = old[key] if old else 0
+        row["change"] = r[key] - row["before"]
+        kinds[r["kind"]] += r[key]
+        if old:
+            kinds[old["kind"]] -= old[key]
         gained = lost = False
         if old is not None:
             m_before, m_now = marks(owned_before, old), marks(owned_now, r)
@@ -1657,7 +1800,7 @@ def diff_scans(prev, cur):
             kinds[r["kind"]] = kinds.get(r["kind"], 0) - row["change"]
             unread.append(row)
         elif old is None:
-            if r["bytes"] >= CHANGE_MIN_BYTES:
+            if _disk(r) >= CHANGE_MIN_BYTES:
                 new.append(row)
         elif row["change"] >= CHANGE_MIN_BYTES:
             grown.append(row)
@@ -1667,14 +1810,15 @@ def diff_scans(prev, cur):
         if rel in after:
             continue
         row = {"rel": rel, "kind": r["kind"], "description": r["description"],
-               "bytes": 0, "before": r["bytes"], "change": -r["bytes"]}
+               "bytes": 0, "on_disk": 0, "before": _disk(r), "change": -_disk(r)}
+        kinds[r["kind"]] -= _disk(r)
         # Not read this time (it, a folder around it, or one inside it): not gone.
         if covered_now(rel) or any(g.startswith(rel + "/") for g, _ in gaps_now):
-            if r["bytes"] > 0:
+            if _disk(r) > 0:
                 row["this_time"] = "not measured"
-                kinds[r["kind"]] = kinds.get(r["kind"], 0) + r["bytes"]
+                kinds[r["kind"]] = kinds.get(r["kind"], 0) + _disk(r)
                 unread.append(row)
-        elif r["bytes"] >= CHANGE_MIN_BYTES:
+        elif _disk(r) >= CHANGE_MIN_BYTES:
             row["gone"] = True
             shrunk.append(row)
     unread.sort(key=lambda r: r["change"])
@@ -1691,7 +1835,7 @@ def diff_scans(prev, cur):
         not_readable=[r for r in unread if -r["change"] >= CHANGE_MIN_BYTES],
         not_readable_total={"count": len(unread),
                             "bytes_before": sum(r["before"] for r in unread),
-                            "bytes_now": sum(r["bytes"] for r in unread)},
+                            "bytes_now": sum(_disk(r) for r in unread)},
     )
     return out
 
@@ -1756,7 +1900,7 @@ def scan_view(result, changes, top):
         kinds[kind] = {
             "label": label,
             "bytes": result["kinds"][kind],
-            "items": [_public(r) for r in rows if r["bytes"] >= LIST_MIN_BYTES][:top],
+            "items": [_public(r) for r in rows if _disk(r) >= LIST_MIN_BYTES][:top],
             "items_total": len(rows),
         }
     blocked = result["not_measured"]
@@ -1796,26 +1940,26 @@ def render_scan(result, changes):
     out.extend(render_disk(result["disk"]))
     for kind, label in KINDS.items():
         rows = [r for r in result["items"]
-                if r["kind"] == kind and r["bytes"] >= LIST_MIN_BYTES]
+                if r["kind"] == kind and _disk(r) >= LIST_MIN_BYTES]
         out.append("")
         out.append(f"{label}: {fmt_bytes(result['kinds'][kind])}")
         for r in rows[:TEXT_TOP]:
-            size = ("at least " if r["partial"] else "") + fmt_bytes(r["bytes"])
+            size = ("at least " if r["partial"] else "") + _size_text(r)
             out.append(f"  {size:>10}  {disp(r['rel'])}  {r['description']}")
             pad = f"  {'':>10}  "
             elsewhere = r.get("counted_elsewhere") or {}
-            if elsewhere.get("bytes", 0) >= max(LIST_MIN_BYTES, 1):
+            if elsewhere and _disk(elsewhere) >= max(LIST_MIN_BYTES, 1):
                 kinds = ", ".join(f"{k} {fmt_bytes(v)}" for k, v in elsewhere["by_kind"].items())
-                out.append(f"{pad}the whole folder is {fmt_bytes(r['whole_folder_bytes'])}; "
-                           f"{fmt_bytes(elsewhere['bytes'])} of it is counted above "
+                out.append(f"{pad}the whole folder is {fmt_bytes(r['whole_folder_on_disk'])}; "
+                           f"{fmt_bytes(_disk(elsewhere))} of it is counted above "
                            f"({kinds}: {', '.join(elsewhere['names'])})")
             shown = [c for c in r["biggest_inside"]  # "counted above" names private ones
-                     if not (elsewhere.get("bytes") and c.get("private"))]
+                     if not (elsewhere.get("on_disk") and c.get("private"))]
             if kind in ("user", "unknown") and shown:
-                inside = ", ".join(f"{c['name']} {fmt_bytes(c['bytes'])}"
+                inside = ", ".join(f"{c['name']} {fmt_bytes(_disk(c))}"
                                    + (" (private)" if c.get("private") else "")
                                    for c in shown)
-                label = "the rest is mostly in" if elsewhere.get("bytes") else "biggest inside"
+                label = "the rest is mostly in" if elsewhere.get("on_disk") else "biggest inside"
                 out.append(f"{pad}{label}: {inside}")
         if len(rows) > TEXT_TOP:
             out.append(f"  ... and {len(rows) - TEXT_TOP} more")
@@ -1854,14 +1998,14 @@ def render_outside(o):
         head += f", stopped after {_duration(o['seconds'])}: sizes are at least these"
     out = ["", head + ":"]
     for m in o["locations"]:
-        if m["bytes"] < LIST_MIN_BYTES and not m["not_measured"]:
+        if _disk(m) < LIST_MIN_BYTES and not m["not_measured"]:
             continue
-        size = ("at least " if m["partial"] else "") + fmt_bytes(m["bytes"])
+        size = ("at least " if m["partial"] else "") + _size_text(m)
         out.append(f"  {size:>10}  {m['path']}  {m['description']}")
         extra = []
         if m["biggest_inside"]:
             extra.append("biggest inside: " + ", ".join(
-                f"{c['name']} {fmt_bytes(c['bytes'])}" for c in m["biggest_inside"]))
+                f"{c['name']} {fmt_bytes(_disk(c))}" for c in m["biggest_inside"]))
         if m["not_measured"]:
             extra.append(f"{m['not_measured']} folder{'s' if m['not_measured'] != 1 else ''} "
                          "your account may not read")
@@ -1910,7 +2054,7 @@ def render_changes(ch):
     for key, label in (("new", "new"), ("grown", "grew"), ("shrunk", "shrank")):
         for r in ch[key][:TEXT_TOP]:
             lines.append(f"  {label:<6} {fmt_bytes(r['change'], sign=True):>10}  {disp(r['rel'])}"
-                         f"  ({r['kind']}, now {fmt_bytes(r['bytes'])})")
+                         f"  ({r['kind']}, now {fmt_bytes(_disk(r))})")
     if not (ch["new"] or ch["grown"] or ch["shrunk"]):
         lines.append(f"  Nothing changed by more than {fmt_bytes(CHANGE_MIN_BYTES)}.")
     newly = ch.get("newly_measured") or []
@@ -1919,7 +2063,7 @@ def render_changes(ch):
         for r in newly[:TEXT_TOP]:
             last = ("not measured" if r["last_time"] == "not measured"
                     else f"only partly measured, at least {fmt_bytes(r['before'])}")
-            lines.append(f"    {fmt_bytes(r['bytes']):>10}  {disp(r['rel'])}"
+            lines.append(f"    {fmt_bytes(_disk(r)):>10}  {disp(r['rel'])}"
                          f"  ({r['kind']}; last time {last})")
         if len(newly) > TEXT_TOP:
             lines.append(f"    ... and {len(newly) - TEXT_TOP} more")
@@ -1929,7 +2073,7 @@ def render_changes(ch):
         rows = ch.get("not_readable") or []
         for r in rows[:TEXT_TOP]:
             now = ("not read at all" if r["this_time"] == "not measured"
-                   else f"only partly read, at least {fmt_bytes(r['bytes'])}")
+                   else f"only partly read, at least {fmt_bytes(_disk(r))}")
             lines.append(f"    {fmt_bytes(r['before']):>10}  {disp(r['rel'])}"
                          f"  ({r['kind']}; size last time; this time {now})")
         if len(rows) > TEXT_TOP:
@@ -2012,7 +2156,8 @@ def _log_rows(changes, private):
                 continue
             what = "gone" if r.get("gone") else key
             rows.append({"change": CHANGE_WORDS[what], "path": disp(r["rel"]),
-                         "kind": r["kind"], "delta": r["change"], "bytes": r["bytes"]})
+                         "kind": r["kind"], "delta": r["change"], "bytes": r["bytes"],
+                         "on_disk": _disk(r)})
     rows.sort(key=lambda r: -abs(r["delta"]))
     return rows
 
@@ -2044,7 +2189,7 @@ def watch_entry(prev, cur, changes, limits, unread_earlier=None):
     total = changes.get("not_readable_total") or {"count": 0, "bytes_before": 0, "bytes_now": 0}
     private = cur.get("private", [])
     unread = [{"path": disp(r["rel"]), "kind": r["kind"], "before": r["before"],
-               "bytes": r["bytes"]}
+               "bytes": r["bytes"], "on_disk": _disk(r)}
               for r in changes.get("not_readable") or []
               if _inside(r["rel"], private) in (None, r["rel"])]
     blocks_now, blocks_before = _privacy_blocks(cur), _privacy_blocks(prev)
@@ -2166,7 +2311,7 @@ def render_alert(e, log_path, undecided=None):
         out.append("Biggest causes:")
         for r in causes:
             out.append(f"  {fmt_bytes(r['delta'], sign=True):>10}  {r['path']}"
-                       f"  ({r['kind']}, {r['change']}, now {fmt_bytes(r['bytes'])})")
+                       f"  ({r['kind']}, {r['change']}, now {fmt_bytes(_disk(r))})")
     elif e.get("baseline"):
         out.append("First run: the next run shows what changed.")
     elif e.get("compared"):
@@ -2250,7 +2395,7 @@ def render_log(entries, n):
             out.append(f"    not compared item by item: {e['note']}")
         for r in e.get("items", []):
             out.append(f"    {r['change']:<6} {fmt_bytes(r['delta'], sign=True):>10}  "
-                       f"{r['path']}  ({r['kind']}, now {fmt_bytes(r['bytes'])})")
+                       f"{r['path']}  ({r['kind']}, now {fmt_bytes(_disk(r))})")
         more = e.get("items_total", 0) - len(e.get("items", []))
         if more > 0:
             out.append(f"    ... and {more} smaller change{'s' if more != 1 else ''}")
@@ -2574,6 +2719,19 @@ def load_first_seen(home):
     return data
 
 
+def _remember_size(entry, prefix, row):
+    entry[prefix + "_bytes"] = row["bytes"]
+    if "on_disk" in row:
+        entry[prefix + "_on_disk"] = row["on_disk"]
+    else:
+        entry.pop(prefix + "_on_disk", None)
+
+
+def _growth(row, entry, prefix):
+    key = "on_disk" if "on_disk" in row and prefix + "_on_disk" in entry else "bytes"
+    return row[key] - entry[prefix + "_" + key]
+
+
 def _seed_full(items, scans):
     """Entries saved by an older version have no full_epoch/full_bytes: take them from
     the newest of `scans` that read the item fully, so a scan that reads it only partly
@@ -2585,7 +2743,8 @@ def _seed_full(items, scans):
         for r in scan.get("items", []):
             e = items.get(r["rel"])
             if e is not None and "full_epoch" not in e and not r.get("partial"):
-                e["full_epoch"], e["full_bytes"] = t, r["bytes"]
+                e["full_epoch"] = t
+                _remember_size(e, "full", r)
 
 
 def update_first_seen(home, prev, result, earlier=None):
@@ -2605,8 +2764,8 @@ def update_first_seen(home, prev, result, earlier=None):
             t = prev["scanned_at_epoch"]
             for r in prev.get("items", []):
                 if not hidden(r["rel"]):
-                    data["items"][r["rel"]] = {"first_seen_epoch": t, "first_bytes": r["bytes"],
-                                               "last_seen_epoch": t}
+                    e = data["items"][r["rel"]] = {"first_seen_epoch": t, "last_seen_epoch": t}
+                    _remember_size(e, "first", r)
     now = result["scanned_at_epoch"]
     items = data["items"]
     _seed_full(items, [s for s in (prev, earlier)
@@ -2614,12 +2773,13 @@ def update_first_seen(home, prev, result, earlier=None):
     for r in result["items"]:
         e = items.get(r["rel"])
         if e is None:
-            e = items[r["rel"]] = {"first_seen_epoch": now, "first_bytes": r["bytes"],
-                                   "last_seen_epoch": now}
+            e = items[r["rel"]] = {"first_seen_epoch": now, "last_seen_epoch": now}
+            _remember_size(e, "first", r)
         else:
             e["last_seen_epoch"] = now
         if not r.get("partial"):  # the last time a scan read all of it, and its size then
-            e["full_epoch"], e["full_bytes"] = now, r["bytes"]
+            e["full_epoch"] = now
+            _remember_size(e, "full", r)
     unread = _unread_now(result)
     # An item this scan could not read is not gone: keep its entry (and its first-seen
     # date) however long it stays unreadable.
@@ -2662,12 +2822,12 @@ def unread_since_earlier(home, scan):
         if r is None:
             if e.get("last_seen_epoch", now) >= now or not unread(rel):
                 continue
-            size = e.get("full_bytes", e.get("first_bytes", 0))
+            size = e.get("full_on_disk", e.get("full_bytes", e.get("first_on_disk", e.get("first_bytes", 0))))
         else:
             if not r.get("partial") or e.get("full_epoch", now) >= now:
                 continue
-            size = e["full_bytes"]
-            if size - r["bytes"] < LIST_MIN_BYTES:  # what it could read is about all of it
+            size = e.get("full_on_disk", e["full_bytes"])
+            if -_growth(r, e, "full") < LIST_MIN_BYTES:  # what it could read is about all of it
                 continue
         if size >= LIST_MIN_BYTES:
             count += 1
@@ -2682,7 +2842,7 @@ def undecided_items(home, scan, policy):
     seen = (load_first_seen(home) or {}).get("items", {})
     rows = []
     for r in scan["items"]:
-        if _inside(r["rel"], private) not in (None, r["rel"]) or r["bytes"] < LIST_MIN_BYTES:
+        if _inside(r["rel"], private) not in (None, r["rel"]) or _disk(r) < LIST_MIN_BYTES:
             continue
         entry = PRIVATE if r["kind"] == "private" else ENTRIES.get(r["id"], UNKNOWN)
         if rule_for(policy, entry, r["rel"])["action"] != "ask":
@@ -2691,12 +2851,13 @@ def undecided_items(home, scan, policy):
         row = {"path": disp(r["rel"]), "kind": r["kind"], "bytes": r["bytes"],
                "first_seen": iso(first["first_seen_epoch"]) if first else None,
                "first_seen_epoch": first["first_seen_epoch"] if first else None,
-               "grown_since_first_seen": r["bytes"] - first["first_bytes"] if first else None}
+               "on_disk": _disk(r),
+               "grown_since_first_seen": _growth(r, first, "first") if first else None}
         if entry is not PRIVATE:
             row["id"] = entry.id
             row["description"] = r["description"]
         rows.append(row)
-    rows.sort(key=lambda row: -row["bytes"])
+    rows.sort(key=lambda row: -_disk(row))
     return rows
 
 
@@ -2708,7 +2869,7 @@ def undecided_summary(home, scan):
     except PolicyError as exc:
         return f"Undecided items not counted: {exc}."
     n = len(rows)
-    return (f"{n} undecided item{'s' if n != 1 else ''}, {fmt_bytes(sum(r['bytes'] for r in rows))}"
+    return (f"{n} undecided item{'s' if n != 1 else ''}, {fmt_bytes(sum(_disk(r) for r in rows))}"
             f" in total: `{NAME} undecided` lists them biggest first.")
 
 
@@ -2736,7 +2897,7 @@ def cmd_undecided(args, home):
         rows = [r for r in rows if r["first_seen_epoch"] is not None
                 and r["first_seen_epoch"] >= args.since]
     started = (load_first_seen(home) or {}).get("started_epoch")
-    total = sum(r["bytes"] for r in rows)
+    total = sum(_disk(r) for r in rows)
     unread = unread_since_earlier(home, scan)
     if args.json:
         print(json.dumps({
@@ -2777,10 +2938,10 @@ def cmd_undecided(args, home):
             dates = f", first seen {when(r['first_seen_epoch'])[:10]}"
             if r["grown_since_first_seen"]:
                 dates += f", {fmt_bytes(r['grown_since_first_seen'], sign=True)} since"
-        print(f"  {fmt_bytes(r['bytes']):>10}  {r['path']}  ({what}{dates})")
+        print(f"  {fmt_bytes(_disk(r)):>10}  {r['path']}  ({what}{dates})")
     if n > UNDECIDED_TEXT_TOP:
         rest = rows[UNDECIDED_TEXT_TOP:]
-        print(f"  ... and {len(rest)} more ({fmt_bytes(sum(r['bytes'] for r in rest))})")
+        print(f"  ... and {len(rest)} more ({fmt_bytes(sum(_disk(r) for r in rest))})")
     if note:
         print(note)
     print(f"Decide one: `{NAME} policy set <path> keep` (or ask, or clean --older-than-days N "
@@ -2983,7 +3144,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                     for n, name in enumerate(rel)):
                 part(root, rel)["bare"].append(os.path.join(home, *rel))
             subs = {}
-            for name, kind, size, newest, link, _markers in msg.get("e") or ():
+            for name, kind, size, newest, link, _markers, disk in msg.get("e") or ():
                 crel = rel + (name,)
                 p = part(root, crel, kind != 0)
                 if name.lower() == ".git":  # git finds .GIT too where the disk does
@@ -3490,7 +3651,7 @@ def project_activity(home, rel, time_limit, stall_limit, private):
             state["ok"] = False
         rows = msg.get("e") or ()
         names, subs = {row[0] for row in rows}, {}
-        for name, kind, _size, newest, _link, markers in rows:
+        for name, kind, _size, newest, _link, markers, disk in rows:
             if not_activity(r + (name,), names, kind, markers):
                 continue  # not walked either
             state["newest"] = max(state["newest"], newest)

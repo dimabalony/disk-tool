@@ -1,0 +1,99 @@
+"""Compare the two listings on the same files, including the facts clean relies on."""
+import errno
+import os
+import struct
+import subprocess
+import unittest
+from unittest.mock import patch
+
+from helpers import HomeTestCase
+
+
+class Sizes(HomeTestCase):
+    def copy(self, src, dest):
+        subprocess.run(["cp", "-c", src, dest], check=True)
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "macOS attributes")
+    def test_listing(self):
+        self.write("empty", 0)
+        with open(self.write("sparse", 0), "wb") as f:
+            f.seek(50000000)
+            f.write(b"x")
+        original = self.write("café\nfile", 2000000)
+        subprocess.run(["ditto", "--hfsCompression", original, self.write("compressed", 0)],
+                       check=True)
+        self.assertLess(os.stat(self.home + "/compressed").st_blocks * 512, 2000000)
+        with open(self.write("fork") + "/..namedfork/rsrc", "wb") as f:
+            f.write(b"x" * 50000)
+        subprocess.run(["xattr", "-w", "example.large", "x" * 60000, self.write("attr")],
+                       check=True)
+        self.mkdir("folder")
+        os.symlink(original, self.home + "/link")
+        os.link(original, self.home + "/hard")
+        self.copy(original, self.home + "/copy")
+        dev = os.stat(self.home).st_dev
+        expected = sorted(self.tool._stat_entries(self.home, dev))
+        actual = sorted(self.tool._bulk_entries(self.home))
+        self.assertEqual([r[:8] for r in actual], [r[:8] for r in expected])
+        with patch.object(self.tool, "_bulk_entries", side_effect=OSError(errno.ENOTSUP, "")):
+            self.assertEqual(sorted(self.tool._entries(self.home, dev)), expected)
+
+    def test_one_error(self):
+        t = self.tool
+        data = struct.pack("<7IiI4s", 40, 0xa0000001, 0, 0, 0, 0, errno.EACCES, 8, 4, b"bad")
+        self.assertEqual(list(t._unpack_entries(data, 1))[0][:2], ("bad", "permission"))
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "APFS copies")
+    def test_copies_and_old_scan(self):
+        src = self.write("Downloads/file", 2000000)
+        self.copy(src, self.mkdir("other/a/b") + "/copy")
+        scan, items = self.scan()
+        size = os.stat(src).st_blocks * 512
+        self.assertEqual(scan["measured_bytes"], size)
+        self.assertEqual(sum(scan["kinds"].values()), size)
+        for row in items.values():
+            self.assertEqual(row["bytes"], size)
+            self.assertEqual(row["on_disk"], size // 2)
+        old = dict(scan, kinds=scan["kinds"].copy(), items=[{k: v for k, v in r.items() if k != "on_disk"}
+                                for r in items.values()])
+        for k in old["kinds"]:
+            old["kinds"][k] = sum(r["bytes"] for r in old["items"] if r["kind"] == k)
+        self.tool.CHANGE_MIN_BYTES = 1
+        diff = self.tool.diff_scans(old, scan)
+        self.assertFalse(diff["shrunk"])
+        self.assertFalse(any(diff["kinds"].values()))
+
+    def test_share(self):
+        with patch.object(self.tool, "_private_size", return_value=400000) as own:
+            self.assertEqual(self.tool._share(".", "a", 4000, 2), (2000, 0))
+            own.assert_not_called()
+            self.assertEqual(self.tool._share(".", "a", 1000000, 2), (700000, 400000))
+            own.return_value = None
+            self.assertEqual(self.tool._share(".", "a", 1000000, 2), (1000000, 1000000))
+
+    def test_paper_note_and_first_seen(self):
+        old = {"bytes": 3000000000}
+        row = dict(old, on_disk=1200000000)
+        self.assertIn("3.0 GB in Finder", self.tool._size_text(row))
+        self.assertNotIn("Finder", self.tool._size_text(dict(old, on_disk=2500000000)))
+        self.assertNotIn("Finder", self.tool._size_text(dict(bytes=10000000000, on_disk=9000000000)))
+        entry = {}
+        self.tool._remember_size(entry, "first", old)
+        self.assertEqual(self.tool._growth(row, entry, "first"), 0)
+        self.tool._remember_size(entry, "first", row)
+        self.assertEqual(self.tool._growth(dict(row, on_disk=1500000000), entry, "first"),
+                         300000000)
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "APFS copies")
+    def test_private_and_outside(self):
+        src = self.write("secret/a/file")
+        self.copy(src, self.mkdir("secret/b") + "/copy")
+        self.copy(src, self.mkdir("Applications") + "/other")
+        size = os.stat(src).st_blocks * 512
+        scan = self.tool.scan_home(self.home, 60, private=["secret"])
+        row = next(r for r in scan["items"] if r["kind"] == "private")
+        self.assertEqual(row["bytes"], 2 * size)
+        self.assertAlmostEqual(row["on_disk"], 2 * size / 3)
+        outside = self.tool.scan_outside(self.home, self.home, 60, 20)
+        self.assertAlmostEqual(outside["on_disk"], size / 3)
+        self.assertAlmostEqual(outside["locations"][0]["biggest_inside"][0]["on_disk"], size / 3)

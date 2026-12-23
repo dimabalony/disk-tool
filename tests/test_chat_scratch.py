@@ -54,7 +54,7 @@ class ChatScratchTest(HomeTestCase):
         chat = self.chat()
         self.ok("scan")
         self.ok("clean")
-        with patch.object(self.tool.os, "rename", side_effect=PermissionError):
+        with patch.object(self.tool, "_rename_new", side_effect=PermissionError):
             self.assertIn("could not move it to the Trash", self.ok("clean", "--apply"))
         self.assertTrue(os.path.exists(chat + "/notes/report.txt"))
 

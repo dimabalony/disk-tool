@@ -1,6 +1,7 @@
 """The opt-in rule that deletes for good what the tool itself moved to the Trash: only the
 very thing the clean log names, and never anything else that happens to be there."""
 
+import errno
 import json
 import os
 import shutil
@@ -431,14 +432,14 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
         self.assert_stays("stopped before it recorded")
 
     def test_no_identity_when_another_thing_took_its_place_during_the_move(self):
-        rename = os.rename
+        rename = self.tool._rename_new
 
         def swap(src, dest):
             rename(src, dest)
             shutil.rmtree(dest)
             os.mkdir(dest)
         path, record = self.write(OLD + "/blob"), {}
-        with patch.object(self.tool.os, "rename", swap):
+        with patch.object(self.tool, "_rename_new", swap):
             self.tool.remove_item(self.home, os.path.dirname(path), OLD, record)
         self.assertEqual(record, {"trash": "~/.Trash/com.example.old"})
 
@@ -636,6 +637,48 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
         self.assertTrue((self.trash / letter).exists())
         other, = set(os.listdir(self.trash)) - {"com.example.old"}
         self.assertTrue((self.trash / other / "sub/blob").exists())
+
+    def test_what_appears_under_the_name_in_that_moment_is_not_replaced(self):
+        there, libc = os.path.lexists, self.tool.ctypes.CDLL
+
+        class NoExclusiveRename:  # as a disk that cannot refuse to replace answers
+            def __init__(self, *_args, **_more):
+                self.getattrlist = libc(None).getattrlist
+
+            def renamex_np(self, *_args):
+                self_test.tool.ctypes.set_errno(errno.ENOTSUP)
+                return -1
+        self_test = self
+        for back in (False, True):
+            for folder in (False, True):
+                for refuses in (True, False):
+                    with self.subTest(back=back, folder=folder, refuses=refuses):
+                        shutil.rmtree(self.trash, ignore_errors=True)
+                        rel = (f".Trash/{self.tool.CHECKING}/" if back else "Library/") + "thing"
+                        self.write(rel + "/blob" if folder else rel, 10)
+                        place, inodes = self.trash / "thing", []
+
+                        def late(path):
+                            if there(path) or os.fspath(path) != str(place) or inodes:
+                                return there(path)
+                            os.makedirs(place if folder else self.trash, exist_ok=True)
+                            place.touch()  # nothing was there when the tool looked
+                            inodes.append(os.stat(place).st_ino)
+                            return False
+                        with patch.object(os.path, "lexists", late), patch.object(
+                                self.tool.ctypes, "CDLL", libc if refuses else NoExclusiveRename):
+                            if back:
+                                self.tool.put_back(self.home)
+                            else:
+                                self.tool.remove_item(self.home, os.path.join(self.home, rel),
+                                                      rel, {})
+                        names = sorted(os.listdir(self.trash))
+                        self.assertEqual(len(names), 2 if refuses else 1, names)
+                        if refuses:
+                            self.assertEqual(os.stat(place).st_ino, inodes[0])
+                            thing = self.trash / names[1]
+                            self.assertTrue((thing / "blob" if folder else thing).stat().st_size)
+                        self.assertFalse(there(os.path.join(self.home, rel)))
 
     def test_names_lsof_writes_in_its_own_way(self):
         self.tool.LSOF = "/usr/sbin/lsof"

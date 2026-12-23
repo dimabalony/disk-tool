@@ -15,6 +15,7 @@ import errno
 import fcntl
 import fnmatch
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -3959,17 +3960,27 @@ def _plan_file(home, by="terminal"):
                         else f"clean-plan-{by}.json")
 
 
-def _trash_dest(trash, name):
-    dest = os.path.join(trash, name)
-    if not os.path.lexists(dest):
-        return dest
+def _rename_new(path, dest):
+    """os.rename, but FileExistsError when something is at `dest`: os.rename replaces a file
+    or an empty folder there."""
+    if ctypes.CDLL(None, use_errno=True).renamex_np(
+            os.fsencode(path), os.fsencode(dest), 4):  # RENAME_EXCL
+        code = ctypes.get_errno()
+        if code != errno.ENOTSUP:
+            raise OSError(code, os.strerror(code), path)
+        os.rename(path, dest)  # this disk cannot refuse
+
+
+def _into_trash(path, trash, name):
+    """Move `path` into the Trash under the first free name, and return where it is then."""
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H.%M.%S")
-    n = 0
-    while True:
-        dest = os.path.join(trash, f"{name} {stamp}" + (f" {n}" if n else ""))
+    for n in itertools.count():
+        end = ("", f" {stamp}")[n] if n < 2 else f" {stamp} {n - 1}"
+        dest = os.path.join(trash, name + end)
         if not os.path.lexists(dest):
-            return dest
-        n += 1
+            with contextlib.suppress(FileExistsError):  # it appeared just now
+                _rename_new(path, dest)
+                return dest
 
 
 def _delete(path):
@@ -4029,8 +4040,7 @@ def remove_item(home, path, rel, record, trash_only=False):
         before = thing_identity(path)
         try:
             os.makedirs(trash, mode=0o700, exist_ok=True)
-            dest = _trash_dest(trash, os.path.basename(path))
-            os.rename(path, dest)
+            dest = _into_trash(path, trash, os.path.basename(path))
         except OSError:
             pass
         else:
@@ -4895,7 +4905,7 @@ def put_back(home):
     with contextlib.suppress(OSError):  # not there; or it stays, and nothing else goes in
         if stat.S_ISDIR(os.lstat(held).st_mode):
             for name in os.listdir(held):
-                os.rename(os.path.join(held, name), _trash_dest(trash, name))
+                _into_trash(os.path.join(held, name), trash, name)
                 count += 1
             os.rmdir(held)
     return count

@@ -83,7 +83,7 @@ class CleanLogTest(DockerTestCase):
 
     def test_failed_removal_and_private_add(self):
         self.plan_cache()
-        with patch.object(self.tool.os, "rename", side_effect=PermissionError), \
+        with patch.object(self.tool, "_rename_new", side_effect=PermissionError), \
                 patch.object(self.tool, "_delete", side_effect=PermissionError("hidden error")):
             self.ok("clean", "--apply")
         self.assertIn("could not remove it", self.ok("clean", "--log"))

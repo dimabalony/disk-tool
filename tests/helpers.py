@@ -20,7 +20,7 @@ def load_tool():
     spec = importlib.util.spec_from_loader("disk_tool", loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
-    for name in ("CRONTAB", "LAUNCHCTL", "CODESIGN", "CC"):
+    for name in ("CRONTAB", "LAUNCHCTL", "CODESIGN", "CC", "LSOF"):
         setattr(module, name, "/nonexistent/" + name.lower())  # never the real programs
     module.DOCKER_PLACES = ()  # never the real docker: tests set DISK_TOOL_DOCKER to a fake
     return module
@@ -94,6 +94,36 @@ class HomeTestCase(unittest.TestCase):
             for name in dirs + files:
                 os.utime(os.path.join(root, name), (t, t))
         os.utime(top, (t, t))
+
+    def close(self, path):
+        """Let nobody look at `path`, while the folder around it lists it as before."""
+        subprocess.run(["/bin/chmod", "+a", "everyone deny readattr", path], check=True)
+        self.addCleanup(subprocess.run, ["/bin/chmod", "-N", path])
+
+    def lsof(self, *folders, own=True, code=0):
+        """A fake lsof: this process and one more program per folder."""
+        path = os.path.join(self.tmp.name, "lsof")
+        lines = [f"p{n}\nfcwd\nn{folder}" for n, folder in enumerate(folders, 1)]
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\necho x >> \"$0.calls\"\n")
+            f.write("echo \"p$PPID\"; echo fcwd; echo n/\n" if own else "")
+            f.write("cat <<'EOF'\n" + "\n".join(lines) + f"\nEOF\nexit {code}\n")
+        os.chmod(path, 0o755)
+        self.tool.LSOF = path
+
+    def waits(self):
+        """A list that gets, for each folder that does not answer, how long the scan waited
+        for it: what a busy Mac does not change, unlike the time a scan takes."""
+        waits, walk = [], self.tool.walk
+
+        def watched(*args, on_no_answer, **kwargs):
+            def told(rel, ctx, why, waited):
+                waits.append(waited)
+                on_no_answer(rel, ctx, why, waited)
+            return walk(*args, on_no_answer=told, **kwargs)
+
+        self.tool.walk = watched
+        return waits
 
     # running the tool in-process
     def run_tool(self, *argv):

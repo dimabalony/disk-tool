@@ -5,7 +5,6 @@ import contextlib
 import io
 import os
 import re
-import time
 
 from helpers import HomeTestCase
 
@@ -66,7 +65,7 @@ class ReportTest(HomeTestCase):
             self.assertFalse(items[rel]["partial"], rel)
         self.tool.LIST_MIN_BYTES = 0
         rc, out = self.run_tool("scan", "--time-limit", "3")
-        self.assertIn("Not reached before the time limit", out)
+        self.assertIn("Not reached before the scan ended", out)
         self.assertIn("~/Library/Mobile Documents (not started)", out)
         self.assertIn("at least", out)
 
@@ -75,12 +74,11 @@ class ReportTest(HomeTestCase):
             self.write(f"Library/Containers/{name}/Data/x")
         self.hang("com.a", "com.b", "com.c")
         self.tool.SIBLING_STALL_LIMIT = 0.3
-        started = time.monotonic()
+        waits = self.waits()
         result = self.tool.scan_home(self.home, 30, stall_limit=2)
-        took = time.monotonic() - started
         stuck = [r["rel"] for r in result["not_measured"] if r["reason"] == "no-answer"]
         self.assertEqual(len(stuck), 3)
-        self.assertLess(took, 4.5)  # 2 s for the first, 0.3 s for each sibling (6 s without)
+        self.assertEqual(waits, [2, 0.3, 0.3])  # the first one's limit, then the siblings'
 
     def test_progress_shows_at_most_three_folder_names(self):
         self.write("Library/Mobile Documents/iCloud~books/Documents/A Private Book.epub/ch1")

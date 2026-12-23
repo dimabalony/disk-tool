@@ -1,12 +1,18 @@
 """Private folders: one line with the path and total size, nothing inside ever named."""
 
 import contextlib
+import errno
 import io
 import json
 import os
+import select
 import stat
+import subprocess
+import sys
+import time
+from unittest.mock import patch
 
-from helpers import HomeTestCase
+from helpers import TOOL, HomeTestCase
 
 KB = 1024
 SECRETS = ("zebra", "quokka", "ClientDocs", "secret-project")
@@ -119,6 +125,128 @@ class PrivateTest(HomeTestCase):
         self.assertFalse(os.path.exists(os.path.join(state, "clean-plan.json")))
         rc, out = self.run_tool("scan")
         self.assert_no_secrets(out, "the scan after")
+
+    def saved(self):
+        with open(os.path.join(self.home, ".config/disk-tool/private.json")) as f:
+            return json.load(f)["folders"]
+
+    def spelled(self):
+        """build, but skips on a disk that tells capitals apart: there it is another folder."""
+        self.build()
+        if not os.path.isdir(os.path.join(self.home, "developer/acme")):
+            self.skipTest("the disk tells capitals apart")
+
+    def test_other_capitals_name_the_same_folder(self):
+        self.spelled()
+        self.run_tool("scan")
+        self.assertIn("~/Developer/Acme is private:", self.private_add("~/developer/ACME"))
+        self.assertIn("already private", self.private_add("developer/acme"))
+        self.private_add("developer/acme/Not/there")  # as typed from where it ends
+        self.assertEqual(self.saved(), ["Developer/Acme", "Developer/Acme/Not/there"])
+        with open(os.path.join(self.home, ".local/state/disk-tool/latest.json")) as f:
+            self.assert_no_secrets(f.read(), "the scan before")
+        self.assert_no_secrets(self.run_tool("scan", "--json")[1], "the scan after")
+        for path in ("DEVELOPER/acme/Not/there", "~/developer/acme"):
+            rc, out = self.run_tool("private", "remove", path)
+            self.assertEqual(rc, 0, out)
+        self.assertEqual(self.saved(), [])
+
+    def test_an_entry_saved_with_other_capitals_works(self):
+        self.spelled()
+        self.run_tool("scan")
+        path = os.path.join(self.home, ".config/disk-tool/private.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"folders": ["developer/acme"]}, f)
+        with patch.object(self.tool, "_as_on_disk", side_effect=AssertionError("looked")):
+            rc, out = self.run_tool("scan")  # only `add` and `remove` look at the disk for it
+        self.assertEqual(rc, 0, out)
+        self.assert_no_secrets(out, "the scan's output")
+        with open(os.path.join(self.home, ".local/state/disk-tool/latest.json")) as f:
+            self.assert_no_secrets(f.read(), "the saved scan")  # before `add` repairs it
+        found = self.tool.measure_many(self.home, [("Developer",)], 60, 20,
+                                       private=["developer/acme"])
+        self.assertTrue(found["Developer",]["private"])  # nor does the child look inside
+        rc, out = self.run_tool("private", "add", "~/Developer/Acme")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("already", out)
+        self.assertEqual(self.saved(), ["Developer/Acme"])
+        for name in ("latest.json", "previous.json"):  # what the scans had named
+            with open(os.path.join(self.home, ".local/state/disk-tool", name)) as f:
+                self.assert_no_secrets(f.read(), name)
+
+    def test_remove_changes_nothing_but_the_list_of_private_folders(self):
+        self.spelled()
+        self.run_tool("scan")
+        rel = "Developer/Acme/secret-project-zebra/node_modules"
+        for argv in (("clean", "--path", rel), ("clean", "--path", rel, "--apply"),
+                     ("policy", "set", "~/" + rel, "keep")):
+            rc, out = self.run_tool(*argv)
+            self.assertEqual(rc, 0, out)
+        private = os.path.join(self.home, ".config/disk-tool/private.json")
+
+        def rest():
+            files = {}
+            for folder in (".config/disk-tool", ".local/state/disk-tool"):
+                for top, _dirs, names in os.walk(os.path.join(self.home, folder)):
+                    for name in names:
+                        path = os.path.join(top, name)
+                        if path != private:
+                            with open(path, "rb") as f:
+                                files[path] = f.read()
+            return files
+
+        before = rest()
+        for name in ("policy.json", "latest.json", "cleans.jsonl"):
+            self.assertTrue(any(path.endswith(name) and b"zebra/node_modules" in data
+                                for path, data in before.items()), name)
+        for spelled in ("developer/acme", "Developer/Acme"):
+            with open(private, "w") as f:
+                json.dump({"folders": [spelled]}, f)
+            rc, out = self.run_tool("private", "remove", "~/Developer/Acme")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.saved(), [])
+            self.assertEqual(rest(), before)
+
+    def at_once(self, saved, *commands):
+        """Two processes on a home without a state folder. The list of private folders is a
+        pipe at first, so the one that reads it stands still until the other one waits."""
+        path = os.path.join(self.home, ".config/disk-tool/private.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.assertFalse(os.path.exists(self.tool.state_dir(self.home)))
+        os.mkfifo(path)
+        procs = [subprocess.Popen([sys.executable, TOOL, "private", *argv, "--home", self.home],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                 for argv in commands]
+        try:
+            deadline, pipe = time.monotonic() + 30, None
+            while pipe is None and time.monotonic() < deadline:
+                try:
+                    pipe = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as exc:  # nobody reads it yet
+                    self.assertEqual(exc.errno, errno.ENXIO)
+                    time.sleep(0.02)
+            self.assertIsNotNone(pipe, "nobody read the list")
+            waiting = select.select([p.stderr for p in procs], [], [], 30)[0]
+            os.write(pipe, json.dumps({"folders": saved}).encode())
+            os.close(pipe)
+            self.assertEqual(len(waiting), 1, "both read the list at the same time")
+            for p in procs:
+                out, err = p.communicate(timeout=30)
+                self.assertEqual(p.returncode, 0, out + err)
+        finally:
+            for p in procs:
+                p.kill()
+                p.communicate()
+
+    def test_two_adds_at_once_on_a_first_run_save_both(self):
+        self.run_tool("private", "list")  # only reads: no lock, no state folder
+        self.at_once([], ("add", "~/Developer/Acme"), ("add", "~/Work"))
+        self.assertEqual(self.saved(), ["Developer/Acme", "Work"])
+
+    def test_a_remove_next_to_an_add_does_not_undo_it(self):
+        self.at_once(["Developer/Acme"], ("remove", "~/Developer/Acme"), ("add", "~/Work"))
+        self.assertEqual(self.saved(), ["Work"])
 
     def test_a_folder_inside_that_never_answers_names_only_the_private_folder(self):
         self.build()

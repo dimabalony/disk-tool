@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 from helpers import TOOL, HomeTestCase, load_tool
 
@@ -159,15 +160,55 @@ class MeasuringTest(HomeTestCase):
         self.assertIn("~/Library/Application Support/Locked: no permission", out)
         self.assertIn("at least", out)
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_entries_that_cannot_be_looked_at_make_a_folder_partly_measured(self):
+        for rel in ("Library/Caches/com.example.listed", "Documents/deep/er/listed",
+                    "Work/Secret/listed", "Developer/app/src"):
+            self.write(rel + "/blob")
+            os.chmod(os.path.join(self.home, rel), 0o400)  # names only
+        self.write("Developer/app/package.json", 10)
+        self.write("Developer/app/node_modules/x.js")
+        self.run_tool("private", "add", "Work/Secret")
+        result, items = self.scan()
+        for rel in ("Library/Caches/com.example.listed", "Documents", "Work/Secret"):
+            self.assertTrue(items[rel]["partial"], rel)
+        rows = {r["rel"]: r for r in result["not_measured"]}
+        self.assertEqual(rows["Documents/deep/er/listed/blob"],
+                         {"rel": "Documents/deep/er/listed/blob", "reason": "permission",
+                          "part_of": "Documents"})
+        self.assertTrue(result["projects"]["Developer/app"]["partial"])
+        self.assertIsNone(self.tool.project_activity(self.home, "Developer/app", 60, 20, []))
+        found = self.tool.measure_many(self.home, [("Documents", "deep")], 60, 20)
+        self.assertTrue(found["Documents", "deep"]["unreadable"])
+        outside = self.tool.scan_outside(self.home, self.home, 60, 20)
+        self.assertEqual([m["not_measured"] for m in outside["locations"]], [1])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_one_closed_entry_does_not_hide_the_rest(self):
+        for name in ("com.example.closed", "com.example.open"):
+            self.write(f"Library/Caches/{name}/blob", 200 * KB)
+        self.close(os.path.join(self.home, "Library/Caches/com.example.closed"))
+        self.close(self.write("Closed/blob"))
+        self.close(os.path.join(self.home, "Closed"))  # directly under home
+        self.shift_clock(40)
+        self.run_tool("policy", "init")
+        result, items = self.scan()
+        self.assertEqual({r["rel"] for r in result["not_measured"]},
+                         {"Closed", "Library/Caches/com.example.closed"})
+        self.assertTrue(items["Library/Caches"]["partial"])
+        self.run_tool("scan")
+        rc, out = self.run_tool("clean", "--json")
+        self.assertEqual([r["rel"] for r in json.loads(out)["remove"]],
+                         ["Library/Caches/com.example.open"])
+
     def test_time_limit_reports_incomplete(self):
         for i in range(50):
             self.write(f"Developer/p{i}/file", 1024)
-        result, _ = self.scan(time_limit=0)
-        self.assertFalse(result["complete"])
-        self.assertIn("time limit", result["incomplete_reason"])
-        rc, out = self.run_tool("scan", "--time-limit", "0", "--json")
+        with patch.dict(os.environ, {"DISK_TOOL_TEST_HANG": "p7"}):
+            rc, out = self.run_tool("scan", "--time-limit", "5", "--json")
         data = json.loads(out)
         self.assertFalse(data["complete"])
+        self.assertIn("time limit", data["incomplete_reason"])
         rc, out = self.run_tool("scan")
         self.assertIn("stopped early", out)  # no comparison against an incomplete scan
 

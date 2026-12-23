@@ -92,11 +92,32 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      their space. `--apply` checks each listed id again right before `docker rm -v`.
      This deletes the container and its own anonymous volumes **of any size**, even
      with `docker-volumes` off. Named volumes stay. Neither rule runs with `--path`.
+   - **Scratch folders of Orca chats** are off until `policy set orca-chat-scratch clean`
+     (7 days unless you give `--older-than-days`). Orca, an app that runs coding agents,
+     keeps one folder per chat in `~/Library/Application Support/orca/chat-scratch` and
+     removes it only with the chat. Each goes to the Trash on its own when nothing in it
+     changed for the days. It stays while a running program uses it (works in it, or has a
+     file in it open), and when a git project in it has uncommitted, unpushed or stashed
+     work. A repository with commits and no remote counts as unpushed, and so do commits on
+     no branch (detached HEAD), also those of a worktree that is gone but that git still
+     lists, and a bare repository with any commit. A repository with a worktree outside the
+     folder stays too, as that needs it there. Repositories below a
+     `pytest-of-*` folder are left over from test runs and do not count, whatever is in
+     them. The check does not count commits that only the reflog or a tag still names, own
+     commits in a submodule that was switched off (`git submodule deinit`), nor files git
+     ignores: those go with the folder. If the tool cannot see which files
+     programs use, it leaves all chat folders. One that cannot be moved to the Trash stays
+     too.
+   - **What the tool moved to the Trash** takes up space until the Trash is emptied. With
+     `policy set moved-to-trash clean` a later clean **deletes it for good**, 7 days after
+     the move (`--older-than-days` changes that). The dry run lists these apart, under
+     "Would delete for good from the Trash". See [below](#the-second-step-deletes-for-good).
 
 Folders macOS keeps private (Mail, Messages, some app data) show as *not measured*, never as
 empty. macOS may ask whether your terminal may open some of them; answer or ignore it. A
 folder macOS holds for more than 20 seconds is skipped, and a whole scan stops after 10
-minutes with what it has and names what it did not reach, so it never hangs.
+minutes (an hour when a schedule started it) with what it has and names what it did not
+reach, so it never hangs.
 
 Outside your home folder it only adds up sizes, read-only, of /Applications, /Library,
 /Users/Shared, /private/var, /opt and /usr/local, names other accounts on the Mac without
@@ -115,12 +136,15 @@ crontab or a launchd file by hand:
 ```
 
 By default that is a daily `watch` at 10:00 (`--watch-at HH:MM`), from your crontab.
-`--clean weekly` adds a weekly clean (`--clean-day sun..sat`, `--clean-at HH:MM`; Sunday
-11:00 by default): a scan, then the dry run, then `clean --apply` of exactly that list, each
-only if the step before worked. It needs a saved policy. `schedule show` lists what is
-scheduled, `schedule off --yes` removes it. The plan ends with the command that does it,
-with `--yes --plan <id>`: that command does only the plan you saw, and if the schedule
-changed in between it changes nothing and shows the new plan.
+`--clean daily` adds a clean every day at 11:00 (`--clean-at HH:MM`), `--clean weekly` one a
+week (`--clean-day sun..sat`, Sunday by default). With `weekly` a thing can wait up to a week
+longer than its rule says. A scheduled clean is a scan, then the dry run, then
+`clean --apply` of exactly that list, each only if the step before worked. It needs a saved
+policy. Changing how often it cleans keeps the app described below and its access.
+
+`schedule show` lists what is scheduled, `schedule off --yes` removes it. The plan ends with
+the command that does it, with `--yes --plan <id>`: that command does only the plan you saw,
+and if the schedule changed in between it changes nothing and shows the new plan.
 
 Scheduled runs use the same rules and saved scans as the terminal you ran `schedule on` in.
 If `XDG_CONFIG_HOME` or `XDG_STATE_HOME` moves them, the crontab lines or the launchd
@@ -145,7 +169,7 @@ There are two ways to run it. Turning one on removes the other, so nothing runs 
   builds a small app, `~/Applications/Disk Tool.app`, and one or two launchd agents in
   `~/Library/LaunchAgents` that start it. The app is compiled on your Mac with `cc` (part of
   the Command Line Tools); its source is inside it, in `Contents/Resources/launcher.c`. It
-  can start only the watch and the weekly clean. A run missed while the Mac slept happens
+  can start only the watch and the clean. A run missed while the Mac slept happens
   when it wakes.
 
 ### How much the scheduled runs may see
@@ -190,7 +214,8 @@ readable this time: N folders (X at the last scan); sizes there are not compared
 dropped by more than 5 GB since the last scan, or one item grew by more than 3 GB
 (`--min-free-gb`, `--max-drop-gb`, `--max-item-growth-gb` change these). An alert prints
 the free space and the biggest causes, shows a macOS notification (`--no-notify` turns it
-off) and exits with code 3; otherwise it prints one line and exits with 0.
+off) and exits with code 3; otherwise it prints one line and exits with 0. A run that could
+measure nothing (the home folder did not answer) saves nothing, adds no line and exits with 2.
 `watch --log [N]` prints the last N runs in plain words. Private folders appear there as
 their path and total only.
 
@@ -203,11 +228,47 @@ item you keep still shows in a watch alert when it grows past the limit. The ale
 last line says how many items are undecided. When the last scan could not read folders an
 earlier scan measured, `undecided` says how many, since what is in them is not listed.
 
+## The second step deletes for good
+
+With `moved-to-trash` on, cleaning has two steps: a clean moves a thing to the Trash, and
+the first clean after 7 days there deletes it. Until then you can take it back out. After
+that it is gone. It needs a clean to run: by hand,
+or `schedule on --clean daily`.
+
+The clean log is the only proof of what the tool moved. For each thing it holds the disk,
+the inode, when the thing was made and when it was moved, read from the thing itself, and
+when the clean that moved it started. The tool compares them for the dry run, for `--apply`,
+and once more right before it deletes.
+When a program has something in it open then, or macOS does not say what is open, the thing
+stays as it is, and the next clean tries again. For the very last look the tool moves it into a
+folder of its own in the Trash (`.disk-tool-checking`), where no program finds it by the path it
+knows. There it looks once more for open files, then for anything written. What must stay after
+all, or was there when a clean was stopped, goes back to its place in the Trash (at the latest
+with the next clean) and stays until you empty it. macOS shows the tool only the files that
+programs of your own account have open.
+These stay for as long as that is so, and the dry run says why for each one the log names:
+
+- anything you put in the Trash yourself, also under the same name, or took out and put back;
+- anything that changed since the move, that something was written into since the clean that
+  moved it started (a write that puts the old date back is not seen), or that a running
+  program uses;
+- a link, a private folder, anything with another disk in it or that macOS kept closed (a
+  scheduled run may need Full Disk Access to look into the Trash);
+- what a version before this one moved, or a clean that was stopped before it wrote it down;
+- everything, while the clean log is damaged or cannot be read. The next `clean --apply`
+  with the rule on removes the damaged lines, and what only they named stays.
+
+A rule for one thing there comes first, with its own days:
+`policy set ~/.Trash/name clean --older-than-days 90`, or `keep`. What the tool moved there is
+still checked in the same way.
+
+The older `trash` item is another rule: it covers everything in the Trash, by file age.
+
 ## Clean history
 
 `clean --log` shows the last 10 cleans, newest last. Use `clean --log 25` for more
 or add `--json` for the plans and results. It only reads. Every `clean --apply`,
-including an existing weekly job after an update, records who started it, free space
+including an existing scheduled job after an update, records who started it, free space
 before and after, what went where, skips and failures. Items left alone are grouped
 by reason. Use `--json` for the full list. No schedule change is needed.
 “Did not finish” means the end was never recorded. A removal can finish just before
@@ -219,7 +280,8 @@ removed it. “Not known” means the tool could not confirm what happened.
 
 The state folder holds the scan history in `changes.jsonl` and the clean log in
 `~/.local/state/disk-tool/cleans.jsonl` (owner only, up to 200 runs or 5 MB).
-The newest run is always kept whole, even if it alone exceeds 5 MB.
+The newest run is always kept whole, even if it alone exceeds 5 MB. Of older runs it
+keeps what still waits in the Trash, so `moved-to-trash` can find it.
 The tool writes before cleaning and after each item or batch. If it cannot start
 the log, cleaning stops. On a full disk it warns and keeps the lines in memory,
 retrying as it goes. If space never returns those lines can be lost.
@@ -241,19 +303,22 @@ them and `private remove` undoes one. They live in `~/.config/disk-tool/private.
 ## What it never does
 
 - Open or read your files. It looks at sizes and dates only, except a project's
-  `gradle/libs.versions.toml` (for the Kotlin version), a git worktree's `.git` file
-  and the `gitdir` file its repository keeps for it, and what `git` itself reads when
-  `clean` checks a git project.
+  `gradle/libs.versions.toml` (for the Kotlin version), a `.git` file (the pointer
+  a git worktree or submodule has), the `gitdir` file a worktree's repository keeps for
+  it, and what `git` itself reads when `clean` checks a git project.
 - Use the network or send anything anywhere. No telemetry.
 - Remove your own files (*user*) or anything it does not recognise (*unknown*).
 - Look inside another account's folder, or remove anything outside your home folder.
 - Follow a link out of your home folder, or touch a git project with uncommitted or
-  unpushed work.
+  unpushed work. The one exception: test repositories below `pytest-of-*` in an Orca
+  chat's scratch folder.
 - Run `docker system prune`, `docker volume prune` or anything with `--force`. With the
   `docker-volumes` rule on, it reads through the `docker` command (which talks to the Docker
   it is set up for, normally the one on this Mac) and removes only listed volumes with
   `docker volume rm`. The separate `docker-testcontainers` rule uses `docker rm -v`
   only for listed local test containers.
+- Delete from the Trash what it did not put there, unless you turn on `trash` or name the
+  item.
 - Run by itself unless you turn on `schedule`. Claude shows you the plan (`schedule on`)
   and runs the `--yes` form only after you say yes to that plan. Full Disk Access is
   always yours to give.
@@ -271,7 +336,7 @@ $T clean            # dry run: what the rules would remove
 $T clean --apply    # remove exactly that list
 $T clean --log      # what the last 10 cleans removed or left alone
 $T watch            # for a schedule: scan, log what changed, alert when space runs low
-$T schedule on      # the plan for a daily watch (--clean weekly adds a clean); --yes installs
+$T schedule on      # the plan for a daily watch (--clean daily adds a clean); --yes installs
 $T schedule check   # did the last scheduled run see everything?
 $T watch --log      # what changed on the disk, and when
 $T undecided        # what nothing decided yet, biggest first (--since 30d: only new)

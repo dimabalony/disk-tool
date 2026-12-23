@@ -3,7 +3,8 @@ of folders outside the home folder (against a fake root only)."""
 
 import json
 import os
-import time
+import sys
+from unittest.mock import patch
 
 from helpers import HomeTestCase
 
@@ -23,9 +24,8 @@ class StallBudgetTest(HomeTestCase):
             self.write(f"Library/Containers/{name}/Data/x")
         os.environ[HANG_ENV] = ",".join(names)
         self.tool.SIBLING_STALL_LIMIT = 0.3
-        started = time.monotonic()
+        waits = self.waits()
         result = self.tool.scan_home(self.home, 60, stall_limit=1)
-        took = time.monotonic() - started
         rows = result["not_measured"]
         self.assertEqual(sum(r["reason"] == "no-answer" for r in rows), 3)
         grouped = [dict(r) for r in rows if r["reason"] == "skipped-after-stalls"]
@@ -37,7 +37,7 @@ class StallBudgetTest(HomeTestCase):
         listed = {r["rel"] for r in result["items"]}
         for name in names:  # skipped folders are not measured, never shown as 0
             self.assertNotIn(f"Library/Containers/{name}", listed)
-        self.assertLess(took, 4)  # 1 + 0.3 + 0.3 s of waiting, not six stalls
+        self.assertEqual(waits, [1, 0.3, 0.3])  # not six stalls
         out = self.run_tool("scan", "--stall-limit", "1")[1]
         self.assertIn("~/Library/Containers: 3 more folders skipped after macOS did not answer "
                       "for 3 of them", out)
@@ -49,16 +49,72 @@ class StallBudgetTest(HomeTestCase):
         for rel in hangs:
             self.write(rel + "/f")
         os.environ[HANG_ENV] = ",".join(hangs.values())
-        self.tool.STALL_BUDGET = 1.5
+        self.tool.STALL_BUDGET = 3
         self.tool.LATE_STALL_LIMIT = 0.2
-        started = time.monotonic()
-        result = self.tool.scan_home(self.home, 60, stall_limit=1)
-        took = time.monotonic() - started
+        waits = self.waits()
+        result = self.tool.scan_home(self.home, 60, stall_limit=2)
         rows = result["not_measured"]
-        self.assertLessEqual(sum(r["reason"] == "no-answer" for r in rows), 2)
+        self.assertEqual(waits, [2, 1])  # the second gets what the first left of the budget
         self.assertTrue(any(r["reason"] == "skipped-stall-budget" for r in rows), rows)
-        self.assertLess(took, 3.5)
         self.assertFalse(result["complete"])
+
+    def helper(self, *lines):
+        """A stand-in for the Python the child processes run with."""
+        path = os.path.join(self.tmp.name, "python")
+        with open(path, "w") as f:
+            f.write("\n".join(("#!/bin/sh",) + lines) + "\n")
+        os.chmod(path, 0o755)
+        return patch.object(self.tool.sys, "executable", path)
+
+    def test_a_helper_slow_to_start_is_waited_for(self):
+        self.write("Library/Caches/com.example.app/blob")
+        with self.helper("sleep 1.5", f'exec "{sys.executable}" "$@"'):
+            result = self.tool.scan_home(self.home, 60, stall_limit=0.3)
+        self.assertTrue(result["complete"], result["incomplete_reason"])
+
+    def test_a_helper_that_never_starts_is_not_called_the_time_limit(self):
+        self.write("Library/Caches/com.example.app/blob")
+        self.tool.HELPER_START_LIMIT = 0.2
+        with self.helper("exec sleep 60"):
+            out = self.run_tool("scan")[1]
+            found = self.tool.measure_many(self.home, [("Library", "Caches")], 60, 20)
+        for text in (out, self.tool._measure_reason(found["Library", "Caches"])):
+            self.assertIn("helper process did not start", text)
+            self.assertNotIn("after the time limit", text)
+
+    def test_a_home_folder_that_does_not_answer_leaves_the_last_scan(self):
+        self.write("Library/Caches/com.example.app/blob")
+        self.run_tool("scan")
+        state = self.tool.state_dir(self.home)
+
+        def saved():
+            files = {}
+            for name in sorted(os.listdir(state)):
+                with open(os.path.join(state, name), "rb") as f:
+                    files[name] = f.read()
+            return files
+
+        before = saved()
+        self.assertIn("latest.json", before)
+        opens, no_answer = "echo '{\"o\": []}'", "macOS did not answer for your home folder"
+        for lines, limits, why in (
+                ((opens, "exec sleep 60"), ("--stall-limit", "0.3"), no_answer),
+                ((opens, "exit 1"), (), "your home folder could not be read"),
+                ((opens, "echo '{\"d\": [], \"err\": \"privacy\"}'", "exec sleep 60"), (),
+                 "your home folder could not be read"),
+                ((opens, "echo '{\"d\": [], \"err\": \"gone\"}'", "exec sleep 60"), (),
+                 "your home folder could not be read"),
+                (("exec sleep 60",), (), "helper process did not start"),
+                ((opens, "exec sleep 60"), ("--time-limit", "0.3"), "after the time limit")):
+            for command in ("scan", "watch"):
+                # only the one that never says a word: a busy Mac starts the others late
+                self.tool.HELPER_START_LIMIT = 20 if opens in lines else 0.2
+                with self.subTest(command=command, lines=lines), self.helper(*lines):
+                    rc, out = self.run_tool(command, *limits)
+                    self.assertEqual(rc, 2, out)
+                    self.assertIn(why, out)
+                    self.assertIn("so nothing was measured; try again later", out)
+                    self.assertEqual(saved(), before)
 
 
 class ParallelWalkTest(HomeTestCase):

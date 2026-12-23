@@ -149,6 +149,13 @@ class IdleProjectTest(HomeTestCase):
         self.assertTrue(result["projects"]["Developer/plain"]["partial"])
         os.chmod(own, 0o700)
 
+    def test_a_git_file_that_points_nowhere_keeps_build_output(self):
+        self.project("plain", use_git=False)
+        self.write("Developer/plain/.git", 10)
+        remove, left = self.plan()
+        self.assertEqual(remove, [])
+        self.assertIn("could not read the last commit", left["Developer/plain/node_modules"])
+
     def test_activity_walk_does_not_enter_build_output(self):
         self.project("plain", use_git=False)
         self.write("Developer/plain/node_modules/dep/deep/x.js", 10)

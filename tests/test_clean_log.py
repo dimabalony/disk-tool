@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -82,7 +83,7 @@ class CleanLogTest(DockerTestCase):
 
     def test_failed_removal_and_private_add(self):
         self.plan_cache()
-        with patch.object(self.tool.os, "rename", side_effect=PermissionError), \
+        with patch.object(self.tool, "_rename_new", side_effect=PermissionError), \
                 patch.object(self.tool, "_delete", side_effect=PermissionError("hidden error")):
             self.ok("clean", "--apply")
         self.assertIn("could not remove it", self.ok("clean", "--log"))
@@ -205,6 +206,7 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
         self.plan_cache()
         self.ok("clean", "--apply")
         first = self.events()[0]["run_id"]
+        shutil.rmtree(Path(self.home, ".Trash"))  # what waits there is kept (test_trash)
         self.tool.CLEAN_LOG_BYTES = 1
         self.plan_cache()
         self.ok("clean", "--apply")

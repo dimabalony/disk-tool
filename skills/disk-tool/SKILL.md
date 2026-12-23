@@ -7,10 +7,10 @@ description: Walks the user through what fills their Mac's disk and cleans what 
 
 The tool is one script: `~/.local/share/disk-tool/bin/disk-tool` (below: `disk-tool`).
 It measures sizes only, never reads file contents (except a project's
-`gradle/libs.versions.toml`, a worktree's `.git` file and the `gitdir` file its
-repository keeps for it, and what `git` reads during clean's checks), never uses the network, and
-removes nothing without `clean --apply`. You never remove files yourself: no `rm`, no Finder, no
-other cleaners. Everything goes through the tool.
+`gradle/libs.versions.toml`, a worktree's or submodule's `.git` file, the `gitdir` file a
+worktree's repository keeps for it, and what `git` reads during clean's checks), never uses
+the network, and removes nothing without `clean --apply`. You never remove files yourself:
+no `rm`, no Finder, no other cleaners. Everything goes through the tool.
 
 ## Every time
 
@@ -112,9 +112,21 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    checked again before `docker rm -v`, which also deletes its anonymous volumes of
    any size, even with the volume rule off. Named volumes stay. Container space is
    outside the total. Never remove containers yourself.
+   Scratch folders of idle Orca chats need `disk-tool policy set orca-chat-scratch clean`
+   (7 days by default). Each chat's folder goes to the Trash on its own. One that a running
+   program uses, or that holds git work not saved elsewhere, stays (test repositories
+   below a `pytest-of-*` folder do not count as work). Say before turning
+   it on that reports an agent left only there go too.
+   What the tool moved to the Trash goes for good only with `disk-tool policy set
+   moved-to-trash clean` (7 days after the move by default). Before turning it on, say
+   plainly that this second step cannot be undone. The dry run lists these under "Would
+   delete for good from the Trash": show that part separately. It never covers what the
+   user put in the Trash, or anything that changed since the move; "Stays in the Trash"
+   names the reason. Never empty the Trash yourself.
 6. Run `disk-tool clean --apply` only after the user says yes to that list. A yes earlier in
-   the conversation, or to a different list, does not count. Then report what was freed and
-   that items in the Trash free their space when the Trash is emptied.
+   the conversation, or to a different list, does not count. Then report how much is free
+   now, how much waits in the Trash, and when the tool deletes it, or that the user must
+   empty the Trash (the output says which). Space in the Trash is not free yet.
 7. "You can remove X now": for single items the policy says `ask`, suggest them by path and
    size, never `user` items. On a yes, run `disk-tool clean --path <rel>` (rel as `scan`
    shows it, repeat `--path` for several), show the dry run, and on a yes to that list run
@@ -129,8 +141,10 @@ gone), and warns them before the disk is full.
 1. Run `disk-tool schedule on` (no `--yes`: it only prints the plan and changes nothing).
    The default is a daily `watch` at 10:00 (`--watch-at HH:MM` for another time), from their
    crontab, while the Mac is awake. If they also want cleaning on a schedule,
-   add `--clean weekly` (`--clean-day`, `--clean-at`): a scan, the dry run, then
-   `clean --apply` of that list, each only if the one before worked; it needs a saved policy.
+   add `--clean daily` (every day at 11:00, `--clean-at` for another time) or `--clean weekly`
+   (`--clean-day` too; things can then wait up to a week longer than their rule says): a scan,
+   the dry run, then `clean --apply` of that list, each only if the one before worked; it
+   needs a saved policy.
    `--via launchd` (new, being verified: say so) starts it through a small app of the
    tool's own instead; turning one on removes the other.
 2. Show them the plan: what runs when, the files it writes, and what it removes. Explain the
@@ -174,8 +188,8 @@ does not scan. If it says there is no change log yet, run step 2 instead.
 
 When the user asks why space came back or what the last clean removed, run
 `disk-tool clean --log` (last 10 cleans, newest last, `--log N` for more). Say what
-went to the Trash and what was deleted. “Did not finish” means the log has no end
-for that run. “Not confirmed” or “result not known” means the item may still be
+went to the Trash, and what was deleted (“deleted for good: trash item” is the second
+step). “Did not finish” means the log has no end for that run. “Not confirmed” or “result not known” means the item may still be
 there or may be gone. Count only confirmed removals. Use `--json` for the names
 behind each group left alone.
 

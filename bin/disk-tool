@@ -9,11 +9,13 @@ Run `explain` for the plain-words version.
 import argparse
 import collections
 import contextlib
+import ctypes
 import datetime
 import errno
 import fcntl
 import fnmatch
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -24,11 +26,13 @@ import shutil
 import stat
 import selectors
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections import namedtuple
 
 NAME = "disk-tool"  # the product name lives here and only here
@@ -37,10 +41,12 @@ ENV_HOME = NAME.upper().replace("-", "_") + "_HOME"  # measure another folder in
 
 MB = 1000 * 1000
 DEFAULT_TIME_LIMIT = 600  # seconds a scan may run before it reports what it has
+SCHEDULED_TIME_LIMIT = 3600  # the same for a run a schedule started: nobody waits for it
 STALL_LIMIT = 20  # seconds one folder may keep macOS silent before it is skipped
 SIBLING_STALL_LIMIT = 5  # the same, for folders next to one that already stalled
 STALLS_PER_PARENT = 3  # after this many stalls in one folder, skip the rest of it
 STALL_BUDGET = 60  # seconds a whole scan may spend waiting on folders that do not answer
+HELPER_START_LIMIT = 20  # seconds a child process may take before its first word
 LATE_STALL_LIMIT = 2  # the stall limit once that budget is spent
 WALKERS = 4  # child processes walking at the same time
 FIRST_DEPTH = 2  # the first job lists home and two levels below it
@@ -102,6 +108,7 @@ def E(id, kind, pattern, returns, description, auto_clean=False, protected=False
 #               subfolders are the units, such as one compiler version each. A unit goes when
 #               nothing in it changed for the rule's days; the rest stays. Files directly in
 #               the row or in a listed folder are never removed.
+#   opt_in      `clean` only when the policy names this row, never through its kind.
 CATALOG = [
     # cache
     E("library-caches", "cache", "Library/Caches/*", "auto",
@@ -191,6 +198,10 @@ CATALOG = [
       "the data inside is lost."),
     E("xcode-previews", "temp", "Library/Developer/Xcode/UserData/Previews", "auto",
       "SwiftUI preview simulators. Xcode makes them again."),
+    E("orca-chat-scratch", "temp", "Library/Application Support/orca/chat-scratch", "no",
+      "Scratch folders of Orca chats, one folder per chat, each cleaned on its own when nothing "
+      "in it changed for the rule's days. Orca removes one only when you delete its chat.",
+      units=("",), opt_in=True, default_days=7),
     # dev
     E("xcode-archives", "dev", "Library/Developer/Xcode/Archives", "no",
       "Release builds you archived in Xcode. Needed to read old crash reports; not rebuilt."),
@@ -324,13 +335,21 @@ DOCKER_TESTCONTAINERS = E("docker-testcontainers", "dev", "(test containers)", "
                           "`docker rm -v` after more than one day by default.",
                           opt_in=True, default_days=1)
 
+# What this tool itself moved to the Trash, deleted for good some days after the move. Off
+# until the policy names it, never through its kind (see trash_plan).
+TRASHED = E("moved-to-trash", "temp", "(moved to the Trash by this tool)", "no",
+            "What this tool itself moved to the Trash, deleted for good once it has been there "
+            "for the rule's days. Only the very thing the clean log names: never what you put "
+            "in the Trash, and nothing that changed or was replaced since.",
+            opt_in=True, default_days=7)
+
 UNKNOWN = E("unknown", "unknown", "*", "no",
             "Not in the catalog. Look at it and decide yourself.")
 PRIVATE = E("private", "private", "*", "no",
             "Private folder: only its total size is measured; nothing inside is listed.")
 
 ENTRIES = {e.id: e for e in CATALOG + [p.entry for p in PROJECT_FOLDERS]
-           + [WORKTREE, DOCKER_VOLUMES, DOCKER_TESTCONTAINERS, UNKNOWN, PRIVATE]}
+           + [WORKTREE, DOCKER_VOLUMES, DOCKER_TESTCONTAINERS, TRASHED, UNKNOWN, PRIVATE]}
 
 _BY_KEY = {}
 for _e in CATALOG:
@@ -431,12 +450,49 @@ def load_private(home):
     return sorted({f for f in folders if isinstance(f, str) and f and not f.startswith("/")})
 
 
+def _attribute(path, common, volume, size):
+    """The bytes getattrlist gives for one attribute of `path` (never of what a link points
+    to), or None."""
+    wanted = struct.pack("=HHIIIII", 5, 0, common, volume, 0, 0, 0)
+    buf = ctypes.create_string_buffer(size + 4)  # a length, then the attribute
+    try:
+        failed = ctypes.CDLL(None).getattrlist(os.fsencode(path), wanted, buf,
+                                               ctypes.c_size_t(size + 4), ctypes.c_ulong(1))
+    except (OSError, AttributeError):
+        return None
+    return None if failed else buf.raw[4:]
+
+
+def _as_on_disk(home, rel):
+    """`rel` ("a/b" under home) with each part that exists spelled as the disk spells it:
+    macOS finds a folder by other capitals too, and a scan names it as the disk does. Only
+    for a path someone just typed: this process must not wait for folders macOS may hold."""
+    path, parts = home, []
+    for part in rel.split("/"):
+        raw = _attribute(os.path.join(path, part), 1, 0, 1100)  # ATTR_CMN_NAME
+        if raw:
+            start, length = struct.unpack_from("=iI", raw)
+            name = os.fsdecode(raw[start:start + length - 1])
+            with contextlib.suppress(OSError):  # a disk's own name is not its folder's
+                if os.path.samestat(os.lstat(os.path.join(path, part)),
+                                    os.lstat(os.path.join(path, name))):
+                    part = name
+        path = os.path.join(path, part)
+        parts.append(part)
+    return "/".join(parts)
+
+
 def _inside(rel, folders):
     """The private folder `rel` is in (or is), else None. rel and folders: "a/b" strings."""
     for f in folders:
         if rel == f or rel.startswith(f + "/"):
             return f
     return None
+
+
+def _any_capitals(rel):
+    """`rel` (a tuple of names) for comparing: macOS finds a folder by other capitals too."""
+    return tuple(name.casefold() for name in rel)
 
 
 def state_dir(home):
@@ -549,6 +605,18 @@ def _refusal(exc):
     if exc.errno == errno.EACCES:
         return "permission"
     return "error"
+
+
+def _is_gone(path):
+    """Whether nothing is at `path`. Not allowed to look is not gone, nor is what was on a
+    disk that is not connected now."""
+    try:
+        os.lstat(path)
+    except OSError as exc:
+        disk = "/".join(path.split("/")[:3])
+        away = path.startswith("/Volumes/") and not os.path.lexists(disk)
+        return _refusal(exc) == "gone" and not away
+    return False
 
 
 NOT_MEASURED_TEXT = {
@@ -724,7 +792,7 @@ def _private_total(path, dev, out, hang):
     be read. Nothing about what is inside leaves this function."""
     total, unread, seen, stack, count = 0, 0, set(), [path], 0
     while stack:
-        p = stack.pop()
+        p, hidden = stack.pop(), False
         if hang and os.path.basename(p) in hang:
             while True:
                 time.sleep(3600)
@@ -736,7 +804,8 @@ def _private_total(path, dev, out, hang):
                         out.send({"h": 1})
                     try:
                         st = de.stat(follow_symlinks=False)
-                    except OSError:
+                    except OSError as exc:
+                        hidden = hidden or _refusal(exc) != "gone"
                         continue
                     if stat.S_ISDIR(st.st_mode):
                         if st.st_dev != dev:
@@ -748,7 +817,8 @@ def _private_total(path, dev, out, hang):
                         seen.add((st.st_dev, st.st_ino))
                     total += st.st_blocks * 512
         except OSError:
-            unread += 1
+            hidden = True
+        unread += hidden
     return total, unread
 
 
@@ -763,15 +833,16 @@ def walker_main(base):
     for line in sys.stdin:
         job = json.loads(line)
         lim, skip_slow, match = job.get("lim"), job.get("skip_slow", True), job.get("match")
-        prune = job.get("prune")
+        prune, written = job.get("prune"), job.get("written")
         describe = {tuple(r) for r in job.get("describe", ())}
-        private = {tuple(r) for r in job.get("private", ())}
+        private = {_any_capitals(r) for r in job.get("private", ())}
         for root in (tuple(r) for r in job["roots"]):
             stack = [root]
             while stack:
                 rel = stack.pop()
                 out.send({"o": rel})  # if open() blocks now, the parent knows where
-                if rel in private:  # one message with the total: no names, no folders
+                if private and _any_capitals(rel) in private:
+                    # one message with the total: no names, no folders
                     total, unread = _private_total(os.path.join(base, *rel), dev, out, hang)
                     out.send({"d": rel, "p": [total, unread]})
                     continue
@@ -791,7 +862,8 @@ def walker_main(base):
                             "dir" if stat.S_ISDIR(st.st_mode) else "file")
                     if kind == "dir" and st.st_dev != dev:
                         kind = "other-disk"
-                    msg["self"] = [kind, st.st_blocks * 512, max(st.st_mtime, st.st_ctime)]
+                    msg["self"] = [kind, st.st_blocks * 512,
+                                   st.st_mtime if written else max(st.st_mtime, st.st_ctime)]
                     if kind != "dir":
                         out.send(msg)
                         continue
@@ -803,10 +875,13 @@ def walker_main(base):
                                 out.send({"h": 1})
                             try:
                                 st = de.stat(follow_symlinks=False)
-                            except OSError:
+                            except OSError as exc:
+                                if _refusal(exc) != "gone":  # listed, but nothing is known
+                                    msg.setdefault("x", []).append([de.name, _refusal(exc)])
                                 continue
                             size = st.st_blocks * 512
-                            newest = st.st_mtime if st.st_mtime > st.st_ctime else st.st_ctime
+                            newest = (st.st_mtime if written or st.st_mtime > st.st_ctime
+                                      else st.st_ctime)
                             if match and de.name == ".git":
                                 msg["g"] = 1
                                 if stat.S_ISREG(st.st_mode) and _is_worktree_link(de.path, st):
@@ -824,6 +899,7 @@ def walker_main(base):
                                 if kind == 1:
                                     subdirs.append(rel + (de.name,))
                             elif (st.st_nlink > 1 or len(rel) < 3 or de.name in _MARKER_FILES
+                                  or de.name.lower() in (".git", "objects", "refs")
                                   or (match and match_path(rel + (de.name,)))):
                                 link = [st.st_dev, st.st_ino] if st.st_nlink > 1 else 0
                                 rows.append([de.name, 0, size, newest, link, 0])
@@ -875,13 +951,14 @@ class _Walker:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         self.fd, self.buf, self.sel = self.proc.stdout.fileno(), b"", sel
         self.busy, self.pending, self.current, self.last = False, {}, None, 0.0
-        self.lim, self.skip_slow = None, True
+        self.lim, self.skip_slow, self.heard = None, True, False
         sel.register(self.fd, selectors.EVENT_READ, self)
 
-    def start(self, roots, lim, skip_slow, describe, match, private=(), prune=False):
+    def start(self, roots, lim, skip_slow, describe, match, private=(), prune=False,
+              written=False):
         job = {"roots": [list(r) for r in roots], "lim": lim, "skip_slow": skip_slow,
                "describe": [list(r) for r in roots if r in describe], "match": match,
-               "private": [list(r) for r in private], "prune": prune}
+               "private": [list(r) for r in private], "prune": prune, "written": written}
         data = (json.dumps(job) + "\n").encode()
         while data:
             data = data[os.write(self.proc.stdin.fileno(), data):]
@@ -899,16 +976,20 @@ class _Walker:
 
 def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_slow=True,
          match=False, first_lim=None, workers=None, on_no_answer=None, on_skipped=None,
-         on_progress=None, private=(), prune=False):
+         on_progress=None, private=(), prune=False, written=False):
     """Walk folders under `base` in child processes; never touch the file system here.
     prune: only subfolders on_listing returns are walked (children skip not_activity ones).
+    written: "newest" is the last write only, not a new hard link or other permissions.
+    Deleting another hard link of a file moves its change time too: a folder in the Trash
+    with such files would wait there forever.
 
     roots: {rel: ctx}. on_listing(rel, ctx, msg) returns {name: ctx} for subfolders.
     on_no_answer(rel, ctx, why, waited): a folder a child got stuck on ("no-answer") or
     died on ("error"). on_skipped(parent, [(rel, ctx)], why): folders given up without
     trying, after STALLS_PER_PARENT stalls next to them ("parent") or once stalls used up
-    STALL_BUDGET ("budget"). Returns (cut, pending): cut is True when the time limit ended
-    the walk; pending maps every folder not walked to its ctx.
+    STALL_BUDGET ("budget"). Returns (cut, pending): cut says what ended the walk early, the
+    "time" limit or a "helper" (child) that did not start, else None; pending maps every
+    folder not walked to its ctx.
     """
     deadline = time.monotonic() + time_limit
     workers = workers or WALKERS
@@ -926,6 +1007,8 @@ def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_
         queue(rel, first_lim)
 
     def limit_for(w):
+        if not w.heard:  # Python is still starting; no folder is to blame
+            return HELPER_START_LIMIT
         limit = stall_limit
         if w.current is not None and w.current[:-1] in stalls:
             limit = min(limit, SIBLING_STALL_LIMIT)
@@ -949,11 +1032,12 @@ def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_
             batch = [rel]
             while normal and len(batch) < UNITS_PER_JOB and normal[0][1] == lim:
                 batch.append(normal.popleft()[0])
-            w.start(batch, lim, skip_slow, describe, match, private, prune)
+            w.start(batch, lim, skip_slow, describe, match, private, prune, written)
         if guarded and not any(w.busy for w in walkers):  # last, one at a time
             nxt = min(guarded, key=lambda unit: (_guarded(unit[0]), unit[0]))
             guarded.remove(nxt)
-            idle_walker().start([nxt[0]], None, skip_slow, describe, match, private, prune)
+            idle_walker().start([nxt[0]], None, skip_slow, describe, match, private, prune,
+                                written)
 
     def skip(parent, why, test):
         dropped = []
@@ -970,8 +1054,7 @@ def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_
             if on_skipped:
                 on_skipped(p, rows, why)
 
-    def give_up(w, stalled):
-        waited = limit_for(w)
+    def give_up(w, waited, stalled):
         stuck = w.current
         w.close()
         walkers.remove(w)
@@ -1016,12 +1099,12 @@ def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_
                 queue(rel, UNIT_DEPTH)
             w.busy, w.pending, w.current = False, {}, None
 
-    cut = False
+    cut = None
     try:
         while True:
             now = time.monotonic()
             if now >= deadline:
-                cut = True
+                cut = "time"
                 break
             dispatch()
             busy = [w for w in walkers if w.busy]
@@ -1035,15 +1118,16 @@ def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_
                 if not chunk:
                     dead.add(w)
                     continue
-                w.last = time.monotonic()
+                w.last, w.heard = time.monotonic(), True
                 *lines, w.buf = (w.buf + chunk).split(b"\n")
                 for line in lines:
                     handle(w, json.loads(line))
             now = time.monotonic()
             for w in busy:
-                if w in dead or (w.busy and now - w.last >= limit_for(w)):
-                    if not give_up(w, stalled=w not in dead):
-                        cut = True
+                limit = limit_for(w)
+                if w in dead or (w.busy and now - w.last >= limit):
+                    if not give_up(w, limit, stalled=w not in dead):
+                        cut = "helper"
                         break
             if cut:
                 break
@@ -1064,6 +1148,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
     outside_budget = min(OUTSIDE_TIME_LIMIT, time_limit * 0.1) if root else 0
     private = load_private(home) if private is None else private
     private_rels = {tuple(p.split("/")) for p in private}
+    private_as = {_any_capitals(rel): rel for rel in private_rels}  # then as the disk spells it
     items, unknown, not_measured, seen, no_answer = {}, {}, [], set(), []
     pins = []  # Kotlin versions projects name in gradle/libs.versions.toml
     catalogs = []  # every such catalog seen, and whether it could be read
@@ -1105,14 +1190,17 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
             row["part_of"] = "/".join(target.rel)
         not_measured.append(row)
 
+    def nothing(why):  # without the home folder's own list there is no scan to save
+        raise PolicyError(f"{why}, so nothing was measured; try again later")
+
     def on_listing(rel, owner, msg):
         stats["folders"] += 1
         chain = chains.pop(rel, ())
         if "err" in msg:
+            if not rel:
+                nothing("your home folder could not be read")
             if msg["err"] == "gone":
                 return {}
-            if not rel:
-                raise SystemExit(f"{NAME}: cannot read {home}")
             blocked(rel, owner, msg["err"])
             unseen(chain, owner)
             return {}
@@ -1140,8 +1228,9 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
                 continue
             if name != ".git":
                 every = max(every, newest)
-            if crel in private_rels:
+            if private_as and _any_capitals(crel) in private_as:
                 hidden = True
+                private_as[_any_capitals(crel)] = crel
                 item = items[crel] = Item(crel, PRIVATE)
                 (owner if owner is not None else anchor(crel[0])).private_children.append(item)
                 item.bytes += size
@@ -1183,6 +1272,9 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
             projects[rel] = {"newest": 0.0, "newest_all": 0.0, "git": bool(msg.get("g")),
                              "partial": False}
             chain = chain + (rel,)
+        for name, reason in msg.get("x") or ():  # macOS did not let the tool look at these
+            blocked(rel + (name,), owner, reason)
+            unseen(chain, owner)
         if chain:
             for p in chain:
                 d = projects[p]
@@ -1195,6 +1287,9 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
         return subs
 
     def on_no_answer(rel, owner, why, waited):
+        if not rel:
+            nothing("macOS did not answer for your home folder" if why == "no-answer" else
+                    "your home folder could not be read")
         blocked(rel, owner, why)
         unseen(chains.pop(rel, ()), owner)
         no_answer.append(rel)
@@ -1224,19 +1319,20 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
             print(f"  scanning {where}  ({stats['folders']} folders, "
                   f"{fmt_bytes(stats['bytes'])} so far)", file=sys.stderr, flush=True)
 
-    timed_out, pending = walk(home, {(): None}, on_listing, time_limit - outside_budget,
-                              stall_limit,
-                              match=True, first_lim=FIRST_DEPTH, private=private_rels,
-                              on_no_answer=on_no_answer, on_skipped=on_skipped,
-                              on_progress=on_progress if progress else None)
+    cut, pending = walk(home, {(): None}, on_listing, time_limit - outside_budget, stall_limit,
+                        match=True, first_lim=FIRST_DEPTH, private=private_rels,
+                        on_no_answer=on_no_answer, on_skipped=on_skipped,
+                        on_progress=on_progress if progress else None)
+
+    cut_why = (f"after the time limit ({_duration(time_limit)})" if cut == "time" else
+               "because the tool's helper process did not start (is this Mac very busy?)")
+    if () in pending:
+        nothing(f"stopped {cut_why} before your home folder answered")
 
     # What the time limit left out: the items concerned are only partly measured.
     areas = {}
     for rel, owner in pending.items():
         unseen(chains.pop(rel, ()))
-        if not rel:
-            areas[()] = "not started"
-            continue
         (owner if owner is not None else anchor(rel[0])).partial = True
         area = rel[:2] if rel[0] == "Library" and len(rel) >= 2 else rel[:1]
         if rel == area or areas.get(area) != "not started":
@@ -1252,9 +1348,8 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
                for it in all_items if not it.unreadable]
     records.sort(key=lambda r: -r["bytes"])
     reasons = []
-    if timed_out:
-        reasons.append(f"stopped after the time limit ({_duration(time_limit)}); "
-                       "sizes are at least what is shown")
+    if cut:
+        reasons.append(f"stopped {cut_why}; sizes are at least what is shown")
     skipped = sum(r.get("count", 0) for r in not_measured if r["reason"].startswith("skipped"))
     if no_answer or skipped:
         text = (f"macOS did not answer for {len(no_answer)} folder"
@@ -1278,14 +1373,14 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
         "scanned_at_epoch": started,
         "seconds": round(time.monotonic() - t0, 1),
         "complete": not reasons,
-        "timed_out": timed_out,
+        "timed_out": bool(cut),  # stopped early; incomplete_reason says why
         "incomplete_reason": "; ".join(reasons) or None,
         "disk": disk_numbers(home, measured, missing,
                              outside["bytes"] if outside["scanned"] else None),
         "measured_bytes": measured,
         "outside": outside,
         "not_reached": not_reached,
-        "private": sorted(private),
+        "private": sorted(map("/".join, private_as.values())),
         "kinds": {k: sum(r["bytes"] for r in records if r["kind"] == k) for k in KINDS},
         "not_measured": sorted(not_measured, key=lambda r: r["rel"]),
         "kotlin_pins": sorted(pins, key=lambda r: (r["version"], r["project"])),
@@ -1351,6 +1446,9 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
                 m["not_measured"] += 1
                 m["partial"] = True
             return {}
+        if "x" in msg:
+            m["not_measured"] += 1
+            m["partial"] = True
         subs, depth = {}, len(loc)
         for name, kind, size, _newest, link, _ in msg.get("e") or ():
             if kind == 2:
@@ -1515,8 +1613,8 @@ def diff_scans(prev, cur):
         return {"since": None, "available": False, "reason": "first scan"}
     out = {"since": prev.get("scanned_at"), "since_epoch": prev.get("scanned_at_epoch")}
     if prev.get("timed_out", not prev.get("complete")) or cur.get("timed_out"):
-        out.update(available=False, reason="one of the two scans stopped early at its time "
-                                           "limit, so changes are not compared")
+        out.update(available=False, reason="one of the two scans stopped early, so "
+                                           "changes are not compared")
         return out
     private = cur.get("private", [])
     before = {r["rel"]: r for r in prev.get("items", [])
@@ -1723,7 +1821,7 @@ def render_scan(result, changes):
             out.append(f"  ... and {len(rows) - TEXT_TOP} more")
     if result.get("not_reached"):
         out.append("")
-        out.append("Not reached before the time limit (sizes there are missing or partial):")
+        out.append("Not reached before the scan ended (sizes there are missing or partial):")
         for r in result["not_reached"][:10]:
             out.append(f"  {disp(r['rel'])} ({r['status']})")
         if len(result["not_reached"]) > 10:
@@ -2306,6 +2404,8 @@ def _rule_text(rule, item_id=None):
     if rule["action"] == "clean":
         if item_id == DOCKER_TESTCONTAINERS.id:
             return f"clean when stopped over {_days_text(rule['older_than_days'])}"
+        if item_id == TRASHED.id:
+            return f"clean when in the Trash {_days_text(rule['older_than_days'])}"
         return f"clean when unused {rule['older_than_days']} days"
     return rule["action"]
 
@@ -2322,6 +2422,7 @@ def _item_rel(home, arg):
     rel = os.path.relpath(os.path.normpath(path), home).replace(os.sep, "/")
     if rel == "." or rel == ".." or rel.startswith("../"):
         raise PolicyError(f"{arg} is not inside your home folder")
+    rel = _as_on_disk(home, rel)
     folder = _inside(rel, load_private(home))
     if folder and folder != rel:
         raise PolicyError(f"{disp(folder)} is private: nothing inside it gets a rule")
@@ -2352,9 +2453,9 @@ def rel_id(home, rel):
 
 
 def _where(entry):
-    """Where an entry's items are: a path under home, or (docker volumes) for what only
-    the docker command reaches."""
-    return entry.pattern if entry in (DOCKER_VOLUMES, DOCKER_TESTCONTAINERS) else "~/" + entry.pattern
+    """Where an entry's items are: a path under home, or (docker volumes) for what no
+    path names."""
+    return entry.pattern if entry.pattern.startswith("(") else "~/" + entry.pattern
 
 
 def cmd_policy(args, home):
@@ -2707,7 +2808,7 @@ def _private_rel(home, arg):
     if rel == "." or rel == ".." or rel.startswith(".." + os.sep) or os.path.isabs(rel):
         raise PolicyError("a private folder must be inside your home folder, and not the "
                           "home folder itself")
-    return rel.replace(os.sep, "/")
+    return _as_on_disk(home, rel.replace(os.sep, "/"))
 
 
 def scrub_saved(home, folder):
@@ -2776,31 +2877,30 @@ def cmd_private(args, home):
             print(disp(f))
         return 0
     rel = _private_rel(home, args.path)
-    if args.private_cmd == "add":
-        already = rel in folders
-        if not already:
-            folders.append(rel)
-            _write_json(path, {"about": PRIVATE_ABOUT, "folders": sorted(folders)})
-            scrub_saved(home, rel)
-        # Retry a failed rewrite without invalidating later dry runs.
-        try:
-            trim_clean_log(home, rel)
-        except OSError as exc:
-            raise PolicyError(f"{disp(rel)} is private, but the clean log could not be rewritten "
-                              f"({exc.strerror}). Please try again with `private add`.")
-        if already:
-            print(f"{disp(rel)} is already private.")
-            return 0
+    same = {f for f in folders if f == rel or _as_on_disk(home, f) == rel}
+    if args.private_cmd == "remove":
+        if not same:
+            print(f"{disp(rel)} was not private.")
+            return 1
+        _write_json(path, {"about": PRIVATE_ABOUT, "folders": sorted({*folders} - same)})
+        print(f"{disp(rel)} is no longer private; the next scan lists what is inside it.")
+        return 0
+    already = same == {rel}
+    if not already:  # new, or saved with other capitals, which an older version did not hide
+        _write_json(path, {"about": PRIVATE_ABOUT, "folders": sorted({*folders} - same | {rel})})
+        scrub_saved(home, rel)
+    # Retry a failed rewrite without invalidating later dry runs.
+    try:
+        trim_clean_log(home, rel)
+    except OSError as exc:
+        raise PolicyError(f"{disp(rel)} is private, but the clean log could not be rewritten "
+                          f"({exc.strerror}). Please try again with `private add`.")
+    if already:
+        print(f"{disp(rel)} is already private.")
+    else:
         note = "" if os.path.isdir(os.path.join(home, rel)) else " (it does not exist yet)"
         print(f"{disp(rel)} is private{note}: scans show only its total size, and nothing "
               "inside it is ever listed, saved or cleaned.")
-        return 0
-    if rel not in folders:
-        print(f"{disp(rel)} was not private.")
-        return 1
-    folders.remove(rel)
-    _write_json(path, {"about": PRIVATE_ABOUT, "folders": folders})
-    print(f"{disp(rel)} is no longer private; the next scan lists what is inside it.")
     return 0
 
 
@@ -2808,7 +2908,8 @@ def cmd_private(args, home):
 
 def _blank_measure():
     return {"bytes": 0, "newest": 0.0, "unreadable": False, "mount": False, "timeout": False,
-            "missing": False, "link": False, "no_answer": False, "private": False, "git": []}
+            "missing": False, "link": False, "no_answer": False, "private": False, "git": [],
+            "bare": []}  # bare: maybe a bare git repository (see chat_git_check)
 
 
 def unit_of(container, parents, rel):
@@ -2826,10 +2927,11 @@ def unit_of(container, parents, rel):
     return None if unit in parents else container + unit
 
 
-def measure_many(home, rels, time_limit, stall_limit, units=None, private=()):
+def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), written=False):
     """Size, newest change and git folders of items, read by the child walker. For a
     container (units: {rel: unit parents}), also the same per unit, under "units".
-    private: folders ("a/b") only totalled, never listed; "private" marks what holds one."""
+    private: folders ("a/b") only totalled, never listed; "private" marks what holds one.
+    written: as for walk."""
     units = {r: {tuple(q.split("/")) if q else () for q in qs}
              for r, qs in (units or {}).items()}
     deadline = time.monotonic() + time_limit
@@ -2872,11 +2974,19 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=()):
                 for t in ((m, p) if p is not m else (m,)):
                     t["bytes"] += msg["p"][0]
                 return {}
+            for name, _reason in msg.get("x") or ():
+                part(root, rel + (name,))["unreadable"] = True
+            # looks like a bare repository, and is no part of the repository around it
+            if {"objects", "refs"} <= {row[0].lower() for row in msg.get("e") or ()} and not any(
+                    name.lower() == ".git"
+                    and _is_repository(os.path.join(home, *rel[:n])) is not False
+                    for n, name in enumerate(rel)):
+                part(root, rel)["bare"].append(os.path.join(home, *rel))
             subs = {}
             for name, kind, size, newest, link, _markers in msg.get("e") or ():
                 crel = rel + (name,)
                 p = part(root, crel, kind != 0)
-                if name == ".git":
+                if name.lower() == ".git":  # git finds .GIT too where the disk does
                     part(root, rel)["git"].append(os.path.join(home, *rel))
                 if kind == 2:
                     p["mount"] = True
@@ -2904,14 +3014,14 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=()):
             for rel, root in rows:
                 part(root, rel)["no_answer"] = True
 
-        timed_out, _pending = walk(home, {r: r for r in batch}, on_listing,
-                                   max(0.0, deadline - time.monotonic()), stall_limit,
-                                   describe=True, skip_slow=False, on_no_answer=on_no_answer,
-                                   on_skipped=on_skipped,
-                                   private={tuple(f.split("/")) for f in private})
-        if timed_out:
+        cut, _pending = walk(home, {r: r for r in batch}, on_listing,
+                             max(0.0, deadline - time.monotonic()), stall_limit,
+                             describe=True, skip_slow=False, on_no_answer=on_no_answer,
+                             on_skipped=on_skipped,
+                             private={tuple(f.split("/")) for f in private}, written=written)
+        if cut:
             for r in batch + todo:
-                res[r]["timeout"] = True
+                res[r]["timeout"] = cut
             break
     return res
 
@@ -2929,6 +3039,8 @@ def check_path(home, path, container=False):
         st = os.lstat(path)
     except FileNotFoundError:
         return "already gone"
+    except OSError:
+        return NOT_SHOWN
     if stat.S_ISLNK(st.st_mode):
         target = os.path.realpath(path)
         if not target.startswith(home + os.sep):
@@ -2939,18 +3051,31 @@ def check_path(home, path, container=False):
     return None
 
 
+# What `git rev-parse --local-env-vars` lists: set by whoever started this tool, they would
+# make git answer for another repository.
+GIT_LOCAL_ENV = {
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"}
+
+
 def _git_proc(repo, *argv, timeout=60):
     # The repo may sit inside a downloaded cache, so switch off what its own config
     # could make git run, and any network transport. GIT_OPTIONAL_LOCKS=0 keeps
-    # `git status` from writing the index.
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    # `git status` from writing the index. The ceiling keeps it from answering for a
+    # repository further up.
+    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", LC_ALL="C",
+               GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1",
+               GIT_CEILING_DIRECTORIES=os.path.dirname(repo))
     hardening = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
                  "-c", "core.untrackedCache=false", "-c", "protocol.allow=never",
                  "-c", "log.showSignature=false"]
     try:
         return subprocess.run(["git"] + hardening + ["-C", repo] + list(argv),
-                              capture_output=True,
-                              text=True, env=env, timeout=timeout, stdin=subprocess.DEVNULL)
+                              capture_output=True, text=True, errors="surrogateescape",
+                              env=env, timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -3185,15 +3310,39 @@ def remove_worktree(home, path, planned=None, private=()):
     return None, f"git worktree remove refused: {err}", False
 
 
+def _is_repository(folder):
+    """Whether the .git in `folder` is a repository or points to one. False for a file that
+    is no pointer and for a folder with neither HEAD nor objects; None: cannot tell (a link
+    is not followed)."""
+    path = os.path.join(folder, ".git")
+    try:
+        st = os.lstat(path)
+        if stat.S_ISDIR(st.st_mode):
+            return not {"head", "objects"}.isdisjoint(map(str.lower, os.listdir(path)))
+        if not stat.S_ISREG(st.st_mode):
+            return None if stat.S_ISLNK(st.st_mode) else False
+        if getattr(st, "st_flags", 0) & SF_DATALESS:
+            return None
+        with open(path, "rb") as f:
+            return f.read(7) == b"gitdir:"
+    except OSError:
+        return None
+
+
 def git_check(home, path, git_dirs):
     """Refuse git projects with unsaved work inside the item, and files git tracks."""
     for repo in git_dirs:
-        name = disp(os.path.relpath(repo, home))
+        name, known = disp(os.path.relpath(repo, home)), _is_repository(repo)
+        if known is False:
+            continue
+        if known is None or _git(repo, "rev-parse", "--git-dir") is None:
+            return f"git project {name} could not be checked"
         if _repo_config_runs_programs(repo):
             return f"git project {name} sets programs for git to run in its own config"
         # Submodules are not entered here: each is a .git of its own in the walk, and
         # gets this same check, config gate first.
-        status = _git(repo, "status", "--porcelain", "--ignore-submodules=all")
+        status = _git(repo, "status", "--porcelain", "--untracked-files=normal",
+                      "--ignore-submodules=all")
         staged = _staged(repo)  # a staged submodule pointer, which that hides
         if status is None or staged is None:
             return f"git project {name} could not be checked"
@@ -3206,14 +3355,17 @@ def git_check(home, path, git_dirs):
             return (f"git project {name} skips some of its files when it looks for changes "
                     "(assume-unchanged or skip-worktree)")
         unpushed = _git(repo, "log", "--branches", "--not", "--remotes", "--oneline", "-n", "1")
-        if unpushed is None or unpushed.strip():
-            return f"git project {name} has commits that are not pushed"
         stashes = _git(repo, "stash", "list")
-        if stashes is None or stashes.strip():
+        if unpushed is None or stashes is None:
+            return f"git project {name} could not be checked"
+        if unpushed.strip():
+            return f"git project {name} has commits that are not pushed"
+        if stashes.strip():
             return f"git project {name} has stashed changes"
     parent = os.path.dirname(path)
     while True:
-        if os.path.lexists(os.path.join(parent, ".git")):
+        if (os.path.lexists(os.path.join(parent, ".git"))
+                and _is_repository(parent) is not False):
             tracked = _git(parent, "ls-files", "-z", "--", os.path.relpath(path, parent))
             if tracked is None:
                 return "inside a git project that could not be checked"
@@ -3226,15 +3378,85 @@ def git_check(home, path, git_dirs):
     return None
 
 
+def chat_git_check(home, path, git_dirs, bare):
+    """git_check for one Orca chat's scratch folder. Repositories below a pytest-of-* folder
+    are leftovers of test runs: they do not count and git is not asked about them. In the
+    others, commits on no branch count as unpushed too: agents often work that way, and a
+    worktree elsewhere needs the repository where it is. bare: folders that look like a bare
+    repository; with a commit in it, such a one stays."""
+    git_dirs, bare = ([repo for repo in repos
+                       if not any(part.startswith("pytest-of-")
+                                  for part in os.path.relpath(repo, path).split(os.sep)[:-1])]
+                      for repos in (git_dirs, bare))
+    reason = git_check(home, path, git_dirs)  # first: it refuses a config that runs programs
+    for repo in git_dirs if reason is None else ():
+        if _is_repository(repo) is False:
+            continue
+        name, inside = disp(os.path.relpath(repo, home)), os.path.realpath(path) + os.sep
+        common = _git(repo, "rev-parse", "--git-common-dir")
+        trees = _git(repo, "worktree", "list", "--porcelain", "-z")
+        if not common or trees is None:
+            return f"git project {name} could not be checked"
+        # its history is in this folder: moved, it is lost for the worktrees elsewhere, and so
+        # is a commit that only a worktree still names, there or not
+        if os.path.realpath(os.path.join(repo, common.rstrip("\n"))).startswith(inside):
+            heads = set()
+            for block in trees.split("\0\0"):
+                tree, *rest = block.split("\0")
+                tree = tree[len("worktree "):]
+                # the folder itself counts as inside: it may be the repository
+                if tree and not (os.path.realpath(tree) + os.sep).startswith(inside) and (
+                        # locked: on a disk that is not always there. A line break in the
+                        # name may have been another one, as Python reads \r as \n
+                        any(field.split(" ")[0] == "locked" for field in rest)
+                        or "\n" in tree or not _is_gone(tree)):
+                    return f"git project {name} has a worktree outside this folder"
+                head = next((f[len("HEAD "):] for f in rest if f.startswith("HEAD ")), "")
+                if head.strip("0"):
+                    heads.add(head)
+                elif head and not any(f.startswith("branch ") for f in rest):
+                    # only zeros: a branch without a commit yet, or a HEAD git cannot read
+                    return f"git project {name} could not be checked"
+        elif (_git(repo, "symbolic-ref", "-q", "HEAD") or "").startswith("refs/heads/"):
+            continue  # on a branch, which git_check compared
+        else:  # the other worktrees of a repository elsewhere lose nothing
+            heads = {"HEAD"}
+        loose = _git(repo, "log", "-n", "1", "--oneline", *sorted(heads), "--not", "--branches",
+                     "--remotes") if heads else ""
+        if loose is None:
+            return f"git project {name} could not be checked"
+        if loose.strip():
+            return f"git project {name} has commits on no branch (detached HEAD), not pushed"
+    for repo in bare if reason is None else ():
+        if not os.path.lexists(os.path.join(repo, "HEAD")):
+            continue
+        commit = _git(repo, "rev-list", "--all", "-n", "1")
+        name = disp(os.path.relpath(repo, home))
+        if commit is None:
+            return f"bare git repository {name} could not be checked"
+        if commit.strip():
+            return f"it holds a bare git repository, {name}"
+    return reason
+
+
 def _measure_reason(m):
     """Why a measured item (or unit) cannot be removed, before age, or None."""
     if m["no_answer"]:
         return "macOS did not answer while checking it (privacy prompt?)"
     if m["timeout"]:
-        return "ran out of time checking it"
+        return ("ran out of time checking it" if m["timeout"] == "time" else
+                "the tool's helper process did not start to check it")
     if m["missing"]:
         return "already gone"
     return None
+
+
+def _whole_problem(m):
+    """_measure_reason, or why the measuring did not see all of the item, or None."""
+    return (_measure_reason(m)
+            or ("could not look inside all of it" if m["unreadable"] else None)
+            or ("another disk is mounted inside it" if m["mount"] else None)
+            or ("it is or holds a private folder" if m["private"] else None))
 
 
 def last_commit(repo):
@@ -3264,6 +3486,8 @@ def project_activity(home, rel, time_limit, stall_limit, private):
         if "p" in msg:  # a private folder: what changed in it is not known
             state["ok"] = False
             return {}
+        if "x" in msg:
+            state["ok"] = False
         rows = msg.get("e") or ()
         names, subs = {row[0] for row in rows}, {}
         for name, kind, _size, newest, _link, markers in rows:
@@ -3337,7 +3561,7 @@ def scan_gap(scan, rel):
             continue  # another volume is not measured on purpose; clean checks mounts
         if g == "" or rel == g or rel.startswith(g + "/") or g.startswith(rel + "/"):
             if reason == "not-reached":
-                text = "the time limit ended the scan before it got there"
+                text = "the scan ended before it got there"
             elif reason and reason.startswith("skipped"):
                 text = "macOS did not answer next to it"
             else:
@@ -3348,11 +3572,13 @@ def scan_gap(scan, rel):
     return None
 
 
-def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=False):
+def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=False,
+               in_use=None):
     """Rows of what `clean` would remove (remove=True) and what it leaves, with reasons.
     A container's row becomes one row per unit (see `units` in the catalog).
     fresh (for --apply): read again what the scan recorded and a removal depends on,
-    the Kotlin pins and when projects were last used; what cannot be read stays."""
+    the Kotlin pins and when projects were last used; what cannot be read stays.
+    in_use: this run's in_use_check."""
     now = _now()
     stall_limit = STALL_LIMIT if stall_limit is None else stall_limit
     private = sorted(set(load_private(home)) | set(scan.get("private", [])))
@@ -3367,7 +3593,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
         return rules[rec["rel"]]
 
     def blocking(rel, rebuildable_ok=False):
-        """A record inside `rel` that this clean must not remove with it, or None.
+        """What inside `rel` this clean must not remove with it, in words, or None.
         rebuildable_ok: build output (node_modules ...) may go with it unless kept."""
         for other in records.values():
             if other["rel"].startswith(rel + "/"):
@@ -3376,7 +3602,10 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                 if o_entry.kind in NEVER_CLEAN or o_entry.protected or (
                         o_rule["action"] != "clean" and not only and not ok) or (
                         o_rule["action"] == "keep"):
-                    return other, o_entry
+                    return (f"it holds {disp(other['rel'])} ({o_entry.kind}), which your "
+                            "policy does not clean")
+                if o_entry.units:  # its rule decides about its parts, never about all of it
+                    return f"it holds {disp(other['rel'])}, which is only cleaned part by part"
         return None
 
     targets, recent, unread = [], {"count": 0, "bytes": 0}, []
@@ -3445,10 +3674,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
             # what the scan recorded inside it (and checks below rely on) is not complete
             reason = scan_gap(scan, rec["rel"])
         if reason is None and not entry.units:
-            found = blocking(rec["rel"], rebuildable_ok=entry is WORKTREE)
-            if found:
-                reason = (f"it holds {disp(found[0]['rel'])} ({found[1].kind}), "
-                          f"which your policy does not clean")
+            reason = blocking(rec["rel"], rebuildable_ok=entry is WORKTREE)
         row["reason"] = reason
         if reason is None:
             to_measure.append(row)
@@ -3483,7 +3709,10 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                 reason = "it holds a private folder outside its parts"
             else:
                 unit_rows[row["rel"]] = _unit_rows(home, row, r, m["units"], only, now,
-                                                   blocking, recent, pinned(), policy,
+                                                   blocking, recent,
+                                                   in_use or in_use_check()
+                                                   if row["id"] == CHAT_SCRATCH
+                                                   else pinned(), policy,
                                                    lambda rel: scan_gap(scan, rel))
                 reason = "a container: its parts are judged one by one"
         elif reason is None:
@@ -3502,7 +3731,8 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                     if not only and row["days_unchanged"] < r["older_than_days"]:
                         reason = (f"in use {row['days_unchanged']} days ago (its last commit "
                                   "or a file in it)")
-                    elif any(g != row["path"] for g in m["git"]):
+                    elif any(g != row["path"] and _is_repository(g) is not False
+                             for g in m["git"]):
                         reason = "it holds another git project"
                     else:
                         reason = git_check(home, row["path"], [])
@@ -3523,11 +3753,16 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
         row["reason"] = reason
     if unit_rows:
         rows = [u for row in rows for u in unit_rows.get(row["rel"], [row])]
-    going = [row["rel"] for row in rows if row["id"] == WORKTREE.id and row["reason"] is None]
+    # What lies inside another thing that goes, goes with it: moved on its own before, it
+    # would be a write in that thing, which then stays in the Trash for ever.
+    going = {row["rel"]: row["id"] for row in rows if row["reason"] is None}
     for row in rows:
-        around = next((w for w in going if row["rel"].startswith(w + "/")), None)
+        parts = row["rel"].split("/")
+        around = next((up for up in ("/".join(parts[:n]) for n in range(1, len(parts)))
+                       if up in going), None)
         if around and row["reason"] is None:
-            row["reason"] = f"goes with the git worktree {disp(around)} around it"
+            what = "the git worktree " if going[around] == WORKTREE.id else ""
+            row["reason"] = f"goes with {what}{disp(around)} around it"
         row["remove"] = row["reason"] is None
     return rows, recent
 
@@ -3564,7 +3799,9 @@ def read_catalogs_again(home, scan, private, time_limit, stall_limit):
         elif "p" in msg:
             res[project] = None
         else:
-            res[project] = msg["kv"] if "kv" in msg else []  # no catalog now: names nothing
+            # no catalog now: names nothing
+            res[project] = msg["kv"] if "kv" in msg else [] if VERSION_CATALOG not in {
+                name for name, _reason in msg.get("x") or ()} else None
         return {}
 
     def failed(rel, project, *_args):
@@ -3626,6 +3863,75 @@ def pin_check(scan, fresh=None):
     return test
 
 
+CHAT_SCRATCH = "orca-chat-scratch"
+LSOF = "/usr/sbin/lsof"
+# What lsof writes in place of a name when it could not look at something, and still exits 0.
+# A file or a program that is gone by then is no failure, and "Invalid argument" is what it
+# writes for a program that has no file open at all.
+LSOF_FAILED = re.compile(r"(?!FD info error: Invalid argument)[^/\s]+ info error: |"
+                         r"no more information|"
+                         r"vnode: (?!FD unavailable|process unavailable)")
+LOOK_MAX_AGE = 5  # seconds a look at the files in use counts
+
+
+def files_in_use():
+    """The working folder and every open file of the running programs macOS lets this account
+    see, or None when the look failed: an answer without a name for this very process, or with
+    an error in place of a name, is not a whole one."""
+    try:
+        done = subprocess.run([LSOF, "-w", "-n", "-P", "-F", "pn"],
+                              capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
+                              env=dict(os.environ, LC_ALL="en_US.UTF-8"))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    names, program, seen = [], None, set()
+    for line in done.stdout.decode("utf-8", "replace").split("\n"):
+        if line.startswith("p"):
+            program = line[1:]
+        elif line.startswith("n"):
+            names.append(line[1:])
+            seen.add(program)
+    if done.returncode or str(os.getpid()) not in seen or any(map(LSOF_FAILED.match, names)):
+        return None
+    return names
+
+
+def in_use_check():
+    """A test for one unit, like pin_check: whether a running program uses something in it.
+    Looks at all programs at the first question, and again once that is LOOK_MAX_AGE old, or
+    when the answer must be `fresh`."""
+    look = {}
+
+    def test(_entry_id, key, fresh=False):
+        if not look or (look["names"] is not None  # one that failed is not tried again
+                        and (fresh or time.monotonic() - look["at"] > LOOK_MAX_AGE)):
+            look.update(names=files_in_use(), at=time.monotonic())
+        if look["names"] is None:
+            return "could not see which files running programs use"
+        # by its path under home: macOS may write what is before that in another way
+        inside = "/" + "/".join(key) + "/"
+        # lsof writes a line break, a backslash or a new emoji in its own way (\n, \\, \xf0):
+        # whatever stands in the place of such a character counts as that character. Each
+        # fixed piece counts where it first comes and is not tried further on, which is what
+        # the lookahead is for: a long name has practically endless combinations.
+        first, *rest = map(re.escape, re.split(r"[^ -\[\]-~]+", inside))
+        inside = re.compile(first + "".join(f"(?=(?P<g{n}>[^/]*?{piece}))(?P=g{n})"
+                                            for n, piece in enumerate(rest)))
+        return ("a running program uses it" if any(inside.search(f + "/") for f in look["names"])
+                else None)
+    return test
+
+
+def chat_check_again(home, row, private, in_use, time_limit, stall_limit):
+    """Why a chat's folder must stay after all, or None: asked directly before it is moved,
+    which may be minutes after build_plan checked it."""
+    key = tuple(row["rel"].split("/"))
+    m = measure_many(home, [key], time_limit, stall_limit, private=private)[key]
+    return (_whole_problem(m) or ("it changed while the clean ran"
+                                  if m["newest"] != row["last_changed_epoch"] else None)
+            or chat_git_check(home, row["path"], m["git"], m["bare"]) or in_use(row["id"], key))
+
+
 def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, policy,
                gap=lambda rel: None):
     """One row per unit of a container. Units that changed recently are only counted.
@@ -3637,7 +3943,8 @@ def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, poli
         own = (policy.get("paths") or {}).get(rel)
         r = dict(own) if own else rule
         unit = dict(row, rel=rel, path=os.path.join(home, *key), bytes=m["bytes"],
-                    days_unchanged=days_since(m["newest"], now), part_of=row["rel"])
+                    days_unchanged=days_since(m["newest"], now), part_of=row["rel"],
+                    last_changed_epoch=m["newest"])
         if own:
             unit["rule"] = _rule_text(r)
         reason = _measure_reason(m) or check_path(home, unit["path"])
@@ -3659,15 +3966,11 @@ def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, poli
                 recent["count"] += 1
                 recent["bytes"] += m["bytes"]
                 continue
-            elif pinned(row["id"], key):
-                reason = pinned(row["id"], key)
-            else:
-                found = blocking(rel)
-                if found:
-                    reason = (f"it holds {disp(found[0]['rel'])} ({found[1].kind}), "
-                              f"which your policy does not clean")
-                else:
-                    reason = git_check(home, unit["path"], m["git"])
+            else:  # each asked once: a second look at running programs may differ
+                reason = pinned(row["id"], key) or blocking(rel) or (
+                    chat_git_check(home, unit["path"], m["git"], m["bare"])
+                    if row["id"] == CHAT_SCRATCH
+                    else git_check(home, unit["path"], m["git"]))
         unit["reason"] = reason
         out.append(unit)
     return out
@@ -3680,26 +3983,54 @@ def _plan_file(home, by="terminal"):
                         else f"clean-plan-{by}.json")
 
 
-def _trash_dest(trash, name):
-    dest = os.path.join(trash, name)
-    if not os.path.lexists(dest):
-        return dest
+def _rename_new(path, dest):
+    """os.rename, but FileExistsError when something is at `dest`: os.rename replaces a file
+    or an empty folder there."""
+    if not ctypes.CDLL(None, use_errno=True).renamex_np(
+            os.fsencode(path), os.fsencode(dest), 4):  # RENAME_EXCL
+        return
+    code = ctypes.get_errno()
+    if code != errno.ENOTSUP:
+        raise OSError(code, os.strerror(code), path)
+    # This disk cannot refuse: take the name first, then replace what was put there here.
+    folder = stat.S_ISDIR(os.lstat(path).st_mode)
+    if folder:
+        os.mkdir(dest, 0o700)
+    else:
+        os.close(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    try:
+        os.rename(path, dest)
+    except OSError as exc:
+        with contextlib.suppress(OSError):  # leave nothing behind, but what is not empty
+            if folder:
+                os.rmdir(dest)
+            elif not os.lstat(dest).st_size:
+                os.unlink(dest)
+        if exc.errno == errno.ENOTEMPTY:  # somebody uses the name now, so it is taken
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dest) from exc
+        raise
+
+
+def _into_trash(path, trash, name):
+    """Move `path` into the Trash under the first free name, and return where it is then."""
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H.%M.%S")
-    n = 0
-    while True:
-        dest = os.path.join(trash, f"{name} {stamp}" + (f" {n}" if n else ""))
+    for n in itertools.count():
+        end = ("", f" {stamp}")[n] if n < 2 else f" {stamp} {n - 1}"
+        dest = os.path.join(trash, name + end)
         if not os.path.lexists(dest):
-            return dest
-        n += 1
+            with contextlib.suppress(FileExistsError):  # it appeared just now
+                _rename_new(path, dest)
+                return dest
 
 
 def _delete(path):
     def retry(func, p, _exc):
         # A read-only folder (Go's module cache) blocks removal: make it writable and
-        # try once more. Never chmod through a link.
+        # try once more. Never chmod through a link, nor a file: it may be a hard link,
+        # and its other name keeps the permissions it is given here.
         for target in (os.path.dirname(p), p):
             try:
-                if not os.path.islink(target):
+                if os.path.isdir(target) and not os.path.islink(target):
                     os.chmod(target, 0o700)
             except OSError:
                 pass
@@ -3714,21 +4045,55 @@ def _delete(path):
         os.unlink(path)
 
 
-def remove_item(home, path, rel, record):
-    """Move to the Trash when possible, otherwise delete. Returns what happened."""
+def _volume_id(path):
+    """The UUID of the volume `path` is on, or None. (st_dev is no proof: macOS may number
+    the disks differently after a restart.)"""
+    raw = _attribute(path, 0, 0x80040000, 16)  # ATTR_VOL_UUID
+    return str(uuid.UUID(bytes=raw)) if raw and raw != bytes(16) else None
+
+
+def thing_identity(path):
+    """What tells the thing at `path` from every other, read from the thing itself, or None:
+    its volume, its inode, when it was made, and "changed" (ctime), which moves on whenever
+    it is renamed, moved, or something is added to or removed from it."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    volume = _volume_id(path)
+    return volume and {"volume": volume, "inode": st.st_ino, "born": st.st_birthtime,
+                       "changed": st.st_ctime_ns}
+
+
+def _same_thing(a, b):
+    return all(a[k] == b[k] for k in ("volume", "inode", "born"))
+
+
+def remove_item(home, path, rel, record, trash_only=False):
+    """Move to the Trash when possible, otherwise delete (trash_only: leave it). Returns what
+    happened. record gets where it is in the Trash and, when that is certain, its identity
+    there."""
     reason = check_path(home, path)
     if reason:
         return None, reason
     if rel.split("/")[0] != ".Trash":
         trash = os.path.join(home, ".Trash")
+        before = thing_identity(path)
         try:
             os.makedirs(trash, mode=0o700, exist_ok=True)
-            dest = _trash_dest(trash, os.path.basename(path))
-            os.rename(path, dest)
-            record["trash"] = disp(os.path.relpath(dest, home))
-            return "moved to the Trash", None
+            dest = _into_trash(path, trash, os.path.basename(path))
         except OSError:
             pass
+        else:
+            record["trash"] = disp(os.path.relpath(dest, home))
+            moved = thing_identity(dest)
+            # a disk that does not note the move could not show a later one either
+            if before and moved and _same_thing(before, moved) and (
+                    moved["changed"] > before["changed"]):
+                record["identity"] = moved
+            return "moved to the Trash", None
+    if trash_only:
+        return None, "could not move it to the Trash"
     try:
         _delete(path)
     except OSError as exc:
@@ -4232,15 +4597,26 @@ class CleanLog:
                 print("Disk still full. The clean log may be incomplete.", file=sys.stderr)
 
 
+def _valid_identity(i):
+    return (isinstance(i, dict) and isinstance(i.get("volume"), str)
+            and isinstance(i.get("born"), float) and isinstance(i.get("inode"), int)
+            and isinstance(i.get("changed"), int) and 0 < i["changed"] < 2**63)
+
+
 def _valid_item(row):
     size = row.get("bytes")
     return (isinstance(row.get("name"), str) and isinstance(row.get("kind"), str)
             and (size is None or isinstance(size, int) and 0 <= size < 2**64)
+            and ("identity" not in row or _valid_identity(row["identity"]))
+            and ("looked" not in row or isinstance(row["looked"], float)
+                 and 0 < row["looked"] < math.inf)
             and all(isinstance(row.get(k, ""), str) for k in
-                    ("status", "container", "container_name", "image", "trash")))
+                    ("status", "container", "container_name", "image", "trash", "was", "moved")))
 
 
-def _clean_events(path):
+def _clean_events(path, damaged=None):
+    """{run id: its events}. damaged: a list that gets the damaged lines, instead of a
+    message for each."""
     runs = {}
     if not os.path.exists(path):
         return runs
@@ -4266,40 +4642,60 @@ def _clean_events(path):
                 else:
                     raise ValueError
             except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
-                print("Skipped a damaged line in the clean log.", file=sys.stderr)
+                if damaged is None:
+                    print("Skipped a damaged line in the clean log.", file=sys.stderr)
+                else:
+                    damaged.append(line)
     return runs
 
 
 def _hide_paths(items, folders):
     for r in items:
-        if r["kind"] in ("path", "worktree", "private folder"):
+        if r["kind"] in ("path", "worktree", "private folder", "trash item"):
             rel = r["name"][2:]
-            folder = _inside(rel, folders)
+            folder = _inside(rel, folders) or _inside(r.get("was", "~/")[2:], folders)
             if folder and (r["kind"] != "private folder" or rel != folder):
                 continue
         if "trash" in r and _inside(r["trash"][2:], folders):
             del r["trash"]
+            r.pop("identity", None)
+            r.pop("looked", None)
         if any(disp(f) + "/" in r.get("status", "") for f in folders):
             r["status"] = "skipped (private folder)"
         yield r
 
 
-def trim_clean_log(home, folder=None):
+def _only_waiting(home, events):
+    """An old run cut down to what may still wait in the Trash; [] when nothing does."""
+    left = []
+    for e in events[1:]:
+        items = [r for r in e["items"] if r.get("identity") and r.get("trash")
+                 and trash_problem(home, r["trash"], r) not in (GONE, REPLACED)]
+        if items or e["event"] == "end":
+            left.append(dict(e, items=items))
+    return [dict(events[0], items=[])] + left if any(e["items"] for e in left) else []
+
+
+def trim_clean_log(home, folder=None, repair=False):
+    """Keep the newest runs whole, up to the limits, and of the older ones what still waits
+    in the Trash. folder: hide what was in it. repair: drop damaged lines, and say so."""
     path = clean_log_path(home)
     if not os.path.exists(path):
         return
-    runs = _clean_events(path)
-    if not folder and len(runs) <= CLEAN_LOG_RUNS and os.stat(path).st_size <= CLEAN_LOG_BYTES:
+    damaged = [] if repair else None
+    runs = _clean_events(path, damaged)
+    if not (folder or damaged or len(runs) > CLEAN_LOG_RUNS
+            or os.stat(path).st_size > CLEAN_LOG_BYTES):
         return
     kept, size = [], 0
-    for events in reversed(list(runs.values())[-CLEAN_LOG_RUNS:]):
+    for n, events in enumerate(reversed(list(runs.values()))):
         if folder:
             for e in events:
                 e["items"] = list(_hide_paths(e["items"], [folder]))
         data = b"".join(map(_clean_line, events))
         size += len(data)
-        if kept and size > CLEAN_LOG_BYTES:  # always keep the newest run whole
-            break
+        if n and (n >= CLEAN_LOG_RUNS or size > CLEAN_LOG_BYTES):  # the newest stays whole
+            data = b"".join(map(_clean_line, _only_waiting(home, events)))
         kept.append(data)
     with tempfile.NamedTemporaryFile(dir=state_dir(home), delete=False) as tmp:
         try:
@@ -4310,6 +4706,10 @@ def trim_clean_log(home, folder=None):
         finally:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp.name)
+    if damaged:
+        print(f"Removed {len(damaged)} damaged line{'s' if len(damaged) != 1 else ''} from the "
+              "clean log. What only they named stays in the Trash until you empty it.",
+              file=sys.stderr)
 
 
 def _clean_log_lines(run):
@@ -4329,7 +4729,8 @@ def _clean_log_lines(run):
         # Keep failures and uncertain outcomes next to the individual names.
         uncertain = status in ("planned, result not known", "not known", "removal not known",
                                "docker did not confirm removal", "could not remove it")
-        if (kind in ("path", "worktree", "volume", "container") and not r.get("removed")
+        if (kind in ("path", "worktree", "volume", "container", "trash item")
+                and not r.get("removed")
                 and not uncertain and not status.startswith("git worktree remove")):
             reason = status.removeprefix("dry run: ").removeprefix("skipped, ")
             left[reason].append(r.get("bytes"))
@@ -4337,6 +4738,8 @@ def _clean_log_lines(run):
         if status == "docker did not confirm removal":
             status = "removal not confirmed by Docker"
         dest = " -> " + r["trash"] if r.get("trash") else ""
+        if "was" in r:
+            dest = f", was {r['was']}, moved to the Trash {r.get('moved', 'some time ago')}"
         detail = (f" {r['container_name']} ({r.get('image', 'unknown')})"
                   if "container_name" in r else "")
         prefix = "" if kind == "private folder" else status + ": "
@@ -4380,6 +4783,313 @@ def show_clean_log(args, home):
     return 0
 
 
+# ----------------------------------------------------------------------------- the Trash again
+# The rule `moved-to-trash` (off until the policy names it) deletes for good what a clean
+# moved to the Trash some days ago. The clean log is the only proof, and it must name the very
+# thing that is there now; a name alone proves nothing. Any doubt leaves the thing there.
+
+GONE, REPLACED = "already gone", "another thing with this name is there now"
+CHECKING = f".{NAME}-checking"  # in the Trash: holds the one thing delete_checked works on
+STUCK = (f"the tool's own folder ~/.Trash/{CHECKING} could not be emptied, so nothing can be "
+         "deleted for good; empty the Trash to remove it")
+NOT_SHOWN = "macOS did not let the tool look at it"
+
+
+class TrashSkipped(Exception):
+    """Why the rule can do nothing this time, in a few words."""
+
+
+def trashed_things(home, private):
+    """{"~/.Trash/name": row}: what the clean log says a clean moved there, the latest per
+    place. A log that is damaged anywhere proves nothing at all."""
+    damaged, things = [], {}
+    try:
+        runs = _clean_events(clean_log_path(home), damaged)
+    except (OSError, PolicyError):
+        raise TrashSkipped("the clean log cannot be read, so nothing proves what the tool moved")
+    if damaged:
+        raise TrashSkipped("the clean log has a damaged line, so it proves nothing this time; "
+                           "the next `clean --apply` with this rule on repairs it")
+    for events in runs.values():
+        planned, *results = [list(_hide_paths(e["items"], private)) for e in events]
+        open_ends = {r["name"]: r for r in planned if r["kind"] == "path"}
+        for r in (r for items in results for r in items if r["kind"] == "path"):
+            open_ends.pop(r["name"], None)
+            if r.get("trash"):
+                things[r["trash"]] = r
+        for name, r in open_ends.items():  # a killed clean: moved or not, nobody knows
+            if not name.startswith("~/.Trash/"):
+                things.setdefault("~/.Trash/" + os.path.basename(name), dict(r, open_end=True))
+    return things
+
+
+def trash_problem(home, place, thing, private=()):
+    """Why what is at `place` ("~/.Trash/name") is not, for certain, the thing this row of
+    the clean log says the tool moved there, or must stay anyway. None when it may go."""
+    parts = place.split("/")
+    if parts[:2] != ["~", ".Trash"] or len(parts) != 3 or parts[2] in ("", ".", ".."):
+        return "it is not directly in the Trash"
+    path = os.path.join(home, ".Trash", parts[2])
+    reason = check_path(home, path)
+    if reason:
+        return reason
+    if thing.get("open_end"):
+        return "a clean stopped before it recorded whether it moved this"
+    known, now = thing.get("identity"), thing_identity(path)
+    if not known or "looked" not in thing:
+        return f"an older version of {NAME} moved it, or the move could not be proven"
+    if now is None:
+        return NOT_SHOWN
+    if not _same_thing(now, known):
+        return REPLACED
+    if now["changed"] != known["changed"]:
+        return ("it changed, or was taken out and put back (also by a clean that did not finish "
+                "deleting it), since the tool moved it")
+    return (_private_problem(home, path, private, "it")
+            or _private_problem(home, os.path.join(home, thing["name"][2:]), private,
+                                "where it came from"))
+
+
+def trash_state(home, private):
+    """(rows proven to wait in the Trash, rows that stay there with the reason)."""
+    waiting, stays = [], []
+    for place, thing in sorted(trashed_things(home, private).items()):
+        reason = trash_problem(home, place, thing, private)
+        if reason == GONE:
+            continue
+        row = {"rel": place[2:], "name": thing["name"], "bytes": thing.get("bytes") or 0}
+        if reason:
+            stays.append(dict(row, reason=reason))
+        else:
+            waiting.append(dict(row, identity=thing["identity"], looked=thing["looked"],
+                                moved=thing["identity"]["changed"] / 1e9))
+    return waiting, stays
+
+
+def _trash_days(policy, rel, days):
+    """After how many days a thing in the Trash goes: its own rule beats the general one."""
+    own = (policy.get("paths") or {}).get(rel, {})
+    return own["older_than_days"] if own.get("action") == "clean" else days
+
+
+def _trash_kept(policy, row):
+    """"keep" or "ask" when a rule for this one thing, there or where it was, says so."""
+    paths = policy.get("paths") or {}
+    there, origin = (paths.get(r, {}).get("action") for r in (row["rel"], row["name"][2:]))
+    return there if there in ("keep", "ask") else "keep" if origin == "keep" else None
+
+
+def trash_check(home, rows, private, in_use, time_limit, stall_limit):
+    """{rel: (bytes, why it must stay or None)}: a look inside things that are due, and at
+    the files in use (in_use: this run's in_use_check)."""
+    measured, found = measure_many(home, [tuple(r["rel"].split("/")) for r in rows], time_limit,
+                                   stall_limit, private=private, written=True), {}
+    for row in rows:
+        m = measured[tuple(row["rel"].split("/"))]
+        reason = _whole_problem(m)
+        # not since the move: what was written while that clean still checked it counts too
+        if reason is None and m["newest"] > row["looked"]:
+            reason = "something in it was written since the clean that moved it started"
+        reason = reason or in_use(TRASHED.id, tuple(row["rel"].split("/")))
+        found[row["rel"]] = m["bytes"], reason
+    return found
+
+
+def trash_plan(home, days, policy, private, rows, in_use, time_limit, stall_limit):
+    """What the rule would delete for good now, and what stays with the reason. rows: what
+    this clean does by the other rules. A rule for one thing that the tool moved there gives
+    it other days, not fewer checks: such a thing leaves `rows` and is judged here."""
+    own = [r for r in rows if r["rel"].startswith(".Trash/")
+           and r["rel"] in (policy.get("paths") or {})]
+    try:
+        waiting, stays = trash_state(home, private)
+    except TrashSkipped as exc:
+        for row in own:  # the tool may have moved it, and nothing says when
+            row.update(remove=False, reason=row["reason"] or str(exc))
+        return {"older_than_days": days, "skipped": str(exc), "delete": [], "left_alone": []}
+    moved = {r["rel"] for r in waiting + stays if r.get("reason") != REPLACED}
+    rows[:] = [r for r in rows if r not in own or r["rel"] not in moved]
+    others = {r["rel"] for r in rows if r["remove"]}
+    waiting, stays = ([r for r in part if r["rel"] not in others] for part in (waiting, stays))
+    due = []
+    for row in waiting:
+        kept = _trash_kept(policy, row)
+        if kept:
+            stays.append(dict(row, reason=f"your policy says {kept}"))
+        elif days_since(row["moved"]) >= _trash_days(policy, row["rel"], days):
+            due.append(row)
+    checked, delete = trash_check(home, due, private, in_use, time_limit, stall_limit), []
+    for row in due:
+        size, reason = checked[row["rel"]]
+        if reason is None:
+            delete.append(dict(row, bytes=size))
+        elif reason != GONE:
+            stays.append(dict(row, reason=reason))
+    return {"older_than_days": days, "skipped": None, "delete": delete, "left_alone": stays}
+
+
+def planned_trash(saved):
+    """The dry run's list of what to delete for good, without anything malformed."""
+    rows = saved.get("trash")
+    return [r for r in (rows if isinstance(rows, list) else ()) if isinstance(r, dict)
+            and isinstance(r.get("rel"), str) and isinstance(r.get("name"), str)
+            and isinstance(r.get("bytes"), int) and isinstance(r.get("moved"), float)
+            and _valid_identity(r.get("identity"))]
+
+
+def _trash_item(row, **more):
+    """A row of the clean log for something deleted from the Trash."""
+    return dict(kind="trash item", name=disp(row["rel"]), bytes=row["bytes"], was=row["name"],
+                moved=iso(row["moved"]), **more)
+
+
+def put_back(home):
+    """Return to the Trash what is in CHECKING: what must stay after all, or what a clean that
+    was killed left there. The rename shows in its identity, so no later clean deletes it.
+    Returns the names of what came back."""
+    trash = os.path.join(home, ".Trash")
+    held, back = os.path.join(trash, CHECKING), []
+    with contextlib.suppress(OSError):  # not there; or it stays, and nothing else goes in
+        if check_path(home, held) is None and stat.S_ISDIR(os.lstat(held).st_mode):
+            for name in os.listdir(held):
+                with contextlib.suppress(OSError):
+                    back.append(os.path.basename(_into_trash(os.path.join(held, name), trash,
+                                                             name)))
+            os.rmdir(held)
+    return back
+
+
+def delete_checked(home, row, private, in_use, time_limit, stall_limit):
+    """Delete one thing in the Trash for good, or say why it stays. The order is what makes
+    this safe. First it moves to a folder of the tool, so no program can open a file in it by
+    the path it knows. Then the look at the open files: a program that still could write has
+    something in it open, and the thing stays. So nothing writes any more when, last, the walk
+    looks for what was written since the clean that moved it to the Trash started.
+    Coming back from there changes its identity, and no later clean deletes it. So the open
+    files are looked at before the move too: what is in use now stays untouched, and the next
+    clean tries again."""
+    name = row["rel"].split("/")[1]
+    reason = in_use(TRASHED.id, (".Trash", name), fresh=True)
+    if reason:
+        return reason
+    key = (".Trash", CHECKING, name)
+    there, held, back = os.path.join(home, ".Trash", name), os.path.join(home, *key), []
+    try:
+        os.mkdir(os.path.dirname(held), 0o700)  # fails when something is still in there
+        # nothing in between: the rename hides that it was taken out and put back
+        if thing_identity(there) != row["identity"]:
+            return "it changed while the tool looked at it"
+        os.rename(there, held)
+        moved = thing_identity(held)
+        if not moved or not _same_thing(moved, row["identity"]):
+            reason = REPLACED
+        reason = reason or in_use(TRASHED.id, key, fresh=True) or trash_check(
+            home, [dict(row, rel="/".join(key))], private, in_use, time_limit,
+            stall_limit)["/".join(key)][1]
+        if reason is None and thing_identity(held) != moved:
+            reason = "it changed while the tool looked at it"
+        if reason is None:
+            _delete(held)
+    except FileExistsError:
+        reason = STUCK
+    except OSError as exc:
+        reason = f"could not remove it: {exc.strerror or exc}"
+    finally:
+        back = put_back(home)
+    if reason and back and name not in back:  # after a colon: not for the log
+        reason += f": its name was taken meanwhile, so it is now {disp('.Trash/' + back[0])}"
+    return reason
+
+
+def delete_from_trash(home, planned, plan, private, log, in_use, time_limit, stall_limit):
+    """Delete for good what the dry run listed and `plan`, made again in this run, still
+    allows. Deleting the ones before may take minutes, so each one is checked again directly
+    before (see delete_checked). `plan` learns what stays after all."""
+    now = {r["rel"]: r for r in plan["delete"]}
+    left = {r["rel"]: r["reason"] for r in plan["left_alone"]}
+    done, skipped = [], []
+    for row in planned:
+        fresh = now.get(row["rel"])
+        if fresh is None:
+            reason = plan["skipped"] or left.get(row["rel"], GONE + ", or not due any more")
+        elif fresh["identity"] != row["identity"]:
+            reason = "it is not the thing the dry run listed"
+        else:
+            reason = (trash_problem(home, disp(row["rel"]), fresh, private)
+                      or delete_checked(home, fresh, private, in_use, time_limit, stall_limit))
+            if reason:
+                plan["left_alone"].append(dict(fresh, reason=reason))
+        item = _trash_item(row, status=reason.split(":", 1)[0] if reason else
+                           "deleted for good", removed=reason is None)
+        log.write("result", list(_hide_paths([item], private)))
+        if reason:
+            skipped.append(dict(row, reason=reason))
+        else:
+            done.append(row)
+    return done, skipped
+
+
+def _things(rows):
+    return f"{len(rows):,} thing{'s' if len(rows) != 1 else ''}"
+
+
+def _own_rule(policy, rows, days):
+    """Whether a rule for one thing gives one of `rows` other days than the general rule."""
+    return any(_trash_days(policy, r["rel"], days) != days for r in rows)
+
+
+def _report_trash_plan(plan, policy):
+    """The dry run's part about the Trash."""
+    days = plan["older_than_days"]
+    own = " (or the days of its own rule)" if _own_rule(policy, plan["delete"], days) else ""
+    if plan["skipped"]:
+        print(f"Trash: nothing is deleted from it, {plan['skipped']}.")
+    if plan["delete"]:
+        print(f"Would delete for good from the Trash {_things(plan['delete'])}, "
+              f"{fmt_bytes(sum(r['bytes'] for r in plan['delete']))}, that this tool moved "
+              f"there {_days_text(days)} ago or earlier{own}:")
+        for r in plan["delete"]:
+            print(f"  {fmt_bytes(r['bytes']):>9}  {disp(r['rel'])}  (was {r['name']}, moved "
+                  f"{when(r['moved'])})")
+    if plan["left_alone"]:
+        print("Stays in the Trash for now:")
+        for r in plan["left_alone"]:
+            print(f"  {disp(r['rel'])}: {r['reason']}")
+
+
+def _report_waiting(home, private, policy, days, in_trash, plan):
+    """After a clean: what waits in the Trash and when it goes. days: None with the rule off.
+    plan: this run's trash_plan, which looked inside each thing that was due."""
+    try:
+        waiting, stays = trash_state(home, private)
+    except TrashSkipped:
+        waiting, stays = [], []  # only this clean's own numbers are known
+    held = {r["rel"] for r in plan["left_alone"]} if plan else {
+        r["rel"] for r in waiting if days is not None and _trash_kept(policy, r)}
+    stays += [r for r in waiting if r["rel"] in held]
+    waiting = [r for r in waiting if r["rel"] not in held]
+    if stays and days is not None:
+        print(f"{_things(stays)} this tool may have moved to the Trash "
+              f"({fmt_bytes(sum(r['bytes'] for r in stays))}) stay{'s' if len(stays) == 1 else ''} "
+              f"there for now (`{NAME} clean` says why). Empty the Trash to have that space now.")
+    total = max(in_trash, sum(r["bytes"] for r in waiting))
+    if not total:
+        return
+    text = f"{fmt_bytes(total)} that this tool moved waits in the Trash"
+    if in_trash and in_trash != total:
+        text += f" ({fmt_bytes(in_trash)} of it from this clean)"
+    if days is None or not waiting:
+        print(f"{text} and takes up space until you empty the Trash."
+              + (f" (`{NAME} policy set {TRASHED.id} clean` lets later cleans delete it.)"
+                 if days is None else ""))
+        return
+    first = when(min(r["moved"] + _trash_days(policy, r["rel"], days) * 86400
+                     for r in waiting))[:10]
+    own = " (or the days of its own rule)" if _own_rule(policy, waiting, days) else ""
+    print(f"{text}. A clean deletes each thing for good after {_days_text(days)} there{own}, "
+          f"the next from {first}. To have the space now, empty the Trash.")
+
+
 def _docker_problem(message):
     # Docker errors may include socket paths or arbitrary output from the daemon.
     for why in ("docker was not found", "Docker is not running", "docker did not answer",
@@ -4400,6 +5110,11 @@ def _lock_state(fd):
 def cmd_clean(args, home):
     if args.log is not None:
         return show_clean_log(args, home)
+    if put_back(home):
+        print("Put back in the Trash what a stopped clean was about to delete for good. It "
+              "stays there until you empty the Trash.", file=sys.stderr)
+    if os.path.lexists(os.path.join(home, ".Trash", CHECKING)):
+        print(STUCK[0].upper() + STUCK[1:] + ".", file=sys.stderr)
     scan = latest_scan(home)
     if scan is None:
         print(f"No scan yet. Run `{NAME} scan` first.")
@@ -4407,13 +5122,22 @@ def cmd_clean(args, home):
     policy = load_policy(home, required=not args.path) or default_policy()
     only = [p[2:] if p.startswith("~/") else os.path.relpath(p, home) if os.path.isabs(p)
             else p for p in (args.path or [])]
-    only = [p.rstrip("/") for p in only]
+    only = [_as_on_disk(home, p.rstrip("/")) for p in only]
+    looked = time.time()  # before the first look: files get their times from this clock
+    in_use = in_use_check()
     rows, recent = build_plan(home, scan, policy, only, args.time_limit, args.stall_limit,
-                              fresh=args.apply)
+                              fresh=args.apply, in_use=in_use)
     by = run_by()
     plan_file = _plan_file(home, by)
     docker_rule = rule_for(policy, DOCKER_VOLUMES)
     test_rule = rule_for(policy, DOCKER_TESTCONTAINERS)
+    trash_rule = rule_for(policy, TRASHED)
+    trash_days = trash_rule["older_than_days"] if trash_rule["action"] == "clean" else None
+    private = sorted(set(load_private(home)) | set(scan.get("private", [])))
+    trash = None
+    if trash_days is not None and not only:
+        trash = trash_plan(home, trash_days, policy, private, rows, in_use, args.time_limit,
+                           args.stall_limit)
     if not args.apply:
         notes, docker = [], None
         if docker_rule["action"] == "clean" and not only:  # --path: only what you named
@@ -4442,20 +5166,21 @@ def cmd_clean(args, home):
         for kind, rule in (("volumes", docker), ("test containers", containers)):
             if rule and rule["skipped"]:
                 notes.append(dict(kind=kind, name="Docker", status=_docker_problem(rule["skipped"])))
+        if trash and trash["delete"]:
+            plan["trash"] = trash["delete"]
         if notes:
             plan["notes"] = notes
         _write_json(plan_file, plan)
-        return _report_plan(args, scan, rows, recent, docker, containers)
+        return _report_plan(args, policy, scan, rows, recent, docker, containers, trash)
     saved = _read_json(plan_file)
     if (not saved or saved.get("home") != home
-            or _now() - saved.get("created_epoch", 0) > PLAN_MAX_AGE):
+            or not -60 <= _now() - saved.get("created_epoch", 0) <= PLAN_MAX_AGE):
         print(f"Run `{NAME} clean` without --apply first, check its list, then apply "
               "within a day.")
         return 1
     shown = set(saved.get("remove", []))
     approved = saved.get("worktrees")
     approved = approved if isinstance(approved, dict) else {}
-    private = sorted(set(load_private(home)) | set(scan.get("private", [])))
     free_before = shutil.disk_usage(home).free
     volumes = saved.get("docker_volumes")
     volumes = ({n: b for n, b in volumes.items() if isinstance(n, str) and isinstance(b, int)}
@@ -4467,8 +5192,10 @@ def cmd_clean(args, home):
                  bytes=sizes.get(rel)) for rel in sorted(shown)]
     volume_plan = [dict(kind="volume", name=n, bytes=b) for n, b in volumes.items()]
     container_plan = [dict(kind="container", name=n) for n in ids]
+    trash_planned = planned_trash(saved)
     log = CleanLog(home)
-    log.write("start", list(_hide_paths(plan, private)) + volume_plan + container_plan,
+    log.write("start", list(_hide_paths(plan + [_trash_item(r) for r in trash_planned], private))
+              + volume_plan + container_plan,
               started=iso(_now()), by=by, free_before=free_before)
     left = [dict(kind=r["kind"], name=r["name"], status="dry run: " + r["status"],
                  bytes=r.get("bytes")) for r in saved.get("notes", [])
@@ -4492,6 +5219,12 @@ def cmd_clean(args, home):
                     name=disp(row["rel"]), bytes=row["bytes"], status=how or reason,
                     removed=bool(how), **(extra or {}))
         log.write("result", list(_hide_paths([item], private)))
+
+    # The Trash first: on a full disk that makes room for the rest, and for the log.
+    off = {"skipped": "this run names paths (--path) or the rule is off", "delete": [],
+           "left_alone": []}
+    deleted, not_deleted = delete_from_trash(home, trash_planned, trash or off, private, log,
+                                             in_use, args.time_limit, args.stall_limit)
 
     done, skipped, partly = [], [], []
     for row in rows:
@@ -4519,7 +5252,13 @@ def cmd_clean(args, home):
                 continue
             how, reason, part = remove_worktree(home, row["path"], planned, private)
         else:
-            how, reason = remove_item(home, row["path"], row["rel"], extra)
+            chat = row["id"] == CHAT_SCRATCH
+            how, reason = None, chat and chat_check_again(home, row, private, in_use,
+                                                          args.time_limit, args.stall_limit)
+            if not reason:
+                how, reason = remove_item(home, row["path"], row["rel"], extra, trash_only=chat)
+                if "identity" in extra:
+                    extra["looked"] = looked
         record(row, how, reason, extra)
         if how:
             row["done"] = how
@@ -4568,18 +5307,23 @@ def cmd_clean(args, home):
     free_after = shutil.disk_usage(home).free
     log.write("end", free_after=free_after)
     try:
-        trim_clean_log(home)
+        trim_clean_log(home, repair=trash is not None)
     except OSError as exc:
         print(f"Could not trim the clean log: {exc.strerror}", file=sys.stderr)
     in_trash = sum(r["bytes"] for r in done if r["done"] == "moved to the Trash")
     if args.json:
+        if not_deleted:
+            trash = trash or off  # the dry run listed them, so say why they stay
         if docker:
             docker = dict(docker, removed=len(gone_volumes),
                           removed_bytes=sum(gone_volumes.values()))
         print(json.dumps({"applied": True, "removed": done, "skipped": skipped,
                           "partly_removed": partly, "free_before": free_before, "free_after": free_after,
                           "moved_to_trash_bytes": in_trash, "docker_volumes": docker,
-                          "docker_testcontainers": containers},
+                          "docker_testcontainers": containers,
+                          "trash": trash and {"skipped": trash["skipped"], "deleted": deleted,
+                                              "not_deleted": not_deleted,
+                                              "left_alone": trash["left_alone"]}},
                          indent=2, ensure_ascii=False))
         return 0
     count = len(done) + bool(gone_volumes) + bool(gone_containers)
@@ -4592,8 +5336,12 @@ def cmd_clean(args, home):
                   f"{_volumes_text(len(gone_volumes))}")
         if gone_containers:
             print(f"  {'docker rm -v':<19} {'unknown':>9}  {_containers_text(gone_containers)}")
-    else:
+    elif not deleted:
         print("Removed nothing.")
+    if deleted:
+        print(f"Deleted for good from the Trash: {_things(deleted)}, "
+              f"{fmt_bytes(sum(r['bytes'] for r in deleted))}.")
+    skipped += not_deleted
     if skipped:
         print("Skipped:")
         for r in skipped:
@@ -4602,10 +5350,9 @@ def cmd_clean(args, home):
         print("Partly removed (look at these yourself; git may have deleted some of it):")
         for r in partly:
             print(f"  {disp(r['rel'])}: {r['reason']}")
-    print(f"Free space: {fmt_bytes(free_before)} -> {fmt_bytes(free_after)} "
-          f"({fmt_bytes(free_after - free_before, sign=True)}).")
-    if in_trash:
-        print(f"{fmt_bytes(in_trash)} is now in the Trash. Empty the Trash to get that space back.")
+    print(f"Free space now: {fmt_bytes(free_after)} (before: {fmt_bytes(free_before)}, "
+          f"{fmt_bytes(free_after - free_before, sign=True)}).")
+    _report_waiting(home, private, policy, trash_days, in_trash, trash)
     if docker:
         _report_docker_apply(docker, gone_volumes)
     if containers:
@@ -4657,7 +5404,7 @@ def _why_text(r):
     return f"{text}; {r['comes_back']}"
 
 
-def _report_plan(args, scan, rows, recent, docker=None, containers=None):
+def _report_plan(args, policy, scan, rows, recent, docker=None, containers=None, trash=None):
     keep = [r for r in rows if r["remove"]]
     left = [r for r in rows if not r["remove"]]
     total = sum(r["bytes"] for r in keep)
@@ -4668,6 +5415,7 @@ def _report_plan(args, scan, rows, recent, docker=None, containers=None):
                           "remove": keep, "remove_bytes": total, "left_alone": left,
                           "used_recently": recent,
                           "docker_testcontainers": containers,
+                          "trash": trash,
                           "docker_volumes": None if docker is None else {
                               "older_than_days": docker["days"], "skipped": docker["skipped"],
                               "remove_count": len(volumes),
@@ -4697,7 +5445,12 @@ def _report_plan(args, scan, rows, recent, docker=None, containers=None):
             for i in range(0, len(ids), 5):
                 print("             " + ", ".join(cid[:12] for cid in ids[i:i + 5]))
     else:
-        print("Nothing to remove.")
+        print("Nothing to remove." if not (trash and trash["delete"]) else
+              "Nothing else to remove.")
+    if trash and (trash["delete"] or trash["left_alone"] or trash["skipped"]):
+        print()
+        _report_trash_plan(trash, policy)
+        count += len(trash["delete"])
     if left:
         print()
         print("Left alone:")
@@ -4733,6 +5486,9 @@ def _report_plan(args, scan, rows, recent, docker=None, containers=None):
         print(f"To remove exactly the {count} above: {NAME} clean{extra} --apply")
         if keep:
             print("Items go to the Trash (items already in the Trash are deleted).")
+        if trash and trash["delete"]:
+            print("What is deleted for good from the Trash does not come back. Each thing is "
+                  "checked once more first.")
         if volumes:
             print("Docker volumes are removed with `docker volume rm` (never prune or force), "
                   "each checked again first; their space is freed inside Docker's disk "
@@ -4841,19 +5597,23 @@ JOB_STEPS = {"watch": ("watch",), "clean": ("scan", "clean", "clean --apply")}
 
 def schedule_jobs(home, args):
     """The runs `schedule on` sets up: [(job, minute, hour, weekday or None, in words)]."""
+    if args.clean == "daily" and args.clean_day:
+        raise PolicyError("--clean daily runs every day, so it takes no --clean-day.")
     hour, minute = _clock(args.watch_at)
     jobs = [("watch", minute, hour, None,
              f"every day at {hour:02d}:{minute:02d}: `{NAME} watch` (scan, log what "
              "changed, alert when space runs low)")]
-    if args.clean == "weekly":
+    if args.clean != "off":
         if load_policy(home, required=False) is None:
             raise PolicyError("no policy is saved, so a scheduled clean would have no rules "
                               f"you agreed to; run `{NAME} policy init` first (see "
                               f"`{NAME} policy show`)")
         hour, minute = _clock(args.clean_at)
-        day = DAYS.index(args.clean_day)
+        day = (None if args.clean == "daily" else
+               DAYS.index(args.clean_day or SCHEDULE_CLEAN_DAY))
         jobs.append(("clean", minute, hour, day,
-                     f"every {DAY_NAMES[day]} at {hour:02d}:{minute:02d}: scan, then the "
+                     f"every {'day' if day is None else DAY_NAMES[day]} at "
+                     f"{hour:02d}:{minute:02d}: scan, then the "
                      "clean dry run, then `clean --apply` of exactly that list, each only "
                      "if the one before worked"))
     return jobs
@@ -5280,8 +6040,8 @@ def schedule_lock(home):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise PolicyError("another schedule change is running; nothing changed. Try again "
-                              "when it is done")
+            raise PolicyError("another schedule change or a clean is running; nothing changed. "
+                              "Try again when it is done")
         except OSError as exc:
             raise PolicyError(f"could not lock the schedule: {exc}; nothing changed")
         yield
@@ -5505,10 +6265,12 @@ def _schedule(args, home):
             if job in agents:
                 print(f"    launchctl bootout {_domain()}/{agent_label(job)} (if loaded)")
             print(f"    launchctl bootstrap {_domain()} {shlex.quote(path)}")
-    if turn_on and args.clean != "weekly":
+    if turn_on:
+        print(f"  each look at the disk stops after {_duration(SCHEDULED_TIME_LIMIT)} at most")
+    if turn_on and args.clean == "off":
         had = "clean" in agents or any("clean --apply" in line for line, _ in ours)
         print("  no scheduled clean" + (" (removes the one there now)" if had
-                                        else " (`--clean weekly` adds one)"))
+                                        else " (`--clean daily` or `--clean weekly` adds one)"))
     for job in gone_agents:
         print(f"  removes: {agent_path(home, job)}")
         print(f"    launchctl bootout {_domain()}/{agent_label(job)} (if loaded)")
@@ -5804,7 +6566,7 @@ def schedule_check(home):
         verdict, why = "not known", f"nothing is scheduled by {NAME}"
     print(f"Full coverage: {verdict}: {why}.")
     if by:
-        print(line(by, f"last scheduled run, by {RUN_BY_TEXT[by]}"))
+        print(line(by, f"last scheduled run that finished, by {RUN_BY_TEXT[by]}"))
     for other in ("launchd", "cron"):
         if records[other] and other != by:
             print(line(other, f"history, by {RUN_BY_TEXT[other]}, not the schedule there now"))
@@ -5881,6 +6643,18 @@ What it does
            change the wait. Apply checks each listed id again before `docker rm -v`.
            This also removes its anonymous volumes of any size. Named volumes stay.
            Remote, missing, stopped or slow Docker skips this step.
+           Scratch folders of Orca chats: with `{name} policy set orca-chat-scratch clean`
+           (7 days unless you say) each chat's folder goes when nothing in it changed for
+           the days, no running program uses a file in it and its git projects have no
+           unsaved or unpushed work and no worktree elsewhere (commits on no branch and
+           bare repositories count too;
+           test repositories below a pytest-of-* folder do not). What cannot be moved to
+           the Trash stays.
+           What this tool moved to the Trash: with `{name} policy set moved-to-trash clean`
+           a clean deletes it for good 7 days after the move (unless you say). Only the
+           very thing the clean log names, checked by its identity on the disk, never by
+           name alone. What you put in the Trash, what changed since, and what a running
+           program uses, stays. A rule for one thing there (~/.Trash/name) comes first.
   private  Folders whose contents must never be named, such as an employer's code or
            client work: `{name} private add ~/Developer/Acme`. For each one the
            report shows only its path and total size. Nothing inside it is listed,
@@ -5897,8 +6671,9 @@ What it does
            gone. The program that runs it on a schedule needs Full Disk Access (see
            schedule), or the scheduled results cover less than a terminal scan.
   schedule `{name} schedule on` prints the plan: a daily watch at {watch_at} (--watch-at),
-           and with --clean weekly a weekly scan, dry run and clean --apply, each only if
-           the one before worked (needs a saved policy). Nothing changes until --yes.
+           and with --clean daily (every day at {clean_at}) or --clean weekly
+           (--clean-day) a scan, dry run and clean --apply, each only if the one before
+           worked (needs a saved policy). Nothing changes until --yes.
            --via cron (the default) writes lines marked "{tag}" into your
            crontab, replaces a line added by hand for this tool, and leaves the other lines
            alone. --via launchd (new, being verified) builds {app} in
@@ -5922,15 +6697,17 @@ What it does
 
 What it never does
   - It never opens or reads your files: it looks at sizes and dates only. The
-    exceptions: a project's gradle/libs.versions.toml (for its Kotlin version), a git
-    worktree's .git pointer file and the gitdir file its repository keeps for it, and
-    what git itself reads when `clean` checks a git project.
+    exceptions: a project's gradle/libs.versions.toml (for its Kotlin version), a
+    .git file (a git worktree or submodule has one, a pointer), the gitdir file a
+    worktree's repository keeps for it, and what git itself reads when `clean` checks a
+    git project.
   - It never uses the network and sends nothing anywhere. (With docker-volumes on,
     the docker command talks to the Docker it is set up for, normally this Mac's.)
   - It never removes your own files (user) or anything it does not recognise (unknown).
   - It never opens another account's folder, and never removes anything outside your
     home folder; it never follows links out of it,
-    and never touches a git project with uncommitted or unpushed work. Its git
+    and never touches a git project with uncommitted or unpushed work (except test
+    repositories below pytest-of-* in an Orca chat's scratch folder). Its git
     checks only read (`git status` does not even refresh the index); the one git
     command that changes anything is `git worktree remove`, for a listed worktree.
     It never removes Docker's disk image, and never runs `docker system prune`,
@@ -5951,8 +6728,8 @@ How cleaning works
   2. `{name} clean --apply` removes only that list, checking each item again first and
      skipping anything that changed (also a project used since, a Kotlin version a
      catalog names now, a worktree's git state); what it cannot check again stays.
-     Items go to the Trash when possible: empty the Trash to get the space back. Items
-     already in the Trash are deleted.
+     Items go to the Trash when possible: empty the Trash to get the space back, or turn
+     on moved-to-trash (above). Items already in the Trash are deleted.
 
 Privacy prompts and time limits
   macOS may ask whether your terminal may access Documents, Desktop or other apps' data.
@@ -5964,10 +6741,10 @@ Privacy prompts and time limits
   Access (System Settings > Privacy & Security).
 
 A scan takes a few minutes, prints which folder it is in every few seconds (never file
-names), and stops after {limit} at most, reporting what it measured and what it did
-not reach. The disk line splits the used space into your home folder, the folders
-outside it listed in the report, and the rest it could not measure (other accounts,
-system data your account may not read).
+names), and stops after {limit} at most ({scheduled} when a schedule started it),
+reporting what it measured and what it did not reach. The disk line splits the used
+space into your home folder, the folders outside it listed in the report, and the rest it
+could not measure (other accounts, system data your account may not read).
 """
 
 
@@ -5976,9 +6753,11 @@ def cmd_explain(args, home):
                          state=state_dir(home), changelog=change_log_path(home),
                          min_free=WATCH_MIN_FREE_GB, max_drop=WATCH_MAX_DROP_GB,
                          max_item=WATCH_MAX_ITEM_GROWTH_GB,
-                         watch_at=SCHEDULE_WATCH_AT, tag=SCHEDULE_TAG,
+                         watch_at=SCHEDULE_WATCH_AT, clean_at=SCHEDULE_CLEAN_AT,
+                         tag=SCHEDULE_TAG,
                          app=APP_NAME + ".app",
                          tool=tool_dir(), limit=_duration(DEFAULT_TIME_LIMIT),
+                         scheduled=_duration(SCHEDULED_TIME_LIMIT),
                          stall=_duration(STALL_LIMIT),
                          sibling=_duration(SIBLING_STALL_LIMIT),
                          budget=_duration(STALL_BUDGET), docker_max=DOCKER_MAX_TEXT))
@@ -6004,8 +6783,9 @@ def main(argv=None):
 
     p = sub.add_parser("scan", parents=[common], help="measure the home folder")
     p.add_argument("--json", action="store_true", help="print JSON (for agents)")
-    p.add_argument("--time-limit", type=float, default=DEFAULT_TIME_LIMIT, metavar="SECONDS",
-                   help=f"stop and report after this long (default {DEFAULT_TIME_LIMIT})")
+    p.add_argument("--time-limit", type=float, metavar="SECONDS",
+                   help=f"stop and report after this long (default {DEFAULT_TIME_LIMIT}; "
+                        f"{SCHEDULED_TIME_LIMIT} when a schedule started it)")
     p.add_argument("--stall-limit", type=float, default=STALL_LIMIT, metavar="SECONDS",
                    help="skip a folder macOS does not answer for this long (default "
                         f"{STALL_LIMIT}; a privacy prompt can hold a folder forever)")
@@ -6046,7 +6826,7 @@ def main(argv=None):
                    help="only this item from the last scan (repeatable), whatever its rule "
                         "except keep")
     p.add_argument("--json", action="store_true")
-    p.add_argument("--time-limit", type=float, default=DEFAULT_TIME_LIMIT, metavar="SECONDS")
+    p.add_argument("--time-limit", type=float, metavar="SECONDS")
     p.add_argument("--stall-limit", type=float, default=STALL_LIMIT, metavar="SECONDS",
                    help="skip a folder macOS does not answer for this long (default "
                         f"{STALL_LIMIT}; a privacy prompt can hold a folder forever)")
@@ -6066,8 +6846,9 @@ def main(argv=None):
                                       f"this (default {WATCH_MAX_ITEM_GROWTH_GB})")
     p.add_argument("--no-notify", action="store_true",
                    help="no macOS notification on an alert (the exit code is still 3)")
-    p.add_argument("--time-limit", type=float, default=DEFAULT_TIME_LIMIT, metavar="SECONDS",
-                   help=f"stop and report after this long (default {DEFAULT_TIME_LIMIT})")
+    p.add_argument("--time-limit", type=float, metavar="SECONDS",
+                   help=f"stop and report after this long (default {DEFAULT_TIME_LIMIT}; "
+                        f"{SCHEDULED_TIME_LIMIT} when a schedule started it)")
     p.add_argument("--stall-limit", type=float, default=STALL_LIMIT, metavar="SECONDS",
                    help="skip a folder macOS does not answer for this long (default "
                         f"{STALL_LIMIT}; a privacy prompt can hold a folder forever)")
@@ -6079,7 +6860,7 @@ def main(argv=None):
     p.add_argument("--json", action="store_true", help="print JSON (for agents)")
 
     p = sub.add_parser("schedule", parents=[common],
-                       help="run watch (and, if you ask, a weekly clean) on a schedule")
+                       help="run watch (and, if you ask, a clean) on a schedule")
     psub = p.add_subparsers(dest="schedule_cmd", metavar="show|on|off|check")
     psub.required = True
     psub.add_parser("show", parents=[common], help="what is scheduled now (reads only)")
@@ -6091,12 +6872,13 @@ def main(argv=None):
                         "can go to that app alone")
     q.add_argument("--watch-at", default=SCHEDULE_WATCH_AT, metavar="HH:MM",
                    help=f"time of the daily watch (default {SCHEDULE_WATCH_AT})")
-    q.add_argument("--clean", choices=("weekly", "off"), default="off",
-                   help="also scan and clean by your policy once a week (default off)")
-    q.add_argument("--clean-day", choices=DAYS, default=SCHEDULE_CLEAN_DAY,
+    q.add_argument("--clean", choices=("daily", "weekly", "off"), default="off",
+                   help="also scan and clean by your policy, every day or once a week "
+                        "(default off)")
+    q.add_argument("--clean-day", choices=DAYS,
                    help=f"day of the weekly clean (default {SCHEDULE_CLEAN_DAY})")
     q.add_argument("--clean-at", default=SCHEDULE_CLEAN_AT, metavar="HH:MM",
-                   help=f"time of the weekly clean (default {SCHEDULE_CLEAN_AT})")
+                   help=f"time of the clean (default {SCHEDULE_CLEAN_AT})")
     plan_help = ("with --yes: do it only if the plan is still the one shown with this id "
                  "(the plan prints it)")
     q.add_argument("--yes", action="store_true", help="really do it")
@@ -6109,21 +6891,27 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     args.argv = list(argv) if argv is not None else None
+    if getattr(args, "time_limit", 0) is None:
+        args.time_limit = DEFAULT_TIME_LIMIT if run_by() == "terminal" else SCHEDULED_TIME_LIMIT
     home = resolve_home(args.home)
     handler = {"scan": cmd_scan, "explain": cmd_explain, "policy": cmd_policy,
                "clean": cmd_clean, "private": cmd_private, "watch": cmd_watch,
                "undecided": cmd_undecided, "schedule": cmd_schedule}[args.cmd]
     try:
-        writing = ((args.cmd == "clean" and args.log is None)
-                   or (args.cmd == "private" and args.private_cmd == "add"))
-        if writing and os.path.isdir(state_dir(home)):
-            fd = os.open(state_dir(home), os.O_RDONLY)
-            try:
+        private = args.cmd == "private" and args.private_cmd != "list"
+        clean = args.cmd == "clean" and args.log is None
+        if private:  # several at once on a first run must wait for each other too
+            os.makedirs(state_dir(home), mode=0o700, exist_ok=True)
+        with contextlib.ExitStack() as locks:
+            def lock(folder):
+                fd = os.open(folder, os.O_RDONLY)
+                locks.callback(os.close, fd)
                 _lock_state(fd)
-                return handler(args, home)
-            finally:
-                os.close(fd)
-        return handler(args, home)
+            if clean:  # cleans with different state folders still share one Trash
+                lock(home)
+            if private or clean and os.path.isdir(state_dir(home)):
+                lock(state_dir(home))
+            return handler(args, home)
     except PolicyError as exc:
         print(f"{NAME}: {exc}", file=sys.stderr)
         return 2

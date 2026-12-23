@@ -865,6 +865,19 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
         self.assertIn("not due any more", self.ok("clean", "--apply"))
         self.assertTrue((self.trash / "com.example.old").exists())
 
+    def test_the_other_name_of_a_hard_link_keeps_its_permissions(self):
+        other, thing = os.path.join(self.outside, "other"), self.mkdir("thing/sub")
+        with open(other, "w") as f:
+            f.write("mine")
+        os.chmod(other, 0o444)
+        os.link(other, thing + "/link")
+        self.mkdir("thing/sub/deeper")
+        for folder in (thing, os.path.dirname(thing)):
+            os.chmod(folder, 0o500)  # as in Go's module cache
+        self.tool._delete(os.path.dirname(thing))
+        self.assertFalse(os.path.exists(os.path.dirname(thing)))
+        self.assertEqual(os.stat(other).st_mode & 0o777, 0o444)
+
     def test_a_failed_delete_is_said_and_recorded(self):
         self.move()
         self.ok("clean")

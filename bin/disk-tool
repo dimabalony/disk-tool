@@ -3987,10 +3987,11 @@ def _into_trash(path, trash, name):
 def _delete(path):
     def retry(func, p, _exc):
         # A read-only folder (Go's module cache) blocks removal: make it writable and
-        # try once more. Never chmod through a link.
+        # try once more. Never chmod through a link, nor a file: it may be a hard link,
+        # and its other name keeps the permissions it is given here.
         for target in (os.path.dirname(p), p):
             try:
-                if not os.path.islink(target):
+                if os.path.isdir(target) and not os.path.islink(target):
                     os.chmod(target, 0o700)
             except OSError:
                 pass

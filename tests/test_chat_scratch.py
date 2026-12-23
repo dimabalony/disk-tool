@@ -93,6 +93,18 @@ class ChatScratchTest(HomeTestCase):
         self.assertIn("a running program uses it", self.ok("clean", "--apply"))
         self.assertTrue(os.path.exists(busy))
 
+    def test_an_error_in_place_of_a_name_is_a_failed_look(self):
+        self.chat(IDLE)
+        self.ok("scan")
+        for name in ("FD info error: Operation not permitted", "no more information",
+                     "cwd|rtd info error: Cannot allocate memory", "vnode: Invalid argument"):
+            with self.subTest(name=name):
+                self.lsof("/", name)
+                self.assertIn("could not see which files", self.plan()[1].get(IDLE, "it goes"))
+        self.lsof("(revoked)", "vnode: FD unavailable", "vnode: process unavailable",
+                  "FD info error: Invalid argument", "/tmp/FD info error: x", "->0x1234")
+        self.assertEqual(self.plan()[0], {IDLE})
+
     def test_nothing_goes_when_the_look_fails(self):
         self.chat(IDLE)
         self.chat(FRESH)

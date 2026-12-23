@@ -3861,13 +3861,19 @@ def pin_check(scan, fresh=None):
 
 CHAT_SCRATCH = "orca-chat-scratch"
 LSOF = "/usr/sbin/lsof"
+# What lsof writes in place of a name when it could not look at something, and still exits 0.
+# A file or a program that is gone by then is no failure, and "Invalid argument" is what it
+# writes for a program that has no file open at all.
+LSOF_FAILED = re.compile(r"(?!FD info error: Invalid argument)[^/\s]+ info error: |"
+                         r"no more information|"
+                         r"vnode: (?!FD unavailable|process unavailable)")
 LOOK_MAX_AGE = 5  # seconds a look at the files in use counts
 
 
 def files_in_use():
     """The working folder and every open file of the running programs macOS lets this account
-    see, or None when the look failed: an answer without a name for this very process is not a
-    whole one."""
+    see, or None when the look failed: an answer without a name for this very process, or with
+    an error in place of a name, is not a whole one."""
     try:
         done = subprocess.run([LSOF, "-w", "-n", "-P", "-F", "pn"],
                               capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
@@ -3881,7 +3887,9 @@ def files_in_use():
         elif line.startswith("n"):
             names.append(line[1:])
             seen.add(program)
-    return None if done.returncode or str(os.getpid()) not in seen else names
+    if done.returncode or str(os.getpid()) not in seen or any(map(LSOF_FAILED.match, names)):
+        return None
+    return names
 
 
 def in_use_check():

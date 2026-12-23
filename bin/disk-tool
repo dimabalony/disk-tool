@@ -489,6 +489,11 @@ def _inside(rel, folders):
     return None
 
 
+def _any_capitals(rel):
+    """`rel` (a tuple of names) for comparing: macOS finds a folder by other capitals too."""
+    return tuple(name.casefold() for name in rel)
+
+
 def state_dir(home):
     return os.path.join(_xdg("XDG_STATE_HOME", home, ".local", "state"), NAME)
 
@@ -826,13 +831,14 @@ def walker_main(base):
         lim, skip_slow, match = job.get("lim"), job.get("skip_slow", True), job.get("match")
         prune, written = job.get("prune"), job.get("written")
         describe = {tuple(r) for r in job.get("describe", ())}
-        private = {tuple(r) for r in job.get("private", ())}
+        private = {_any_capitals(r) for r in job.get("private", ())}
         for root in (tuple(r) for r in job["roots"]):
             stack = [root]
             while stack:
                 rel = stack.pop()
                 out.send({"o": rel})  # if open() blocks now, the parent knows where
-                if rel in private:  # one message with the total: no names, no folders
+                if private and _any_capitals(rel) in private:
+                    # one message with the total: no names, no folders
                     total, unread = _private_total(os.path.join(base, *rel), dev, out, hang)
                     out.send({"d": rel, "p": [total, unread]})
                     continue
@@ -852,7 +858,8 @@ def walker_main(base):
                             "dir" if stat.S_ISDIR(st.st_mode) else "file")
                     if kind == "dir" and st.st_dev != dev:
                         kind = "other-disk"
-                    msg["self"] = [kind, st.st_blocks * 512, max(st.st_mtime, st.st_ctime)]
+                    msg["self"] = [kind, st.st_blocks * 512,
+                                   st.st_mtime if written else max(st.st_mtime, st.st_ctime)]
                     if kind != "dir":
                         out.send(msg)
                         continue
@@ -1136,6 +1143,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
     outside_budget = min(OUTSIDE_TIME_LIMIT, time_limit * 0.1) if root else 0
     private = load_private(home) if private is None else private
     private_rels = {tuple(p.split("/")) for p in private}
+    private_as = {_any_capitals(rel): rel for rel in private_rels}  # then as the disk spells it
     items, unknown, not_measured, seen, no_answer = {}, {}, [], set(), []
     pins = []  # Kotlin versions projects name in gradle/libs.versions.toml
     catalogs = []  # every such catalog seen, and whether it could be read
@@ -1215,8 +1223,9 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
                 continue
             if name != ".git":
                 every = max(every, newest)
-            if crel in private_rels:
+            if private_as and _any_capitals(crel) in private_as:
                 hidden = True
+                private_as[_any_capitals(crel)] = crel
                 item = items[crel] = Item(crel, PRIVATE)
                 (owner if owner is not None else anchor(crel[0])).private_children.append(item)
                 item.bytes += size
@@ -1366,7 +1375,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
         "measured_bytes": measured,
         "outside": outside,
         "not_reached": not_reached,
-        "private": sorted(private),
+        "private": sorted(map("/".join, private_as.values())),
         "kinds": {k: sum(r["bytes"] for r in records if r["kind"] == k) for k in KINDS},
         "not_measured": sorted(not_measured, key=lambda r: r["rel"]),
         "kotlin_pins": sorted(pins, key=lambda r: (r["version"], r["project"])),
@@ -2872,7 +2881,7 @@ def cmd_private(args, home):
         print(f"{disp(rel)} is no longer private; the next scan lists what is inside it.")
         return 0
     already = same == {rel}
-    if not already:  # new, or saved with other capitals, which hid it from no scan
+    if not already:  # new, or saved with other capitals, which an older version did not hide
         _write_json(path, {"about": PRIVATE_ABOUT, "folders": sorted({*folders} - same | {rel})})
         scrub_saved(home, rel)
     # Retry a failed rewrite without invalidating later dry runs.
@@ -3845,7 +3854,7 @@ def files_in_use():
     except (OSError, subprocess.TimeoutExpired):
         return None
     names, program, seen = [], None, set()
-    for line in done.stdout.decode("utf-8", "replace").splitlines():
+    for line in done.stdout.decode("utf-8", "replace").split("\n"):
         if line.startswith("p"):
             program = line[1:]
         elif line.startswith("n"):
@@ -3856,18 +3865,22 @@ def files_in_use():
 
 def in_use_check():
     """A test for one unit, like pin_check: whether a running program uses something in it.
-    Looks at all programs at the first question, and again once that is LOOK_MAX_AGE old."""
+    Looks at all programs at the first question, and again once that is LOOK_MAX_AGE old, or
+    when the answer must be `fresh`."""
     look = {}
 
-    def test(_entry_id, key):
+    def test(_entry_id, key, fresh=False):
         if not look or (look["names"] is not None  # one that failed is not tried again
-                        and time.monotonic() - look["at"] > LOOK_MAX_AGE):
+                        and (fresh or time.monotonic() - look["at"] > LOOK_MAX_AGE)):
             look.update(at=time.monotonic(), names=files_in_use())
         if look["names"] is None:
             return "could not see which files running programs use"
         # by its path under home: macOS may write what is before that in another way
         inside = "/" + "/".join(key) + "/"
-        return ("a running program uses it" if any(inside in f + "/" for f in look["names"])
+        # lsof writes a line break, a backslash or a new emoji in its own way (\n, \\, \xf0):
+        # whatever stands in the place of such a character counts as that character
+        inside = re.compile("[^/]*".join(map(re.escape, re.split(r"[^ -\[\]-~]+", inside))))
+        return ("a running program uses it" if any(inside.search(f + "/") for f in look["names"])
                 else None)
     return test
 
@@ -4709,6 +4722,7 @@ def show_clean_log(args, home):
 # thing that is there now; a name alone proves nothing. Any doubt leaves the thing there.
 
 GONE, REPLACED = "already gone", "another thing with this name is there now"
+CHECKING = f".{NAME}-checking"  # in the Trash: holds the one thing delete_checked works on
 NOT_SHOWN = "macOS did not let the tool look at it"
 
 
@@ -4844,10 +4858,54 @@ def _trash_item(row, **more):
                 moved=iso(row["moved"]), **more)
 
 
+def put_back(home):
+    """Return to the Trash what is in CHECKING: what must stay after all, or what a clean that
+    was killed left there. The rename shows in its identity, so no later clean deletes it.
+    Returns how many things came back."""
+    trash = os.path.join(home, ".Trash")
+    held, count = os.path.join(trash, CHECKING), 0
+    with contextlib.suppress(OSError):  # not there; or it stays, and nothing else goes in
+        if stat.S_ISDIR(os.lstat(held).st_mode):
+            for name in os.listdir(held):
+                os.rename(os.path.join(held, name), _trash_dest(trash, name))
+                count += 1
+            os.rmdir(held)
+    return count
+
+
+def delete_checked(home, row, private, in_use, time_limit, stall_limit):
+    """Delete one thing in the Trash for good, or say why it stays. The order is what makes
+    this safe. First it moves to a folder of the tool, so no program can open a file in it by
+    the path it knows. Then the look at the open files: a program that still could write has
+    something in it open, and the thing stays. So nothing writes any more when, last, the walk
+    looks for what was written since the clean moved it to the Trash."""
+    name = row["rel"].split("/")[1]
+    key = (".Trash", CHECKING, name)
+    held = os.path.join(home, *key)
+    try:
+        os.mkdir(os.path.dirname(held), 0o700)  # fails when something is still in there
+        os.rename(os.path.join(home, ".Trash", name), held)
+        moved = thing_identity(held)
+        if not moved or not _same_thing(moved, row["identity"]):
+            return REPLACED
+        reason = in_use(TRASHED.id, key, fresh=True) or trash_check(
+            home, [dict(row, rel="/".join(key))], private, in_use, time_limit,
+            stall_limit)["/".join(key)][1]
+        if reason is None and thing_identity(held) != moved:
+            reason = "it changed while the tool looked at it"
+        if reason is None:
+            _delete(held)
+        return reason
+    except OSError as exc:
+        return f"could not remove it: {exc.strerror or exc}"
+    finally:
+        put_back(home)
+
+
 def delete_from_trash(home, planned, plan, private, log, in_use, time_limit, stall_limit):
     """Delete for good what the dry run listed and `plan`, made again in this run, still
-    allows. Deleting the ones before may take minutes, so directly before each one the tool
-    looks inside it and reads its identity once more. `plan` learns what stays after all."""
+    allows. Deleting the ones before may take minutes, so each one is checked again directly
+    before (see delete_checked). `plan` learns what stays after all."""
     now = {r["rel"]: r for r in plan["delete"]}
     left = {r["rel"]: r["reason"] for r in plan["left_alone"]}
     done, skipped = [], []
@@ -4858,14 +4916,8 @@ def delete_from_trash(home, planned, plan, private, log, in_use, time_limit, sta
         elif fresh["identity"] != row["identity"]:
             reason = "it is not the thing the dry run listed"
         else:
-            _size, reason = trash_check(home, [fresh], private, in_use, time_limit,
-                                        stall_limit)[row["rel"]]
-            reason = reason or trash_problem(home, disp(row["rel"]), fresh, private)
-            if reason is None:
-                try:
-                    _delete(os.path.join(home, *row["rel"].split("/")))
-                except OSError as exc:
-                    reason = f"could not remove it: {exc.strerror or exc}"
+            reason = (trash_problem(home, disp(row["rel"]), fresh, private)
+                      or delete_checked(home, fresh, private, in_use, time_limit, stall_limit))
             if reason:
                 plan["left_alone"].append(dict(fresh, reason=reason))
         item = _trash_item(row, status=reason.split(":", 1)[0] if reason else
@@ -4958,6 +5010,9 @@ def _lock_state(fd):
 def cmd_clean(args, home):
     if args.log is not None:
         return show_clean_log(args, home)
+    if put_back(home):
+        print("Put back in the Trash what a stopped clean was about to delete for good.",
+              file=sys.stderr)
     scan = latest_scan(home)
     if scan is None:
         print(f"No scan yet. Run `{NAME} scan` first.")

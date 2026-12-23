@@ -237,6 +237,11 @@ or `schedule on --clean daily`.
 The clean log is the only proof of what the tool moved. For each thing it holds the disk,
 the inode, when the thing was made and when it was moved, read from the thing itself. The
 tool compares them for the dry run, for `--apply`, and once more right before it deletes.
+For that last look it moves the thing into a folder of its own in the Trash, where no program
+finds it by the path it knows. There it looks first for open files, then for anything written.
+What must stay after all, or was there when a clean was stopped, goes back to its place in the
+Trash (at the latest with the next clean) and stays until you empty it. macOS shows the tool
+only the files that programs of your own account have open.
 These stay for as long as that is so, and the dry run says why for each one the log names:
 
 - anything you put in the Trash yourself, also under the same name, or took out and put back;

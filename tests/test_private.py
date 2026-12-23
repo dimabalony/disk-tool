@@ -159,7 +159,14 @@ class PrivateTest(HomeTestCase):
         with open(path, "w") as f:
             json.dump({"folders": ["developer/acme"]}, f)
         with patch.object(self.tool, "_as_on_disk", side_effect=AssertionError("looked")):
-            self.run_tool("scan")  # only `add` and `remove` look at the disk for it
+            rc, out = self.run_tool("scan")  # only `add` and `remove` look at the disk for it
+        self.assertEqual(rc, 0, out)
+        self.assert_no_secrets(out, "the scan's output")
+        with open(os.path.join(self.home, ".local/state/disk-tool/latest.json")) as f:
+            self.assert_no_secrets(f.read(), "the saved scan")  # before `add` repairs it
+        found = self.tool.measure_many(self.home, [("Developer",)], 60, 20,
+                                       private=["developer/acme"])
+        self.assertTrue(found["Developer",]["private"])  # nor does the child look inside
         rc, out = self.run_tool("private", "add", "~/Developer/Acme")
         self.assertEqual(rc, 0, out)
         self.assertNotIn("already", out)

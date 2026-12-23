@@ -443,15 +443,15 @@ class TrashApplyTest(TrashCase):
 
     def apply_with(self, change, look=2):
         """--apply, with `change` run after its first look inside the thing (the plan's), or
-        after the second, right before it deletes."""
+        after the second, right before it deletes. `change` gets where the thing is then."""
         measure, looks = self.tool.measure_many, []
 
         def late(home, rels, *args, **more):
             res = measure(home, rels, *args, **more)
-            looks.extend(r for r in rels if r == (".Trash", "com.example.old"))
+            looks.extend(r for r in rels if r[0] == ".Trash")
             if looks and len(looks) == look:
                 looks.append(None)
-                change(self.trash / "com.example.old")
+                change(Path(self.home, *rels[0]))
             return res
         with patch.object(self.tool, "measure_many", late):
             return self.ok("clean", "--apply")
@@ -467,12 +467,12 @@ class TrashApplyTest(TrashCase):
         def another(path):
             shutil.rmtree(path)
             self.write(".Trash/com.example.old/letter.txt")
-        self.assertIn("taken out and put back", self.apply_with(out_and_back))
+        self.assertIn("it changed while the tool looked", self.apply_with(out_and_back))
         self.assertTrue((self.trash / "com.example.old/sub/blob").exists())
         shutil.rmtree(self.trash / "com.example.old")
         self.move()
         self.ok("clean")
-        self.assertIn("another thing with this name", self.apply_with(another))
+        self.assertIn("it changed while the tool looked", self.apply_with(another))
         self.assertTrue((self.trash / "com.example.old/letter.txt").exists())
         row, = [r for r in json.loads(self.ok("clean", "--log", "--json"))[-1]["results"]
                 if r["kind"] == "trash item"]
@@ -489,7 +489,7 @@ class TrashApplyTest(TrashCase):
         self.assertIn("something in it was written since", out)
         self.assertIn("1 thing this tool may have moved to the Trash", out)
         self.assertNotIn("the next from", out)  # no date for what the last look kept
-        self.assertTrue((self.trash / "com.example.old/sub/blob").exists())
+        self.assert_back("com.example.old/sub/blob", b"a program still wrote here")
         shutil.rmtree(self.trash / "com.example.old")
         self.move()
         self.ok("clean")
@@ -502,10 +502,123 @@ class TrashApplyTest(TrashCase):
         shutil.rmtree(self.trash / "com.example.old")
         self.move()
         self.ok("clean")
-        self.tool.LOOK_MAX_AGE = -1
+        held = self.trash / self.tool.CHECKING / "com.example.old"  # where lsof sees it then
         self.assertIn("a running program uses it",
-                      self.apply_with(lambda path: self.lsof(path / "sub/blob"), look=1))
-        self.assertTrue((self.trash / "com.example.old/sub/blob").exists())
+                      self.apply_with(lambda _path: self.lsof(held / "sub/blob"), look=1))
+        self.assert_back("com.example.old/sub/blob")
+
+    def assert_back(self, name, end=b""):
+        """It is in the Trash where it was, nothing is left of the tool's folder there, and no
+        later clean deletes it."""
+        self.assertTrue((self.trash / name).is_dir()
+                        or (self.trash / name).read_bytes().endswith(end))
+        self.assertEqual(os.listdir(self.trash), [name.split("/")[0]])
+        self.ok("clean")
+        self.ok("clean", "--apply")
+        self.assertTrue((self.trash / name).exists())
+
+    def program(self, code, **more):
+        """A real program that waits for a line, then runs `code`."""
+        proc = subprocess.Popen([sys.executable, "-c", "print('up', flush=True); input()\n" + code],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, **more)
+        self.addCleanup(proc.communicate)
+        self.addCleanup(proc.kill)
+        self.assertEqual(proc.stdout.readline(), "up\n")
+        return proc
+
+    def test_a_write_the_last_walk_has_passed_is_not_lost(self):
+        self.move()
+        self.ok("clean")
+        self.tool.LSOF = "/usr/sbin/lsof"
+        file = self.trash / "com.example.old/sub/blob"
+        writer = self.program(f"""
+try:
+    with open({str(file)!r}, "r+b") as f:
+        f.write(b"saved at the last moment")
+    print("written")
+except FileNotFoundError:
+    print("not there")
+""")
+        said = []
+        out = self.apply_with(lambda _path: said.append(writer.communicate("go\n")[0]))
+        if said == ["written\n"]:  # then it must be there
+            self.assertTrue(file.exists(), "a program saved a file, and it was deleted for good")
+        self.assertEqual(said, ["not there\n"])  # the program knows
+        self.assertIn("Deleted for good from the Trash: 1 thing", out)
+        self.assertEqual(os.listdir(self.trash), [])
+
+    def test_a_program_that_has_its_folder_open_keeps_it(self):
+        self.move()
+        self.ok("clean")
+        self.tool.LSOF, self.tool.LOOK_MAX_AGE = "/usr/sbin/lsof", 600
+        delete, started = self.tool.delete_from_trash, []
+
+        def late(*args):  # it starts after the plan's look at the open files
+            started.append(self.program("open('new', 'w').write('made in the open folder')",
+                                        cwd=self.trash / "com.example.old/sub"))
+            return delete(*args)
+
+        def go(_path=None):  # after the last walk, or, when there is none, after the clean
+            if started[0].poll() is None:
+                started[0].communicate("go\n")
+        with patch.object(self.tool, "delete_from_trash", late):
+            out = self.apply_with(go)
+        go()
+        self.assertIn("a running program uses it", out)
+        self.assert_back("com.example.old/sub/new", b"made in the open folder")
+
+    def test_killed_between_the_rename_and_the_delete(self):
+        child = """
+import os, shutil, signal, sys
+from helpers import load_tool
+t = load_tool()
+t.LSOF, half = sys.argv[2:]
+now = t._now
+t._now = lambda: now() + 8 * 86400
+def stop(path):
+    if half:
+        os.unlink(path + "/sub/blob")
+    os.kill(os.getpid(), signal.SIGKILL)
+t._delete = stop
+t.main(["clean", "--apply", "--home", sys.argv[1]])
+"""
+        for half in ("", "half"):
+            with self.subTest(half=half):
+                self.move()
+                self.ok("clean")
+                proc = subprocess.run([sys.executable, "-c", child, self.home, self.tool.LSOF,
+                                       half], cwd=os.path.dirname(os.path.abspath(__file__)))
+                self.assertEqual(proc.returncode, -signal.SIGKILL)
+                self.assertEqual(os.listdir(self.trash), [self.tool.CHECKING])
+                self.ok("scan")  # one more thing in the Trash, nothing unknown
+                self.assertEqual([r["id"] for r in self.tool.latest_scan(self.home)["items"]
+                                  if r["rel"].startswith(".Trash/")], ["trash"])
+                self.assertIn("Put back in the Trash what a stopped clean", self.ok("clean"))
+                self.assert_stays("taken out and put back")
+                self.assert_back("com.example.old/sub" + ("" if half else "/blob"))
+                shutil.rmtree(self.trash / "com.example.old")
+
+    def test_what_comes_back_never_takes_the_place_of_another_thing(self):
+        self.move()
+        self.ok("clean")
+        letter = "com.example.old/letter.txt"
+        self.apply_with(lambda path: (self.write(".Trash/" + letter), (path / "new").mkdir()))
+        self.assertTrue((self.trash / letter).exists())
+        other, = set(os.listdir(self.trash)) - {"com.example.old"}
+        self.assertTrue((self.trash / other / "sub/blob").exists())
+
+    def test_names_lsof_writes_in_its_own_way(self):
+        self.tool.LSOF = "/usr/sbin/lsof"
+        for name in ("line\nbreak", "line\rbreak", "back\\slash", "tab\t", "\u2028x", "\u00fc",
+                     "new emoji \U0001fadf"):
+            with self.subTest(name=ascii(name)):
+                self.move("Library/Caches/com.example." + name)
+                with open(self.trash / ("com.example." + name) / "sub/blob"):
+                    self.assert_stays("a running program uses it", "com.example." + name)
+                self.assertEqual(len(self.plan()["delete"]), 1)  # closed: it may go
+                self.ok("clean")
+                self.ok("clean", "--apply")
+                self.assertEqual(os.listdir(self.trash), [])
 
     def test_the_rule_turned_off_between_list_and_apply(self):
         self.move()

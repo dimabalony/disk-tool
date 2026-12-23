@@ -93,10 +93,31 @@ class Sizes(HomeTestCase):
         scan = self.tool.scan_home(self.home, 60, private=["secret"])
         row = next(r for r in scan["items"] if r["kind"] == "private")
         self.assertEqual(row["bytes"], 2 * size)
-        self.assertAlmostEqual(row["on_disk"], 2 * size / 3)
+        self.assertEqual(row["on_disk"], 2 * round(size / 3))
         outside = self.tool.scan_outside(self.home, self.home, 60, 20)
-        self.assertAlmostEqual(outside["on_disk"], size / 3)
-        self.assertAlmostEqual(outside["locations"][0]["biggest_inside"][0]["on_disk"], size / 3)
+        self.assertEqual(outside["on_disk"], round(size / 3))
+        self.assertEqual(outside["locations"][0]["biggest_inside"][0]["on_disk"], round(size / 3))
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "APFS copies")
+    def test_recent_copies_keep_the_clean_log_readable(self):
+        import json
+
+        self.write("Library/Caches/old/file")
+        src = self.write("Library/Caches/fresh/file", 2000000)
+        self.copy(src, os.path.dirname(src) + "/copy")
+        self.shift_clock(40)
+        self.touch_future("Library/Caches/fresh", 39.9)
+        self.run_tool("policy", "init")
+        self.run_tool("scan")
+        plan = json.loads(self.run_tool("clean", "--json")[1])
+        self.assertIsInstance(plan["used_recently"]["bytes"], int)
+        self.assertEqual(self.run_tool("clean", "--apply")[0], 0)
+        self.assertNotIn("damaged", self.run_tool("clean", "--log")[1])
+        self.run_tool("policy", "set", "moved-to-trash", "clean")
+        self.lsof()
+        self.shift_clock(10)
+        self.run_tool("scan")
+        self.assertTrue(json.loads(self.run_tool("clean", "--json")[1])["trash"]["delete"])
 
     @unittest.skipUnless(os.uname().sysname == "Darwin", "APFS copies")
     def test_whole_clean_list(self):

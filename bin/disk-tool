@@ -833,7 +833,7 @@ def _share(folder, name, size, refs):
     own = 0 if size < 1000000 else _private_size(os.path.join(folder, name))
     if own is None or own > size:
         return size, size
-    return own + (size - own) / refs, own
+    return own + (size - own + refs // 2) // refs, own
 
 
 def _file_share(path, st):
@@ -4044,10 +4044,10 @@ def _freed(rows, blocks):
             total += own
             if refs > 1:
                 count, shared = copies.get(clone, (0, 0))
-                copies[clone] = count + 1, shared + (size - own) / refs
+                copies[clone] = count + 1, shared + size - own
                 if count + 1 == refs:
-                    total += copies[clone][1]
-    return round(total)
+                    total += copies[clone][1] // refs
+    return total
 
 
 def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=False,

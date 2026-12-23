@@ -362,6 +362,29 @@ class ChatScratchTest(HomeTestCase):
         self.assertIn("Removed 1 item", self.ok("clean", "--apply"))
 
     @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_a_repository_folder_in_other_capitals(self):
+        if not os.path.isdir(self.home.upper()):
+            self.skipTest("the disk tells capitals apart")
+        elsewhere, folders = self.clone("../elsewhere/clone"), {}
+        for n, state in enumerate(("pushed", "unpushed", "loose", "worktree")):
+            name = folders[state] = str(n) * 32
+            if state == "worktree":  # its .git is a file, deep in the folder
+                repo = self.chat(name) + "/deep/er/work"
+                git(elsewhere, "worktree", "add", "-q", "--detach", repo)
+            else:
+                repo = self.clone(f"{name}/clone", pushed=state != "unpushed")
+            if state == "loose":
+                git(repo, "checkout", "-q", "--detach")
+            if state in ("loose", "worktree"):
+                git(repo, "commit", "-q", "--allow-empty", "-m", "only here")
+            os.rename(repo + "/.git", repo + "/.GIT")
+        remove, left = self.plan()
+        self.assertEqual(remove, {folders["pushed"]})
+        self.assertIn("not pushed", left[folders["unpushed"]])
+        for state in ("loose", "worktree"):
+            self.assertIn("has commits on no branch", left[folders[state]], state)
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
     def test_a_worktree_elsewhere_keeps_its_repository(self):
         folders = {}
         for n, where in enumerate(("elsewhere", "same chat", "gone", "of a submodule", "closed",

@@ -899,7 +899,8 @@ def walker_main(base):
                                 if kind == 1:
                                     subdirs.append(rel + (de.name,))
                             elif (st.st_nlink > 1 or len(rel) < 3 or de.name in _MARKER_FILES
-                                  or de.name.lower() == ".git" or (match and match_path(rel + (de.name,)))):
+                                  or de.name.lower() in (".git", "objects", "refs")
+                                  or (match and match_path(rel + (de.name,)))):
                                 link = [st.st_dev, st.st_ino] if st.st_nlink > 1 else 0
                                 rows.append([de.name, 0, size, newest, link, 0])
                             else:
@@ -2975,8 +2976,11 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                 return {}
             for name, _reason in msg.get("x") or ():
                 part(root, rel + (name,))["unreadable"] = True
-            if ".git" not in map(str.lower, rel) and {"objects", "refs"} <= {
-                    row[0].lower() for row in msg.get("e") or () if row[1] == 1}:
+            # looks like a bare repository, and is no part of the repository around it
+            if {"objects", "refs"} <= {row[0].lower() for row in msg.get("e") or ()} and not any(
+                    name.lower() == ".git"
+                    and _is_repository(os.path.join(home, *rel[:n])) is not False
+                    for n, name in enumerate(rel)):
                 part(root, rel)["bare"].append(os.path.join(home, *rel))
             subs = {}
             for name, kind, size, newest, link, _markers in msg.get("e") or ():

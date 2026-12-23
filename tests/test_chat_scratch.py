@@ -605,6 +605,34 @@ class ChatScratchTest(HomeTestCase):
         self.assertIn("could not be checked", left["6" * 32])
 
     @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_a_bare_repository_of_links_or_in_a_git_folder_that_is_none(self):
+        source, folders = self.clone("../elsewhere/clone"), {}
+        for n, (what, rel) in enumerate((
+                ("links", "some/where/work.git"), ("one link", "some/where/work.git"),
+                ("no repository around", "backup/.git/archive.git"),
+                ("two around, none a repository", "a/.git/b/.git/archive.git"),
+                ("in a clone", "clone/.git/archive.git"))):
+            folders[what] = str(n) * 32
+            repo = os.path.join(self.chat(folders[what]), rel)
+            if what == "in a clone":  # part of a repository that is checked itself
+                self.clone(f"{folders[what]}/clone")
+            git(self.home, "clone", "-q", "--bare", source, repo)
+            for name in {"links": ("objects", "refs"), "one link": ("refs",)}.get(what, ()):
+                there = os.path.join(self.home, SCRATCH, folders[what], "elsewhere-" + name)
+                os.rename(os.path.join(repo, name), there)
+                os.symlink(there, os.path.join(repo, name))
+        folders["submodule"] = "8" * 32
+        repo = self.clone(f"{folders['submodule']}/clone")
+        git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "sub")
+        git(repo, "commit", "-q", "-m", "with a submodule")
+        git(repo, "push", "-q", "origin", "main")
+        self.assertTrue(os.path.isdir(repo + "/.git/modules/sub/refs"))
+        remove, left = self.plan()
+        self.assertEqual(remove, {folders["in a clone"], folders["submodule"]})
+        for what in set(folders) - {"in a clone", "submodule"}:
+            self.assertIn("it holds a bare git repository", left[folders[what]], what)
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
     def test_git_answers_for_the_repository_asked_about(self):
         clean = self.clone("../elsewhere/clone")
         self.clone(f"{IDLE}/clone")

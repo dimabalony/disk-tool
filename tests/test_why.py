@@ -205,6 +205,57 @@ class History(HomeTestCase):
         return dict(items=[dict(rel="work", kind="unknown", id="unknown", description="",
                                 bytes=size, on_disk=size)], **kwargs)
 
+    def test_new_catalog_row_moves_space_and_compares_the_remainder(self):
+        t = self.tool
+        old = self.work(10 * t.GB, catalog_ids=["unknown"])
+        cur = self.work(7 * t.GB, catalog_ids=["unknown", "app-support"])
+        cur["items"].append(dict(rel="work/app", kind="apps", id="app-support",
+                                 bytes=4 * t.GB, on_disk=4 * t.GB, description=""))
+        first, second = self.history(old, cur)
+        self.assertEqual(second["boxes"]["catalog:app-support"], 4 * t.GB)
+        self.assertEqual([(r["path"], r["delta"]) for r in second["items"]], [("~/work", t.GB)])
+        self.assertEqual([(r["box"], r["delta"]) for r in t._movements([first, second], [])],
+                         [("~/work", t.GB)])
+        self.assertEqual(old["items"][0]["bytes"], 10 * t.GB)
+
+    def test_known_catalog_row_or_older_scan_still_reports_new(self):
+        t = self.tool
+        cur = self.work(t.GB, catalog_ids=["unknown", "app-support"])
+        cur["items"].append(dict(rel="work/app", kind="apps", id="app-support",
+                                 bytes=4 * t.GB, on_disk=4 * t.GB, description=""))
+        for old in (self.work(t.GB), self.work(t.GB, catalog_ids=cur["catalog_ids"])):
+            first, second = self.history(old, cur)
+            self.assertEqual(second["items"][0]["change"], "new")
+            self.assertEqual(t._movements([first, second], [])[0]["delta"], 4 * t.GB)
+            os.unlink(t.change_log_path(self.home))
+
+    def test_private_changes_skip_only_the_affected_boxes_once(self):
+        t = self.tool
+        t.CHANGE_MIN_BYTES = 100000
+        self.write("work/client/package.json", 10)
+        self.write("work/client/node_modules/pkg/lib", 1000000)
+        self.write("work/client/data", 2000000)
+        self.write("work/file")
+        self.write("other/file")
+        self.run_tool("watch", "--no-notify")
+        self.assertEqual(t.latest_scan(self.home)["catalog_ids"], sorted(t.ENTRIES))
+        for action in ("add", "remove"):
+            self.run_tool("private", action, "work/client")
+            if action == "remove":
+                self.run_tool("scan")
+            self.write("other/" + action, 300000)
+            self.shift_clock(1)
+            self.run_tool("watch", "--no-notify", "--max-item-growth-gb", "0.001")
+            entries = t.read_change_log(self.home)[-2:]
+            self.assertFalse(entries[-1]["alert"], entries[-1]["reasons"])
+            self.assertEqual([r["path"] for r in entries[-1]["items"]], ["~/other"])
+            rows = t._movements(entries, [])
+            self.assertEqual([r["box"] for r in rows if abs(r["delta"]) >= 100000], ["~/other"])
+            self.write("work/client/" + action, 2000000)
+            self.shift_clock(1)
+            self.run_tool("watch", "--no-notify", "--max-item-growth-gb", "0.001")
+            self.assertTrue(t.read_change_log(self.home)[-1]["alert"])
+
     def test_gaps_count_only_on_return(self):
         t = self.tool
         gap = dict(not_measured=[dict(rel="work", reason="permission")])

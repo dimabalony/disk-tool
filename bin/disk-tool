@@ -1532,6 +1532,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
         "outside": outside,
         "not_reached": not_reached,
         "private": sorted(map("/".join, private_as.values())),
+        "catalog_ids": sorted(ENTRIES),
         "kinds": {k: sum(_disk(r) for r in records if r["kind"] == k) for k in KINDS},
         "not_measured": sorted(not_measured, key=lambda r: r["rel"]),
         "kotlin_pins": sorted(pins, key=lambda r: (r["version"], r["project"])),
@@ -1782,6 +1783,44 @@ def _short(rel):
     return disp("/".join(rel[:3])) + ("/..." if len(rel) > 3 else "")
 
 
+def _reclassify(prev, cur, before, after):
+    """Compare like with like when an item starts counting on its own."""
+    moved = collections.Counter()
+    changed = set(prev.get("private", ())) ^ set(cur.get("private", ()))
+    skip = set()
+    if changed:
+        # Scrubbing already erased the paths of any catalog items now inside.
+        skip = set(prev.get("private_boxes", ()))
+        for rows in (before, after):
+            for rel, r in rows.items():
+                if _inside(rel, changed) or any(p.startswith(rel + "/") for p in changed):
+                    skip.add(_box(r))
+        for rows in (before, after):
+            for rel in list(rows):
+                if _box(rows[rel]) in skip:
+                    del rows[rel]
+    ids = set(cur.get("catalog_ids", ()))
+    added = ids - set(prev.get("catalog_ids", ids))
+    if added:
+        original = set(before)
+        for rel, r in after.items():
+            if r.get("id") not in added or rel in before:
+                continue
+            parent = os.path.dirname(rel)
+            while parent and parent not in original:
+                parent = os.path.dirname(parent)
+            if parent:
+                old = before[parent].copy()
+                for key in ("bytes", "on_disk"):
+                    if key in old:
+                        old[key] = max(0, old[key] - r[key])
+                before[parent] = old
+                before[rel] = r
+                moved[_box(old)] -= _disk(r)
+                moved[_box(r)] += _disk(r)
+    return {**moved, **dict.fromkeys(skip)}
+
+
 def diff_scans(prev, cur, history=False):
     if prev is None:
         return {"since": None, "available": False, "reason": "first scan"}
@@ -1798,6 +1837,13 @@ def diff_scans(prev, cur, history=False):
     if history:
         before.update(prev.get("held", {}))
         after.update(cur.get("held", {}))
+    moved = _reclassify(prev, cur, before, after)
+    # A manual scan can see the change before the next watch line is written.
+    for key, amount in prev.get("pending_moves", {}).items():
+        change = moved.get(key, 0)
+        moved[key] = None if amount is None or change is None else amount + change
+    if moved:
+        out["reclassified"] = moved
     unseen = _not_measured_in(prev)
     covered_now = _not_measured_in(cur)
     gaps_before, gaps_now = _gaps(prev), _gaps(cur)
@@ -1959,7 +2005,7 @@ def scan_view(result, changes, top):
     blocked = result["not_measured"]
     view = {k: v for k, v in result.items()
             if k not in ("items", "kinds", "not_measured", "kotlin_pins", "kotlin_catalogs",
-                         "projects", "held")}
+                         "projects", "held", "catalog_ids", "private_boxes", "pending_moves")}
     view["outside"] = result.get("outside", {"scanned": False})
     view["kinds"] = kinds
     view["not_measured"] = [{k: v for k, v in r.items() if k != "names"}
@@ -1968,6 +2014,7 @@ def scan_view(result, changes, top):
     if any(r["reason"] in ("privacy", "no-answer") for r in blocked):
         view["not_measured_hint"] = FDA_HINT
     trimmed = dict(changes)
+    trimmed.pop("reclassified", None)
     for key in ("new", "grown", "shrunk", "newly_measured", "not_readable"):
         if key in trimmed:
             trimmed[key] = trimmed[key][:top]
@@ -2169,6 +2216,8 @@ def scan_and_save(args, home, progress):
                                                partial=False)
     _hold_sizes(prev, result)
     changes = diff_scans(prev, result)
+    if args.cmd == "scan" and changes.get("reclassified"):
+        result["pending_moves"] = changes["reclassified"]
     save_scan(home, result)  # previous.json now holds prev; `earlier` is read already
     update_first_seen(home, prev, result, earlier)
     try:
@@ -2301,6 +2350,11 @@ def watch_entry(prev, cur, changes, limits, unread_earlier=None):
             boxes[key] = last[key]
             partial.discard(key)
             held = True
+    moved = history.get("reclassified", {}).copy()
+    for key, amount in moved.items():
+        if amount is None:  # privacy changed: skip this box for one step
+            moved[key] = boxes.get(key, 0) - last.get(key, 0)
+            uncompared.pop(key, None)
     free_now = cur["disk"]["free"]
     free_before = prev["disk"]["free"] if prev and prev.get("disk") else None
     rows = _log_rows(history, cur.get("private", []))
@@ -2345,6 +2399,7 @@ def watch_entry(prev, cur, changes, limits, unread_earlier=None):
         "partial_outside": sorted(partial),
         "no_volumes": no_volumes and not any(k.startswith("volume:") for k in boxes),
         "uncompared": uncompared,
+        "reclassified": moved,
         "items": rows[:WATCH_LOG_TOP],
         "items_total": len(rows),
         # not compared: measured now, not last time / read last time, not (fully) now
@@ -2421,9 +2476,10 @@ def scrub_change_log(home, folder):
         for key in list(boxes):
             if key.removeprefix("private:").startswith(prefix):
                 boxes["rest"] += boxes.pop(key)
-        for key in list(e.get("uncompared", {})):
-            if key.removeprefix("private:").startswith(prefix):
-                del e["uncompared"][key]
+        for field in ("uncompared", "reclassified"):
+            for key in list(e.get(field, {})):
+                if key.removeprefix("private:").startswith(prefix):
+                    del e[field][key]
         e["reasons"] = [t for t in e.get("reasons", []) if not t.startswith(prefix)]
     path = change_log_path(home)
     tmp = path + ".tmp"
@@ -2634,7 +2690,8 @@ def _movements(entries, private, item_limit=3):
         boxed = "boxes" in before and "boxes" in after
         if boxed:
             a, b = before["boxes"], after["boxes"]
-            skipped = after.get("uncompared", {})
+            skipped = collections.Counter(after.get("uncompared", {}))
+            skipped.update(after.get("reclassified", {}))
             for key in (a.keys() | b.keys()) - {"rest", "snapshots"}:
                 if visible(key):
                     daily[key][day] += b.get(key, 0) - a.get(key, 0) - skipped.get(key, 0)
@@ -3334,8 +3391,11 @@ def scrub_saved(home, folder):
         if not data:
             continue
         kept = []
+        hidden = set(data.get("private_boxes", ()))
         for r in data.get("items", []):
             if r["rel"].startswith(folder + "/"):
+                if r["kind"] != "private":
+                    hidden.add(_box(r))
                 continue
             if r["rel"] == folder or folder.startswith(r["rel"] + "/"):
                 base = r["rel"]
@@ -3348,6 +3408,11 @@ def scrub_saved(home, folder):
                     r["counted_elsewhere"]["names"] = []
             kept.append(r)
         data["items"] = kept
+        data["private_boxes"] = sorted(hidden)
+        for key in list(data.get("pending_moves", {})):
+            if key.removeprefix("private:").startswith(disp(folder) + "/"):
+                del data["pending_moves"][key]
+        data["private"] = [p for p in data.get("private", ()) if not p.startswith(folder + "/")]
         if "held" in data:
             data["held"] = {k: v for k, v in data["held"].items() if not _inside(k, [folder])}
         data["not_measured"] = [r for r in data.get("not_measured", [])

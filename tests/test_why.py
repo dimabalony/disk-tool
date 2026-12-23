@@ -46,3 +46,87 @@ class History(HomeTestCase):
         self.assertGreater(entry["boxes"]["private:~/work/client"], 0)
         self.run_tool("private", "add", "work")
         self.assertNotIn("client", json.dumps(self.tool.read_change_log(self.home)))
+
+    def line(self, day, free, boxes=None, items=()):
+        import datetime
+
+        t = self.tool
+        epoch = datetime.datetime(2026, 1, day, 12).timestamp()
+        line = dict(at_epoch=epoch, at=t.iso(epoch), free_now=free * t.GB, items=items)
+        if boxes is not None:
+            line["boxes"] = {k: v * t.GB if k != "snapshots" else v for k, v in boxes.items()}
+        t.append_change_log(self.home, line)
+        return line
+
+    def why(self, *args):
+        with patch.object(self.tool, "scan_home", side_effect=AssertionError):
+            rc, out = self.run_tool("why", *args)
+        self.assertEqual(rc, 0, out)
+        return out
+
+    def test_history(self):
+        t = self.tool
+        self.line(1, 120, {})
+        start = self.line(3, 100, {"catalog:cache": 5, "/opt": 6, "snapshots": 2})
+        self.line(5, 80, {"catalog:cache": 20, "/opt": 6, "volume:VM": 4},
+                  [dict(path="~/cache/app", box="catalog:cache", delta=14 * t.GB)])
+        self.line(10, 81, {"catalog:cache": 23, "/opt": 1, "volume:VM": 4,
+                            "snapshots": 3, "~/small": .01, "~/tiny": .02})
+        log = t.CleanLog(self.home)
+        log.write("start", started="2026-01-07T00:00:00", by="terminal", free_before=0)
+        log.write("end", free_after=5 * t.GB, frees_now=4 * t.GB)
+        report = json.loads(self.why("--json"))
+        self.assertEqual(report["since"], start["at"])
+        first, second, small = report["took"]
+        self.assertEqual(first["delta"], 18 * t.GB)
+        self.assertEqual(first["item"], "~/cache/app")
+        self.assertEqual(first["days"], {"2026-01-05": 15 * t.GB, "2026-01-10": 3 * t.GB})
+        self.assertEqual(first["biggest_day"], "2026-01-05")
+        self.assertEqual(second["box"], "volume:VM")
+        self.assertEqual(small["delta"], 30000000)
+        self.assertEqual(report["gave_back"][0]["delta"], -5 * t.GB)
+        self.assertEqual(report["cleans"][0]["free_change"], 5 * t.GB)
+        self.assertEqual(report["unexplained"], 1970000000)
+        self.assertEqual(report["snapshots"], [2, 3])
+        out = self.why("--since", "2026-01-04")
+        self.assertLess(out.index("100.0 GB"), out.index("~/cache/app"))
+        self.assertLess(out.index("2026-01-05"), out.index("/opt"))
+        self.assertLess(out.index("/opt"), out.index("2026-01-07"))
+        self.assertLess(out.index("2026-01-07"), out.index("Unexplained"))
+
+    def test_mixed_and_old(self):
+        t = self.tool
+        self.line(1, 100)
+        self.line(4, 90, items=[dict(path="~/work", delta=7 * t.GB)])
+        self.line(6, 88, {"~/work": 10}, [dict(path="~/work", delta=t.GB)])
+        self.line(8, 84, {"~/work": 13}, [dict(path="~/work", delta=3 * t.GB)])
+        report = json.loads(self.why("--since", "10d", "--json"))
+        self.assertEqual(report["unexplained"], 5 * t.GB)
+        self.assertEqual(report["took"][0]["delta"], 11 * t.GB)
+        self.assertIn("2026-01-06", self.why())
+        self.assertEqual(self.run_tool("why", "--since", "0d")[0], 2)
+        self.assertEqual(self.run_tool("why", "--since", "2026-02-30")[0], 2)
+
+    def test_no_history_or_only_one_line(self):
+        self.assertEqual(self.run_tool("why")[0], 1)
+        self.line(1, 100)
+        self.assertEqual(self.run_tool("why")[0], 1)
+
+    def test_hidden_history(self):
+        self.run_tool("private", "add", "work")
+        self.line(1, 100)
+        self.line(3, 80, items=[dict(path="~/work/secret", delta=self.tool.GB)])
+        self.line(6, 70, {})
+        self.line(7, 60, {"private:~/work/hidden": 10})
+        out = self.why("--json")
+        self.assertNotIn("secret", out)
+        self.assertNotIn("hidden", out)
+        self.assertEqual(json.loads(out)["unexplained"], 40 * self.tool.GB)
+
+    def test_unreadable_is_not_space_given_back(self):
+        t = self.tool
+        self.line(1, 20, {"~/work": 5})
+        t.append_change_log(self.home, dict(at_epoch=1767441600, at="2026-01-03T12:00:00",
+                                            free_now=20 * t.GB, boxes={}, complete=False))
+        self.assertEqual(json.loads(self.why("--json"))["gave_back"], [])
+        self.assertIn("incomplete", self.why())

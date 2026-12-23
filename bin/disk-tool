@@ -2473,6 +2473,151 @@ def render_log(entries, n):
     return "\n".join(out)
 
 
+def _window(entries, since):
+    """Start on the nearest recorded day, preferring the earlier one on ties."""
+    entries = sorted((e for e in entries if isinstance(e.get("at_epoch"), (int, float))
+                      and isinstance(e.get("free_now"), int)), key=lambda e: e["at_epoch"])
+    try:
+        if re.fullmatch(r"[1-9][0-9]*d", since):
+            end = datetime.date.fromtimestamp(entries[-1]["at_epoch"]) if entries else datetime.date.today()
+            day = end - datetime.timedelta(days=int(since[:-1]))
+        else:
+            day = datetime.datetime.strptime(since, "%Y-%m-%d").date()
+    except (ValueError, OverflowError):
+        raise PolicyError("use --since with a date like 2026-01-31 or a period like 7d")
+    if len(entries) < 2:
+        return []
+    start = min(range(len(entries)), key=lambda i: abs(
+        datetime.date.fromtimestamp(entries[i]["at_epoch"]) - day))
+    return entries[start:]
+
+
+def _movements(entries, private):
+    """Use whole balances where both endpoints have them, item deltas otherwise.
+    Never mix a pre-upgrade balance with one that accounts for copies."""
+    daily = collections.defaultdict(collections.Counter)
+    names = collections.defaultdict(collections.Counter)
+
+    def visible(key):
+        path = key.removeprefix("private:")
+        return not path.startswith("~/") or _inside(path[2:], private) in (None, path[2:])
+
+    for before, after in zip(entries, entries[1:]):
+        day = when(after["at_epoch"])[:10]
+        full = ("boxes" in before and "boxes" in after and before.get("complete", True)
+                and after.get("complete", True) and not after.get("newly_measured")
+                and not (after.get("not_readable") or {}).get("count"))
+        if full:
+            a, b = before["boxes"], after["boxes"]
+            for key in (a.keys() | b.keys()) - {"rest", "snapshots"}:
+                if visible(key):
+                    daily[key][day] += b.get(key, 0) - a.get(key, 0)
+        for item in after.get("items", []):
+            path = item["path"]
+            key = item.get("box") or path
+            if visible(path) and visible(key):
+                names[key][path] += item["delta"]
+                if not full:
+                    daily[key][day] += item["delta"]
+    rows = []
+    for key, changes in daily.items():
+        delta = round(sum(changes.values()))
+        if not delta:
+            continue
+        days = {d: round(n) for d, n in changes.items() if n * delta > 0}
+        large = [path for path, n in names[key].items()
+                 if abs(n) >= CHANGE_MIN_BYTES and n * delta > 0]
+        rows.append(dict(box=key, delta=delta, days=days,
+                         biggest_day=max(days, key=lambda d: abs(days[d])),
+                         item=large[0] if len(large) == 1 else None))
+    return sorted(rows, key=lambda r: (-abs(r["delta"]), r["box"]))
+
+
+def _recent_cleans(home, start, end):
+    for events in _clean_events(clean_log_path(home)).values():
+        first, last = events[0], events[-1]
+        try:
+            at = datetime.datetime.fromisoformat(first["started"]).timestamp()
+        except (ValueError, OverflowError, OSError):
+            continue
+        if start < at <= end and last["event"] == "end":
+            yield dict(at=first["started"], free_change=last["free_after"] - first["free_before"],
+                       frees_now=last.get("frees_now"))
+
+
+def _why(home, entries):
+    first, last = entries[0], entries[-1]
+    rows = _movements(entries, load_private(home))
+    small = [r for r in rows if abs(r["delta"]) < CHANGE_MIN_BYTES]
+    if small:
+        rows = rows[:-len(small)]
+        net = sum(r["delta"] for r in small)
+        if net:
+            rows.append(dict(box="Small changes together", delta=net, days={}, item=None,
+                             biggest_day=None))
+            rows.sort(key=lambda r: -abs(r["delta"]))
+    used = first["free_now"] - last["free_now"]
+    return dict(since=first["at"], at=last["at"], free_before=first["free_now"],
+                free_now=last["free_now"], free_change=-used,
+                took=[r for r in rows if r["delta"] > 0],
+                gave_back=[r for r in rows if r["delta"] < 0],
+                cleans=list(_recent_cleans(home, first["at_epoch"], last["at_epoch"])),
+                unexplained=used - sum(r["delta"] for r in rows),
+                snapshots=[e.get("boxes", {}).get("snapshots") for e in (first, last)],
+                full_since=next((e["at"] for e in entries if "boxes" in e), None))
+
+
+def _box_name(row):
+    key = row["box"]
+    volumes = {"VM": "Swap", "Preboot": "Start volume", "System": "System",
+               "Recovery": "Recovery"}
+    if key.startswith("volume:"):
+        role = key[7:]
+        return volumes.get(role, role + " volume")
+    return key.removeprefix("catalog:").removeprefix("private:")
+
+
+def cmd_why(args, home):
+    entries = _window(read_change_log(home) or [], args.since)
+    if len(entries) < 2:
+        print(f"Need two watch entries in this period. `{NAME} watch` records one each run.")
+        return 1
+    report = _why(home, entries)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Free space: {fmt_bytes(report['free_before'])} on {report['since'][:10]} "
+          f"-> {fmt_bytes(report['free_now'])} on {report['at'][:10]} "
+          f"({fmt_bytes(report['free_change'], sign=True)}).")
+    for key, label in (("took", "What took space"), ("gave_back", "What gave space back")):
+        print(label + ":")
+        if not report[key]:
+            print("  No recorded changes.")
+        for row in report[key]:
+            name = _box_name(row)
+            if row["item"] and row["item"] != name:
+                name += f" ({row['item']})"
+            print(f"  {fmt_bytes(abs(row['delta'])):>10}  {name}")
+            if row["days"]:
+                day = row["biggest_day"]
+                print(f"    {', '.join(row['days'])}. Biggest on {day} "
+                      f"({fmt_bytes(abs(row['days'][day]))}).")
+    for run in report["cleans"]:
+        print(f"  Clean on {run['at'][:10]}: free space changed by "
+              f"{fmt_bytes(run['free_change'], sign=True)} (already included).")
+    if report["full_since"] != report["since"]:
+        print("Older entries list only large changes. " + (
+            f"Whole-disk totals start on {report['full_since'][:10]}."
+            if report["full_since"] else "No whole-disk totals yet."))
+    if any(not e.get("complete", True) or e.get("newly_measured")
+           or (e.get("not_readable") or {}).get("count") for e in entries):
+        print("Coverage changed or was incomplete. Only recorded item changes count across gaps.")
+    if None not in report["snapshots"]:
+        print("Local snapshots: %s -> %s." % tuple(report["snapshots"]))
+    print(f"Unexplained change in space used: {fmt_bytes(report['unexplained'], sign=True)}.")
+    return 0
+
+
 def cmd_watch(args, home):
     if args.log is not None:
         entries = read_change_log(home)
@@ -7128,6 +7273,10 @@ def main(argv=None):
                    help="skip a folder macOS does not answer for this long (default "
                         f"{STALL_LIMIT}; a privacy prompt can hold a folder forever)")
 
+    p = sub.add_parser("why", parents=[common], help="explain free space changes from the log")
+    p.add_argument("--since", default="7d", help="a day (YYYY-MM-DD) or a period (default 7d)")
+    p.add_argument("--json", action="store_true", help="print JSON")
+
     p = sub.add_parser("watch", parents=[common],
                        help="scan, log what changed, alert when space runs low (for a schedule)")
     p.add_argument("--log", type=int, nargs="?", const=WATCH_LOG_SHOW, metavar="N",
@@ -7192,7 +7341,7 @@ def main(argv=None):
         args.time_limit = DEFAULT_TIME_LIMIT if run_by() == "terminal" else SCHEDULED_TIME_LIMIT
     home = resolve_home(args.home)
     handler = {"scan": cmd_scan, "explain": cmd_explain, "policy": cmd_policy,
-               "clean": cmd_clean, "private": cmd_private, "watch": cmd_watch,
+               "clean": cmd_clean, "private": cmd_private, "watch": cmd_watch, "why": cmd_why,
                "undecided": cmd_undecided, "schedule": cmd_schedule}[args.cmd]
     try:
         private = args.cmd == "private" and args.private_cmd != "list"

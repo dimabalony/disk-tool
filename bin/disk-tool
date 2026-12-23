@@ -4746,6 +4746,8 @@ def show_clean_log(args, home):
 
 GONE, REPLACED = "already gone", "another thing with this name is there now"
 CHECKING = f".{NAME}-checking"  # in the Trash: holds the one thing delete_checked works on
+STUCK = (f"the tool's own folder ~/.Trash/{CHECKING} could not be emptied, so nothing can be "
+         "deleted for good; empty the Trash to remove it")
 NOT_SHOWN = "macOS did not let the tool look at it"
 
 
@@ -4797,7 +4799,8 @@ def trash_problem(home, place, thing, private=()):
     if not _same_thing(now, known):
         return REPLACED
     if now["changed"] != known["changed"]:
-        return "it changed, or was taken out and put back, since the tool moved it"
+        return ("it changed, or was taken out and put back (also by a clean that did not finish "
+                "deleting it), since the tool moved it")
     return (_private_problem(home, path, private, "it")
             or _private_problem(home, os.path.join(home, thing["name"][2:]), private,
                                 "where it came from"))
@@ -4899,16 +4902,17 @@ def _trash_item(row, **more):
 def put_back(home):
     """Return to the Trash what is in CHECKING: what must stay after all, or what a clean that
     was killed left there. The rename shows in its identity, so no later clean deletes it.
-    Returns how many things came back."""
+    Returns the names of what came back."""
     trash = os.path.join(home, ".Trash")
-    held, count = os.path.join(trash, CHECKING), 0
+    held, back = os.path.join(trash, CHECKING), []
     with contextlib.suppress(OSError):  # not there; or it stays, and nothing else goes in
         if stat.S_ISDIR(os.lstat(held).st_mode):
             for name in os.listdir(held):
-                _into_trash(os.path.join(held, name), trash, name)
-                count += 1
+                with contextlib.suppress(OSError):
+                    back.append(os.path.basename(_into_trash(os.path.join(held, name), trash,
+                                                             name)))
             os.rmdir(held)
-    return count
+    return back
 
 
 def delete_checked(home, row, private, in_use, time_limit, stall_limit):
@@ -4916,28 +4920,38 @@ def delete_checked(home, row, private, in_use, time_limit, stall_limit):
     this safe. First it moves to a folder of the tool, so no program can open a file in it by
     the path it knows. Then the look at the open files: a program that still could write has
     something in it open, and the thing stays. So nothing writes any more when, last, the walk
-    looks for what was written since the clean moved it to the Trash."""
+    looks for what was written since the clean moved it to the Trash.
+    Coming back from there changes its identity, and no later clean deletes it. So the open
+    files are looked at before the move too: what is in use now stays untouched, and the next
+    clean tries again."""
     name = row["rel"].split("/")[1]
+    reason = in_use(TRASHED.id, (".Trash", name), fresh=True)
+    if reason:
+        return reason
     key = (".Trash", CHECKING, name)
-    held = os.path.join(home, *key)
+    held, back = os.path.join(home, *key), []
     try:
         os.mkdir(os.path.dirname(held), 0o700)  # fails when something is still in there
         os.rename(os.path.join(home, ".Trash", name), held)
         moved = thing_identity(held)
         if not moved or not _same_thing(moved, row["identity"]):
-            return REPLACED
-        reason = in_use(TRASHED.id, key, fresh=True) or trash_check(
+            reason = REPLACED
+        reason = reason or in_use(TRASHED.id, key, fresh=True) or trash_check(
             home, [dict(row, rel="/".join(key))], private, in_use, time_limit,
             stall_limit)["/".join(key)][1]
         if reason is None and thing_identity(held) != moved:
             reason = "it changed while the tool looked at it"
         if reason is None:
             _delete(held)
-        return reason
+    except FileExistsError:
+        reason = STUCK
     except OSError as exc:
-        return f"could not remove it: {exc.strerror or exc}"
+        reason = f"could not remove it: {exc.strerror or exc}"
     finally:
-        put_back(home)
+        back = put_back(home)
+    if reason and back and name not in back:  # after a colon: not for the log
+        reason += f": its name was taken meanwhile, so it is now {disp('.Trash/' + back[0])}"
+    return reason
 
 
 def delete_from_trash(home, planned, plan, private, log, in_use, time_limit, stall_limit):
@@ -5050,8 +5064,10 @@ def cmd_clean(args, home):
     if args.log is not None:
         return show_clean_log(args, home)
     if put_back(home):
-        print("Put back in the Trash what a stopped clean was about to delete for good.",
-              file=sys.stderr)
+        print("Put back in the Trash what a stopped clean was about to delete for good. It "
+              "stays there until you empty the Trash.", file=sys.stderr)
+    if os.path.lexists(os.path.join(home, ".Trash", CHECKING)):
+        print(STUCK[0].upper() + STUCK[1:] + ".", file=sys.stderr)
     scan = latest_scan(home)
     if scan is None:
         print(f"No scan yet. Run `{NAME} scan` first.")

@@ -2360,7 +2360,28 @@ def _cap(text):
     return text[:1].upper() + text[1:]
 
 
+def _weekly_causes(home):
+    entries = _window(read_change_log(home) or [], "7d")
+    if len(entries) < 2:
+        return None
+    changes = _movements(entries, load_private(home))
+    today = {r["path"]: r for r in entries[-1]["items"]}
+    causes = []
+    for row in changes:
+        if row["delta"] < CHANGE_MIN_BYTES:
+            continue
+        path = row["item"] or _box_name(row)
+        detail = today.get(path)
+        if detail and detail["delta"] == row["delta"]:
+            causes.append(detail)
+        else:
+            causes.append(dict(path=path, delta=row["delta"]))
+    return causes[:WATCH_CAUSES]
+
+
 def _causes(e):
+    if e.get("week") is not None:
+        return e["week"]
     return [r for r in e.get("items", []) if r["delta"] > 0][:WATCH_CAUSES]
 
 
@@ -2370,12 +2391,15 @@ def render_alert(e, log_path, undecided=None):
            "Why: " + "; ".join(e["reasons"]) + "."]
     causes = _causes(e)
     if causes:
-        out.append("Biggest causes:")
+        out.append("Biggest causes:" + (" last 7 days" if e.get("week") else ""))
         for r in causes:
-            out.append(f"  {fmt_bytes(r['delta'], sign=True):>10}  {r['path']}"
-                       f"  ({r['kind']}, {r['change']}, now {fmt_bytes(_disk(r))})")
+            detail = (f"  ({r['kind']}, {r['change']}, now {fmt_bytes(_disk(r))})"
+                      if "kind" in r else "")
+            out.append(f"  {fmt_bytes(r['delta'], sign=True):>10}  {r['path']}{detail}")
     elif e.get("baseline"):
         out.append("First run: the next run shows what changed.")
+    elif e.get("week") is not None:
+        out.append(f"No recorded net growth of {fmt_bytes(CHANGE_MIN_BYTES)} or more in 7 days.")
     elif e.get("compared"):
         text = (f"Nothing in the home folder grew by more than {fmt_bytes(CHANGE_MIN_BYTES)}"
                 " since the last scan")
@@ -2436,8 +2460,9 @@ def _notification_text(e):
     text = _cap(_free_text(e)) + "."
     causes = _causes(e)
     if causes:
-        text += " Biggest: " + ", ".join(f"{r['path']} {fmt_bytes(r['delta'], sign=True)}"
-                                         for r in causes[:2]) + "."
+        text += " Biggest over 7 days: " if e.get("week") else " Biggest: "
+        text += ", ".join(f"{r['path']} {fmt_bytes(r['delta'], sign=True)}"
+                          for r in causes[:2]) + "."
     return text
 
 
@@ -2649,6 +2674,7 @@ def cmd_watch(args, home):
         for line in _watch_notes(entry):
             print(line)
         return 0
+    entry["week"] = _weekly_causes(home)
     print(render_alert(entry, change_log_path(home), undecided_summary(home, result)))
     if not args.no_notify:
         try:

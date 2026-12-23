@@ -130,3 +130,27 @@ class History(HomeTestCase):
                                             free_now=20 * t.GB, boxes={}, complete=False))
         self.assertEqual(json.loads(self.why("--json"))["gave_back"], [])
         self.assertIn("incomplete", self.why())
+
+    def test_alert_names_the_week_in_the_terminal_and_notification(self):
+        import datetime
+
+        t = self.tool
+        self.line(1, 100, {"~/old": 0})
+        self.line(2, 90, {"~/old": 10})
+        self.line(7, 90, {"~/old": 10})
+        now = datetime.datetime(2026, 1, 8, 12).timestamp()
+        entry = dict(at_epoch=now, at=t.iso(now), free_now=20 * t.GB,
+                     free_before=90 * t.GB, free_change=-70 * t.GB, compared=True,
+                     boxes={"~/old": 10 * t.GB, "~/new": t.GB}, alert=True,
+                     items=[dict(path="~/new", kind="unknown", bytes=t.GB,
+                                 change="new", delta=t.GB)], reasons=["low"])
+        with patch.object(t, "scan_and_save", return_value=(None, {}, {})), \
+                patch.object(t, "watch_entry", return_value=entry), \
+                patch.object(t, "undecided_summary", return_value=None), \
+                patch.object(t, "notify") as notify:
+            rc, out = self.run_tool("watch")
+        self.assertEqual(rc, 3)
+        for text in (out, notify.call_args.args[1]):
+            self.assertLess(text.index("~/old"), text.index("~/new"))
+            self.assertIn("7 days", text)
+        self.assertNotIn("week", t.read_change_log(self.home)[-1])

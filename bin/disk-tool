@@ -836,6 +836,18 @@ def _share(folder, name, size, refs):
     return own + (size - own) / refs, own
 
 
+def _file_share(path, st):
+    """A single file named as a clean target has no parent listing."""
+    size = st.st_blocks * 512
+    attrs = struct.pack("=HH5I", 5, 0, 0, 0, 0, 0, _CLONES)
+    buf = ctypes.create_string_buffer(16)
+    clone = refs = 0
+    if _bulk and not _libc.getattrlist(os.fsencode(path), attrs, buf, 16, 0x21):
+        clone, refs = struct.unpack_from("=QI", buf, 4)
+    disk, own = _share(*os.path.split(path), size, refs)
+    return disk, [st.st_ino, st.st_nlink, clone, refs, size, own]
+
+
 def _unpack_entries(buf, count):
     at = 0
     for _ in range(count):
@@ -971,6 +983,7 @@ def walker_main(base):
                         time.sleep(3600)
                 msg = {"d": rel}
                 path = os.path.join(base, *rel)
+                freeing = job.get("freeing")
                 if rel in describe:
                     try:
                         st = os.lstat(path)
@@ -985,6 +998,8 @@ def walker_main(base):
                     msg["self"] = [kind, st.st_blocks * 512,
                                    st.st_mtime if written else max(st.st_mtime, st.st_ctime)]
                     if kind != "dir":
+                        if freeing and kind == "file":
+                            msg["file"] = _file_share(path, st)
                         out.send(msg)
                         continue
                 rows, subdirs, files = [], [], [0, 0.0, 0, 0]
@@ -999,6 +1014,9 @@ def walker_main(base):
                             continue
                         newest = mtime if written else max(mtime, ctime)
                         disk, own = _share(path, name, size, refs)
+                        if freeing and not kind and (links > 1 or refs > 1):
+                            msg.setdefault("shared", []).append(
+                                [name, ino, links, clone, refs, size, own])
                         if match and name in (".git", VERSION_CATALOG):
                             file = os.path.join(path, name)
                             try:
@@ -1078,10 +1096,10 @@ class _Walker:
         sel.register(self.fd, selectors.EVENT_READ, self)
 
     def start(self, roots, lim, skip_slow, describe, match, private=(), prune=False,
-              written=False):
+              written=False, freeing=False):
         job = {"roots": [list(r) for r in roots], "lim": lim, "skip_slow": skip_slow,
                "describe": [list(r) for r in roots if r in describe], "match": match,
-               "private": [list(r) for r in private], "prune": prune, "written": written}
+               "private": [list(r) for r in private], "prune": prune, "written": written, "freeing": freeing}
         data = (json.dumps(job) + "\n").encode()
         while data:
             data = data[os.write(self.proc.stdin.fileno(), data):]
@@ -1099,7 +1117,7 @@ class _Walker:
 
 def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_slow=True,
          match=False, first_lim=None, workers=None, on_no_answer=None, on_skipped=None,
-         on_progress=None, private=(), prune=False, written=False):
+         on_progress=None, private=(), prune=False, written=False, freeing=False):
     """Walk folders under `base` in child processes; never touch the file system here.
     prune: only subfolders on_listing returns are walked (children skip not_activity ones).
     written: "newest" is the last write only, not a new hard link or other permissions.
@@ -1155,12 +1173,12 @@ def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_
             batch = [rel]
             while normal and len(batch) < UNITS_PER_JOB and normal[0][1] == lim:
                 batch.append(normal.popleft()[0])
-            w.start(batch, lim, skip_slow, describe, match, private, prune, written)
+            w.start(batch, lim, skip_slow, describe, match, private, prune, written, freeing)
         if guarded and not any(w.busy for w in walkers):  # last, one at a time
             nxt = min(guarded, key=lambda unit: (_guarded(unit[0]), unit[0]))
             guarded.remove(nxt)
             idle_walker().start([nxt[0]], None, skip_slow, describe, match, private, prune,
-                                written)
+                                written, freeing)
 
     def skip(parent, why, test):
         dropped = []
@@ -3068,7 +3086,7 @@ def cmd_private(args, home):
 # ----------------------------------------------------------------------------- clean
 
 def _blank_measure():
-    return {"bytes": 0, "newest": 0.0, "unreadable": False, "mount": False, "timeout": False,
+    return {"bytes": 0, "on_disk": 0, "shared": [], "newest": 0.0, "unreadable": False, "mount": False, "timeout": False,
             "missing": False, "link": False, "no_answer": False, "private": False, "git": [],
             "bare": []}  # bare: maybe a bare git repository (see chat_git_check)
 
@@ -3100,6 +3118,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
     for r in units:
         res[r]["units"] = {}
     seen = {r: set() for r in rels}
+    charged = {r: set() for r in rels}
     todo = sorted(set(rels))
 
     def part(root, rel, is_dir=True):
@@ -3120,6 +3139,13 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
             if "self" in msg:
                 kind, size, newest = msg["self"]
                 m["bytes"] += size
+                if "file" in msg:
+                    disk, info = msg["file"]
+                    m["on_disk"] += disk
+                    if info[1] > 1 or info[3] > 1:
+                        m["shared"].append(info + [size])
+                else:
+                    m["on_disk"] += size
                 m["newest"] = max(m["newest"], newest)
                 m["link"] = m["link"] or kind == "link"
                 m["mount"] = m["mount"] or kind == "other-disk"
@@ -3134,6 +3160,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                 p["private"] = True
                 for t in ((m, p) if p is not m else (m,)):
                     t["bytes"] += msg["p"][0]
+                    t["on_disk"] += msg["p"][2]
                 return {}
             for name, _reason in msg.get("x") or ():
                 part(root, rel + (name,))["unreadable"] = True
@@ -3144,6 +3171,15 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                     for n, name in enumerate(rel)):
                 part(root, rel)["bare"].append(os.path.join(home, *rel))
             subs = {}
+            for name, *info in msg.get("shared", ()):
+                p = part(root, rel + (name,), False)
+                # A hard link may already have been charged to another unit.
+                info.append(0 if info[0] in charged[root] else info[4])
+                if info[1] > 1:
+                    charged[root].add(info[0])
+                p["shared"].append(info)
+                if p is not m:
+                    m["shared"].append(info)
             for name, kind, size, newest, link, _markers, disk in msg.get("e") or ():
                 crel = rel + (name,)
                 p = part(root, crel, kind != 0)
@@ -3154,10 +3190,12 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                     continue
                 if link:
                     key = tuple(link)
-                    size = 0 if key in seen[root] else size
+                    if key in seen[root]:
+                        size = disk = 0
                     seen[root].add(key)
                 for t in ((m, p) if p is not m else (m,)):
                     t["bytes"] += size
+                    t["on_disk"] += disk
                     t["newest"] = max(t["newest"], newest)
                 if kind == 1:
                     subs[name] = root
@@ -3165,6 +3203,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                 p = part(root, rel + ("(files)",), False)
                 for t in ((m, p) if p is not m else (m,)):
                     t["bytes"] += msg["f"][0]
+                    t["on_disk"] += msg["f"][3]
                     t["newest"] = max(t["newest"], msg["f"][1])
             return subs
 
@@ -3179,7 +3218,8 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                              max(0.0, deadline - time.monotonic()), stall_limit,
                              describe=True, skip_slow=False, on_no_answer=on_no_answer,
                              on_skipped=on_skipped,
-                             private={tuple(f.split("/")) for f in private}, written=written)
+                             private={tuple(f.split("/")) for f in private}, written=written,
+                             freeing=True)
         if cut:
             for r in batch + todo:
                 res[r]["timeout"] = cut
@@ -3733,8 +3773,28 @@ def scan_gap(scan, rel):
     return None
 
 
+def _freed(rows, blocks):
+    """Count an inode only after its last hard link, and a clone group only
+    after its last inode. Only clean needs this table, never a saved scan."""
+    total, links, copies = 0, {}, {}
+    for row in rows:
+        total += row["bytes"]
+        for ino, nlink, clone, refs, size, own, charged in blocks.get(row["rel"], ()):
+            total -= charged
+            links[ino] = links.get(ino, 0) + 1
+            if links[ino] != nlink:
+                continue
+            total += own
+            if refs > 1:
+                count, shared = copies.get(clone, (0, 0))
+                copies[clone] = count + 1, shared + (size - own) / refs
+                if count + 1 == refs:
+                    total += copies[clone][1]
+    return round(total)
+
+
 def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=False,
-               in_use=None):
+               in_use=None, blocks=None):
     """Rows of what `clean` would remove (remove=True) and what it leaves, with reasons.
     A container's row becomes one row per unit (see `units` in the catalog).
     fresh (for --apply): read again what the scan recorded and a removal depends on,
@@ -3792,7 +3852,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
             if (not entry.units and
                     days_since(rec["last_changed_epoch"] or now, now) < r["older_than_days"]):
                 recent["count"] += 1
-                recent["bytes"] += rec["bytes"]
+                recent["bytes"] += _disk(rec)
                 continue
             targets.append(rec)
         # catalog items the scan could not read at all: their rule may say clean, but
@@ -3803,7 +3863,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                     or rule_for(policy, entry, nm["rel"])["action"] != "clean"):
                 continue
             unread.append((nm["rel"], entry, scan_gap(scan, nm["rel"])))
-    targets.sort(key=lambda r: -r["bytes"])
+    targets.sort(key=lambda r: -_disk(r))
     rows, to_measure = [], []
     for rel, entry, why in unread:
         entry = entry or UNKNOWN
@@ -3816,7 +3876,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
         entry, r = rule(rec)
         path = os.path.join(home, *rec["rel"].split("/"))
         row = {"rel": rec["rel"], "path": path, "id": entry.id, "kind": entry.kind,
-               "bytes": rec["bytes"], "description": entry.description,
+               "bytes": rec["bytes"], "on_disk": _disk(rec), "description": entry.description,
                "comes_back": RETURNS[entry.returns], "rule": _rule_text(r),
                "days_unchanged": None, "remove": False, "reason": None}
         rows.append(row)
@@ -3859,6 +3919,10 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
     for row in to_measure:
         key = tuple(row["rel"].split("/"))
         m = measured[key]
+        if blocks is not None:
+            blocks[row["rel"]] = m["shared"]
+            for unit, info in m.get("units", {}).items():
+                blocks["/".join(unit)] = info["shared"]
         r = rule(records[row["rel"]])[1]
         reason = _measure_reason(m) or check_path(home, row["path"], key in containers)
         if reason is None and key in containers:
@@ -3877,7 +3941,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                                                    lambda rel: scan_gap(scan, rel))
                 reason = "a container: its parts are judged one by one"
         elif reason is None:
-            row["bytes"] = m["bytes"]
+            row["bytes"], row["on_disk"] = m["bytes"], m["on_disk"]
             row["days_unchanged"] = days_since(m["newest"], now)
             if m["unreadable"]:
                 reason = "could not look inside all of it"
@@ -4098,12 +4162,12 @@ def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, poli
     """One row per unit of a container. Units that changed recently are only counted.
     A unit's own path rule, when the policy has one, beats the container's."""
     out = []
-    for key in sorted(units, key=lambda k: -units[k]["bytes"]):
+    for key in sorted(units, key=lambda k: -_disk(units[k])):
         m = units[key]
         rel = "/".join(key)
         own = (policy.get("paths") or {}).get(rel)
         r = dict(own) if own else rule
-        unit = dict(row, rel=rel, path=os.path.join(home, *key), bytes=m["bytes"],
+        unit = dict(row, rel=rel, path=os.path.join(home, *key), bytes=m["bytes"], on_disk=_disk(m),
                     days_unchanged=days_since(m["newest"], now), part_of=row["rel"],
                     last_changed_epoch=m["newest"])
         if own:
@@ -4125,7 +4189,7 @@ def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, poli
             elif not only and unit["days_unchanged"] < r.get("older_than_days",
                                                              rule["older_than_days"]):
                 recent["count"] += 1
-                recent["bytes"] += m["bytes"]
+                recent["bytes"] += _disk(m)
                 continue
             else:  # each asked once: a second look at running programs may differ
                 reason = pinned(row["id"], key) or blocking(rel) or (
@@ -4766,8 +4830,10 @@ def _valid_identity(i):
 
 def _valid_item(row):
     size = row.get("bytes")
+    disk = row.get("on_disk")
     return (isinstance(row.get("name"), str) and isinstance(row.get("kind"), str)
             and (size is None or isinstance(size, int) and 0 <= size < 2**64)
+            and (disk is None or isinstance(disk, (int, float)) and 0 <= disk < 2**64)
             and ("identity" not in row or _valid_identity(row["identity"]))
             and ("looked" not in row or isinstance(row["looked"], float)
                  and 0 < row["looked"] < math.inf)
@@ -4883,7 +4949,7 @@ def _clean_log_lines(run):
         kind, name = r["kind"], r["name"]
         # A container's before line has its details but no removal result yet.
         status = r.get("status", "planned, result not known")
-        size = "" if r.get("bytes") is None else f" ({fmt_bytes(r['bytes'])})"
+        size = "" if r.get("bytes") is None else f" ({_size_text(r)})"
         if kind == "recent items":
             yield f"left alone, {status}: {name}{size}"
             continue
@@ -4894,7 +4960,7 @@ def _clean_log_lines(run):
                 and not r.get("removed")
                 and not uncertain and not status.startswith("git worktree remove")):
             reason = status.removeprefix("dry run: ").removeprefix("skipped, ")
-            left[reason].append(r.get("bytes"))
+            left[reason].append(r.get("on_disk", r.get("bytes")))
             continue
         if status == "docker did not confirm removal":
             status = "removal not confirmed by Docker"
@@ -4923,6 +4989,8 @@ def show_clean_log(args, home):
         for e in events[1:]:
             if e["event"] == "end":
                 run.update(free_after=e["free_after"], finished=True)
+                if "frees_now" in e:
+                    run.update(frees_now=e["frees_now"], frees_after_trash=e.get("frees_after_trash"))
             for r in _hide_paths(e["items"], private):
                 key = (r["kind"], r["name"], r.get("container"))
                 results.setdefault(key, {}).update(r)
@@ -4939,6 +5007,9 @@ def show_clean_log(args, home):
               f"Free space: {fmt_bytes(run['free_before'])} -> {after}")
         if run["finished"] and not any(r.get("removed") for r in run["results"]):
             print("  No removals confirmed.")
+        if run.get("frees_now") is not None and run.get("frees_after_trash") is not None:
+            print(f"Estimated freed: {fmt_bytes(run['frees_now'])} now, "
+                  f"{fmt_bytes(run['frees_after_trash'])} when the Trash is emptied.")
         for text in _clean_log_lines(run):
             print("  " + "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text))
     return 0
@@ -5018,7 +5089,8 @@ def trash_state(home, private):
         reason = trash_problem(home, place, thing, private)
         if reason == GONE:
             continue
-        row = {"rel": place[2:], "name": thing["name"], "bytes": thing.get("bytes") or 0}
+        row = {"rel": place[2:], "name": thing["name"], "bytes": thing.get("bytes") or 0,
+               "on_disk": thing.get("on_disk", thing.get("bytes")) or 0}
         if reason:
             stays.append(dict(row, reason=reason))
         else:
@@ -5040,7 +5112,7 @@ def _trash_kept(policy, row):
     return there if there in ("keep", "ask") else "keep" if origin == "keep" else None
 
 
-def trash_check(home, rows, private, in_use, time_limit, stall_limit):
+def trash_check(home, rows, private, in_use, time_limit, stall_limit, blocks=None):
     """{rel: (bytes, why it must stay or None)}: a look inside things that are due, and at
     the files in use (in_use: this run's in_use_check)."""
     measured, found = measure_many(home, [tuple(r["rel"].split("/")) for r in rows], time_limit,
@@ -5052,11 +5124,14 @@ def trash_check(home, rows, private, in_use, time_limit, stall_limit):
         if reason is None and m["newest"] > row["looked"]:
             reason = "something in it was written since the clean that moved it started"
         reason = reason or in_use(TRASHED.id, tuple(row["rel"].split("/")))
+        if blocks is not None:
+            blocks[row["rel"]] = m["shared"]
+            row["on_disk"] = m["on_disk"]
         found[row["rel"]] = m["bytes"], reason
     return found
 
 
-def trash_plan(home, days, policy, private, rows, in_use, time_limit, stall_limit):
+def trash_plan(home, days, policy, private, rows, in_use, time_limit, stall_limit, blocks=None):
     """What the rule would delete for good now, and what stays with the reason. rows: what
     this clean does by the other rules. A rule for one thing that the tool moved there gives
     it other days, not fewer checks: such a thing leaves `rows` and is judged here."""
@@ -5079,7 +5154,7 @@ def trash_plan(home, days, policy, private, rows, in_use, time_limit, stall_limi
             stays.append(dict(row, reason=f"your policy says {kept}"))
         elif days_since(row["moved"]) >= _trash_days(policy, row["rel"], days):
             due.append(row)
-    checked, delete = trash_check(home, due, private, in_use, time_limit, stall_limit), []
+    checked, delete = trash_check(home, due, private, in_use, time_limit, stall_limit, blocks), []
     for row in due:
         size, reason = checked[row["rel"]]
         if reason is None:
@@ -5100,7 +5175,7 @@ def planned_trash(saved):
 
 def _trash_item(row, **more):
     """A row of the clean log for something deleted from the Trash."""
-    return dict(kind="trash item", name=disp(row["rel"]), bytes=row["bytes"], was=row["name"],
+    return dict(kind="trash item", name=disp(row["rel"]), bytes=row["bytes"], on_disk=_disk(row), was=row["name"],
                 moved=iso(row["moved"]), **more)
 
 
@@ -5186,7 +5261,7 @@ def delete_from_trash(home, planned, plan, private, log, in_use, time_limit, sta
         if reason:
             skipped.append(dict(row, reason=reason))
         else:
-            done.append(row)
+            done.append(fresh)
     return done, skipped
 
 
@@ -5207,10 +5282,10 @@ def _report_trash_plan(plan, policy):
         print(f"Trash: nothing is deleted from it, {plan['skipped']}.")
     if plan["delete"]:
         print(f"Would delete for good from the Trash {_things(plan['delete'])}, "
-              f"{fmt_bytes(sum(r['bytes'] for r in plan['delete']))}, that this tool moved "
+              f"{fmt_bytes(plan['frees'])}, that this tool moved "
               f"there {_days_text(days)} ago or earlier{own}:")
         for r in plan["delete"]:
-            print(f"  {fmt_bytes(r['bytes']):>9}  {disp(r['rel'])}  (was {r['name']}, moved "
+            print(f"  {_size_text(r):>9}  {disp(r['rel'])}  (was {r['name']}, moved "
                   f"{when(r['moved'])})")
     if plan["left_alone"]:
         print("Stays in the Trash for now:")
@@ -5231,9 +5306,9 @@ def _report_waiting(home, private, policy, days, in_trash, plan):
     waiting = [r for r in waiting if r["rel"] not in held]
     if stays and days is not None:
         print(f"{_things(stays)} this tool may have moved to the Trash "
-              f"({fmt_bytes(sum(r['bytes'] for r in stays))}) stay{'s' if len(stays) == 1 else ''} "
+              f"({fmt_bytes(sum(_disk(r) for r in stays))}) stay{'s' if len(stays) == 1 else ''} "
               f"there for now (`{NAME} clean` says why). Empty the Trash to have that space now.")
-    total = max(in_trash, sum(r["bytes"] for r in waiting))
+    total = max(in_trash, sum(_disk(r) for r in waiting))
     if not total:
         return
     text = f"{fmt_bytes(total)} that this tool moved waits in the Trash"
@@ -5286,8 +5361,9 @@ def cmd_clean(args, home):
     only = [_as_on_disk(home, p.rstrip("/")) for p in only]
     looked = time.time()  # before the first look: files get their times from this clock
     in_use = in_use_check()
+    blocks = {}
     rows, recent = build_plan(home, scan, policy, only, args.time_limit, args.stall_limit,
-                              fresh=args.apply, in_use=in_use)
+                              fresh=args.apply, in_use=in_use, blocks=blocks)
     by = run_by()
     plan_file = _plan_file(home, by)
     docker_rule = rule_for(policy, DOCKER_VOLUMES)
@@ -5298,7 +5374,7 @@ def cmd_clean(args, home):
     trash = None
     if trash_days is not None and not only:
         trash = trash_plan(home, trash_days, policy, private, rows, in_use, args.time_limit,
-                           args.stall_limit)
+                           args.stall_limit, blocks)
     if not args.apply:
         notes, docker = [], None
         if docker_rule["action"] == "clean" and not only:  # --path: only what you named
@@ -5332,7 +5408,7 @@ def cmd_clean(args, home):
         if notes:
             plan["notes"] = notes
         _write_json(plan_file, plan)
-        return _report_plan(args, policy, scan, rows, recent, docker, containers, trash)
+        return _report_plan(args, policy, scan, rows, recent, docker, containers, trash, blocks)
     saved = _read_json(plan_file)
     if (not saved or saved.get("home") != home
             or not -60 <= _now() - saved.get("created_epoch", 0) <= PLAN_MAX_AGE):
@@ -5348,9 +5424,10 @@ def cmd_clean(args, home):
                if isinstance(volumes, dict) else {})
     planned = saved.get("docker_testcontainers")
     ids = _container_ids(planned) if isinstance(planned, list) else []
-    sizes = {r["rel"]: r["bytes"] for r in rows}
+    sizes = {r["rel"]: r for r in rows}
     plan = [dict(kind="worktree" if rel in approved else "path", name=disp(rel),
-                 bytes=sizes.get(rel)) for rel in sorted(shown)]
+                 bytes=sizes.get(rel, {}).get("bytes"),
+                 on_disk=_disk(sizes[rel]) if rel in sizes else None) for rel in sorted(shown)]
     volume_plan = [dict(kind="volume", name=n, bytes=b) for n, b in volumes.items()]
     container_plan = [dict(kind="container", name=n) for n in ids]
     trash_planned = planned_trash(saved)
@@ -5364,7 +5441,7 @@ def cmd_clean(args, home):
     if recent["count"]:
         left.append(dict(kind="recent items", name=str(recent["count"]), bytes=recent["bytes"],
                          status="used recently"))
-    left.extend(dict(kind="private folder", name=disp(r["rel"]), bytes=r["bytes"])
+    left.extend(dict(kind="private folder", name=disp(r["rel"]), bytes=r["bytes"], on_disk=_disk(r))
                 for r in scan["items"] if r["kind"] == "private"
                 and _inside(r["rel"], private) == r["rel"])
     if left:
@@ -5377,7 +5454,7 @@ def cmd_clean(args, home):
             reason = "git ignores files that could be lost"
         worktree = row["rel"] in approved or row.get("id") == WORKTREE.id
         item = dict(kind="worktree" if worktree else "path",
-                    name=disp(row["rel"]), bytes=row["bytes"], status=how or reason,
+                    name=disp(row["rel"]), bytes=row["bytes"], on_disk=_disk(row), status=how or reason,
                     removed=bool(how), **(extra or {}))
         log.write("result", list(_hide_paths([item], private)))
 
@@ -5466,12 +5543,15 @@ def cmd_clean(args, home):
     gone_volumes = (docker or {}).get("removed") or {}
     gone_containers = (containers or {}).get("removed", 0)
     free_after = shutil.disk_usage(home).free
-    log.write("end", free_after=free_after)
+    immediate = deleted + [r for r in done if r["done"] != "moved to the Trash"]
+    now = _freed(immediate, blocks)
+    later = _freed(done + deleted, blocks) - now
+    log.write("end", free_after=free_after, frees_now=now, frees_after_trash=later)
     try:
         trim_clean_log(home, repair=trash is not None)
     except OSError as exc:
         print(f"Could not trim the clean log: {exc.strerror}", file=sys.stderr)
-    in_trash = sum(r["bytes"] for r in done if r["done"] == "moved to the Trash")
+    in_trash = sum(_disk(r) for r in done if r["done"] == "moved to the Trash")
     if args.json:
         if not_deleted:
             trash = trash or off  # the dry run listed them, so say why they stay
@@ -5480,6 +5560,7 @@ def cmd_clean(args, home):
                           removed_bytes=sum(gone_volumes.values()))
         print(json.dumps({"applied": True, "removed": done, "skipped": skipped,
                           "partly_removed": partly, "free_before": free_before, "free_after": free_after,
+                          "frees_now": now, "frees_after_trash": later,
                           "moved_to_trash_bytes": in_trash, "docker_volumes": docker,
                           "docker_testcontainers": containers,
                           "trash": trash and {"skipped": trash["skipped"], "deleted": deleted,
@@ -5491,7 +5572,7 @@ def cmd_clean(args, home):
     if count:
         print(f"Removed {count} item{'s' if count != 1 else ''}:")
         for r in done:
-            print(f"  {r['done']:<19} {fmt_bytes(r['bytes']):>9}  {disp(r['rel'])}")
+            print(f"  {r['done']:<19} {_size_text(r):>9}  {disp(r['rel'])}")
         if gone_volumes:
             print(f"  {'docker volume rm':<19} {fmt_bytes(sum(gone_volumes.values())):>9}  "
                   f"{_volumes_text(len(gone_volumes))}")
@@ -5501,7 +5582,7 @@ def cmd_clean(args, home):
         print("Removed nothing.")
     if deleted:
         print(f"Deleted for good from the Trash: {_things(deleted)}, "
-              f"{fmt_bytes(sum(r['bytes'] for r in deleted))}.")
+              f"{fmt_bytes(_freed(deleted, blocks))}.")
     skipped += not_deleted
     if skipped:
         print("Skipped:")
@@ -5513,6 +5594,9 @@ def cmd_clean(args, home):
             print(f"  {disp(r['rel'])}: {r['reason']}")
     print(f"Free space now: {fmt_bytes(free_after)} (before: {fmt_bytes(free_before)}, "
           f"{fmt_bytes(free_after - free_before, sign=True)}).")
+    if in_trash:
+        delay = f"in {_days_text(trash_days)} at the next clean" if trash_days is not None else "when emptied"
+        print(f"Trash frees an estimated {fmt_bytes(later)} {delay}.")
     _report_waiting(home, private, policy, trash_days, in_trash, trash)
     if docker:
         _report_docker_apply(docker, gone_volumes)
@@ -5565,15 +5649,22 @@ def _why_text(r):
     return f"{text}; {r['comes_back']}"
 
 
-def _report_plan(args, policy, scan, rows, recent, docker=None, containers=None, trash=None):
+def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, blocks):
     keep = [r for r in rows if r["remove"]]
     left = [r for r in rows if not r["remove"]]
-    total = sum(r["bytes"] for r in keep)
+    immediate = [r for r in keep if r.get("removed_with") or r["rel"].startswith(".Trash/")]
+    due = trash["delete"] if trash else []
+    now = _freed(immediate + due, blocks)
+    later = _freed(keep + due, blocks) - now
+    total = _freed(keep, blocks)
+    if trash:
+        trash["frees"] = _freed(due, blocks)
     volumes = docker["remove"] if docker else {}
     ids = containers["remove"] if containers else []
     if args.json:
         print(json.dumps({"applied": False, "scan_from": scan["scanned_at"],
-                          "remove": keep, "remove_bytes": total, "left_alone": left,
+                          "remove": keep, "remove_bytes": total, "frees_now": now,
+                          "frees_after_trash": later, "left_alone": left,
                           "used_recently": recent,
                           "docker_testcontainers": containers,
                           "trash": trash,
@@ -5595,7 +5686,7 @@ def _report_plan(args, policy, scan, rows, recent, docker=None, containers=None,
             amount = (f"{size} plus " if keep or volumes else "") + "container space unmeasured"
         print(f"Would remove {count} item{'s' if count != 1 else ''}, {amount}:")
         for r in keep:
-            print(f"  {fmt_bytes(r['bytes']):>9}  {disp(r['rel'])}  ({_why_text(r)})")
+            print(f"  {_size_text(r):>9}  {disp(r['rel'])}  ({_why_text(r)})")
         if volumes:
             print(f"  {fmt_bytes(sum(volumes.values())):>9}  {_volumes_text(len(volumes))}  "
                   f"(not used by any container, named by Docker itself, made over "
@@ -5645,6 +5736,11 @@ def _report_plan(args, policy, scan, rows, recent, docker=None, containers=None,
         extra = "".join(" --path " + shlex.quote(p) for p in args.path or ())
         print()
         print(f"To remove exactly the {count} above: {NAME} clean{extra} --apply")
+        if keep or due:
+            print(f"Estimated space freed now: {fmt_bytes(now)}.")
+        if len(immediate) < len(keep):
+            delay = f"in {_days_text(trash['older_than_days'])} at the next clean" if trash else "when emptied"
+            print(f"Trash frees {fmt_bytes(later)} {delay}.")
         if keep:
             print("Items go to the Trash (items already in the Trash are deleted).")
         if trash and trash["delete"]:

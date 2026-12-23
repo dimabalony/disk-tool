@@ -97,3 +97,43 @@ class Sizes(HomeTestCase):
         outside = self.tool.scan_outside(self.home, self.home, 60, 20)
         self.assertAlmostEqual(outside["on_disk"], size / 3)
         self.assertAlmostEqual(outside["locations"][0]["biggest_inside"][0]["on_disk"], size / 3)
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "APFS copies")
+    def test_whole_clean_list(self):
+        import json
+
+        a, b = ("Library/Caches/" + n for n in ("one", "two"))
+        src = self.write(a + "/deep/file", 2000000)
+        self.copy(src, self.mkdir(b) + "/copy")
+        size = os.stat(src).st_blocks * 512
+        self.shift_clock(40)
+        for args in (("policy", "init"), ("policy", "set", "moved-to-trash", "clean"), ("scan",)):
+            self.assertEqual(self.run_tool(*args)[0], 0)
+        one = json.loads(self.run_tool("clean", "--path", a, "--json")[1])
+        self.assertEqual(one["remove_bytes"], 0)
+        self.assertEqual(one["remove"][0]["on_disk"], size / 2)
+        both = json.loads(self.run_tool("clean", "--json")[1])
+        self.assertEqual(both["remove_bytes"], size)
+        self.assertEqual(both["frees_now"], 0)
+        self.assertEqual(both["frees_after_trash"], size)
+        self.assertNotIn("_blocks", str(both))
+        self.assertIn("in 7 days", self.run_tool("clean")[1])
+        self.assertEqual(self.run_tool("clean", "--apply")[0], 0)
+        log = json.loads(self.run_tool("clean", "--log", "--json")[1])[-1]
+        self.assertEqual(log["frees_after_trash"], size)
+        self.assertEqual(log["frees_now"], 0)
+        self.lsof()
+        due = json.loads(self.run_tool("clean", "--json")[1])
+        self.assertEqual(due["frees_now"], size)
+
+    def test_hard_links_across_units(self):
+        a = self.write("cache/a/file")
+        os.link(a, self.mkdir("cache/b") + "/link")
+        root = ("cache",)
+        t = self.tool
+        units = t.measure_many(self.home, [root], 60, 20, units={root: [""]})[root]["units"]
+        rows = [dict(rel="/".join(key), bytes=m["bytes"]) for key, m in units.items()]
+        blocks = {"/".join(key): m["shared"] for key, m in units.items()}
+        self.assertEqual(t._freed(rows, blocks), os.stat(a).st_blocks * 512)
+        for row in rows:
+            self.assertEqual(t._freed([row], blocks), 0)

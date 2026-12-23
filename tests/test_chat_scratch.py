@@ -196,6 +196,13 @@ class ChatScratchTest(HomeTestCase):
         self.ok("clean", "--apply")
         self.assertTrue(os.path.exists(os.path.join(self.home, ".Trash", IDLE, "notes/saved")))
 
+    def test_a_private_folder_that_appears_after_the_check_is_not_looked_into(self):
+        chat = self.chat()
+        self.ok("private", "add", f"{SCRATCH}/{IDLE}/secret")
+        out = self.apply_with(lambda: self.write(f"{SCRATCH}/{IDLE}/secret/file"))
+        self.assertIn("it is or holds a private folder", out)
+        self.assertTrue(os.path.exists(chat))
+
     def test_closed_after_the_check(self):
         chat = self.chat()
         out = self.apply_with(lambda: os.chmod(chat + "/notes", 0))

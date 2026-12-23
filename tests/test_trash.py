@@ -337,17 +337,20 @@ class TrashProofTest(TrashCase):
         os.link(self.trash / "com.example.old/sub/blob", Path(self.outside, "link"))
         self.assertEqual(len(self.plan()["delete"]), 1)
 
-    def test_a_disk_mounted_in_it(self):
+    def test_what_the_walk_could_not_see_whole(self):
         self.move()
         measure = self.tool.measure_many
-
-        def mounted(home, rels, *args, **more):
-            res = measure(home, rels, *args, **more)
-            for r in rels:
-                res[r]["mount"] = True
-            return res
-        with patch.object(self.tool, "measure_many", mounted):
-            self.assert_stays("another disk is mounted inside it")
+        for what, value, reason in (("mount", True, "another disk is mounted inside it"),
+                                    ("timeout", "time", "ran out of time checking it"),
+                                    ("no_answer", True, "macOS did not answer"),
+                                    ("unreadable", True, "could not look inside all of it")):
+            def partly(home, rels, *args, **more):
+                res = measure(home, rels, *args, **more)
+                for r in rels:
+                    res[r][what] = value
+                return res
+            with self.subTest(what=what), patch.object(self.tool, "measure_many", partly):
+                self.assert_stays(reason)
 
     def test_private_folders(self):
         self.move()
@@ -786,6 +789,16 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
         self.assertIn("com.example.old", self.ok("clean"))
         self.assertIn("Deleted for good from the Trash: 1 thing", self.ok("clean", "--apply"))
         self.assertEqual(os.listdir(self.trash), [])
+
+    def test_what_cannot_be_looked_at_after_the_move_comes_back(self):
+        self.move()
+        self.ok("clean")
+        look = self.tool.thing_identity
+        with patch.object(self.tool, "thing_identity",
+                          lambda path: None if self.tool.CHECKING in str(path) else look(path)):
+            self.assertIn("another thing with this name is there now",
+                          self.ok("clean", "--apply"))
+        self.assert_back("com.example.old/sub/blob")
 
     def test_a_private_folder_named_in_other_capitals_before_it_was_there(self):
         self.ok("private", "add", ".Trash/COM.EXAMPLE.OLD/sub")

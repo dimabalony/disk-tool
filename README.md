@@ -79,8 +79,10 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      cannot be read.
    - Build output and dependencies (`node_modules`, `.venv`, `build` and the like) go
      only when their project is idle too: no commit and no change to the project's own
-     files for N days. A `git status` is not use. `--apply` looks at the project again
-     and leaves the output if it was used since, or if it cannot tell.
+     files for N days. A `git status` is not use. A file or folder that came or went is,
+     so what one clean leaves of a project waits N days again after it moved the rest.
+     `--apply` looks at the project again and leaves the output if it was used since, or if
+     it cannot tell.
    - Some programs mark their cache with a file `CACHEDIR.TAG` (the
      [cache directory tagging](https://bford.info/cachedir/) rule). The tool finds such folders in your
      projects and in hidden folders of your home folder and shows them as `marked-cache`.

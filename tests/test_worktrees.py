@@ -6,6 +6,7 @@ import os
 import subprocess
 import time
 import unittest
+from unittest.mock import patch
 
 from helpers import HAS_GIT, HomeTestCase, git
 
@@ -60,6 +61,21 @@ class WorktreeTest(HomeTestCase):
         git(self.app, "worktree", "remove", path)
         git(self.app, "worktree", "add", "-q", path, "one")  # the same commit and branch
         self.assertIn("it was replaced since the dry run", self.run_tool("clean", "--apply")[1])
+        self.assertTrue(os.path.isdir(path))
+
+    def test_another_worktree_after_the_last_look_stays(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        path, check_again = self.worktree("one"), self.tool.check_again
+        self.assertEqual(self.plan()[0], ["Developer/one"])
+        self.run_tool("clean")
+
+        def swapped(*args, **how):
+            reason = check_again(*args, **how)
+            git(self.app, "worktree", "remove", path)
+            git(self.app, "worktree", "add", "-q", path, "one")
+            return reason
+        with patch.object(self.tool, "check_again", swapped):
+            self.assertIn("it was replaced since the dry run", self.run_tool("clean", "--apply")[1])
         self.assertTrue(os.path.isdir(path))
 
     def test_only_a_clean_pushed_old_worktree_is_a_candidate(self):
@@ -307,21 +323,22 @@ class WorktreeTest(HomeTestCase):
         rc, out = self.run_tool("clean", "--json")
         row = json.loads(out)["remove"][0]
         planned = {"upstream": row["upstream"], "head": row["head"]}
+        known = self.tool.thing_identity(done)
         # what changed after the plan was made: each one alone keeps the worktree
         self.write("Developer/done/node_modules/dep/.env", 10)
-        how, why, partly = self.tool.remove_worktree(self.home, done, planned)
+        how, why, partly = self.tool.remove_worktree(self.home, done, known, planned)
         self.assertEqual((how, partly), (None, False))
         self.assertIn("node_modules/dep/.env", why)
         os.unlink(os.path.join(done, "node_modules/dep/.env"))
         git(self.app, "worktree", "lock", done)
-        how, why, _partly = self.tool.remove_worktree(self.home, done, planned)
+        how, why, _partly = self.tool.remove_worktree(self.home, done, known, planned)
         self.assertIn("locked", why)
         git(self.app, "worktree", "unlock", done)
-        how, why, _partly = self.tool.remove_worktree(self.home, done,
+        how, why, _partly = self.tool.remove_worktree(self.home, done, known,
                                                       dict(planned, head="0" * 40))
         self.assertIn("changed since the dry run", why)
         self.assertTrue(os.path.isdir(done))
-        how, why, _partly = self.tool.remove_worktree(self.home, done, planned)
+        how, why, _partly = self.tool.remove_worktree(self.home, done, known, planned)
         self.assertEqual(how, "git worktree remove", why)
         self.assertFalse(os.path.exists(done))
 
@@ -407,8 +424,9 @@ class WorktreeTest(HomeTestCase):
         rc, out = self.run_tool("clean", "--json")
         row = json.loads(out)["remove"][0]
         planned = {"upstream": row["upstream"], "head": row["head"]}
+        known = self.tool.thing_identity(done)
         # right before removal: the admin folder is inside a private folder now
-        how, why, _partly = self.tool.remove_worktree(self.home, done, planned,
+        how, why, _partly = self.tool.remove_worktree(self.home, done, known, planned,
                                                       ["Developer/app"])
         self.assertIsNone(how)
         self.assertIn("its folder in the repository is or holds a private folder", why)

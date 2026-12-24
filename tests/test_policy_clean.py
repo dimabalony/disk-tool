@@ -300,10 +300,7 @@ class LastLookTest(HomeTestCase):
     @unittest.skipUnless(HAS_GIT, "needs git")
     def test_all_output_of_one_project_goes_in_one_clean(self):
         """Moving one changes the date of the folder around it: that is no use of the project."""
-        git(self.mkdir("work/whole"), "init")
-        git(os.path.join(self.home, "work/whole"), "commit", "--allow-empty", "-m", "x")
-        both = [self.project("whole/app", "build.gradle", "build"), self.project("whole/app")]
-        remove_item = self.tool.remove_item
+        remove_item, changes = self.tool.remove_item, []
 
         def on_day_40(*args, **kwargs):
             moved = remove_item(*args, **kwargs)
@@ -312,16 +309,48 @@ class LastLookTest(HomeTestCase):
             os.utime(os.path.dirname(args[1]), (time.time() + 40 * 86400,) * 2)
             return moved
 
-        changes = []
-        with patch.object(self.tool, "remove_item", on_day_40):
-            out = self.applied()
-            self.assertEqual(self.there(*both), [], out)
-            for rel in both:
-                self.write(rel + "/m/file")
-            changes.append(self.write("work/whole/app/src.js", 10))
-            out = self.applied()
-        self.assertEqual(len(self.there(*both)), 1, out)
-        self.assertIn("its project ~/work/whole was in use 0 days ago", out)
+        for folder in ("deep/app", "whole"):  # in the checkout, and the checkout itself
+            name = folder.split("/")[0]
+            git(self.mkdir(f"work/{name}"), "init")
+            git(os.path.join(self.home, "work", name), "commit", "--allow-empty", "-m", "x")
+            both = [self.project(folder, "build.gradle", "build"), self.project(folder)]
+            with self.subTest(folder=folder), patch.object(self.tool, "remove_item", on_day_40):
+                out = self.applied()
+                self.assertEqual(self.there(*both), [], out)
+                for rel in both:
+                    self.write(rel + "/m/file")
+                changes.append(self.write(f"work/{folder}/src.js", 10))
+                out = self.applied()
+                self.assertEqual(len(self.there(*both)), 1, out)
+                self.assertIn(f"its project ~/work/{name} was in use 0 days ago", out)
+
+    def test_only_the_approved_thing_goes(self):
+        """Another one that takes its place after the last look stays, whatever the Trash does."""
+        rel, trash = "Library/Caches/example", os.path.join(self.home, ".Trash")
+        into_trash = self.tool._into_trash
+
+        def swap():
+            os.rename(os.path.join(self.home, rel), tempfile.mkdtemp(dir=self.outside))
+            self.write(rel + "/another")
+
+        def fails(*_args):
+            swap()
+            raise OSError
+        for case, meanwhile, move in (("the Trash works", swap, into_trash),
+                                      ("it does not", swap, None),
+                                      ("it fails", lambda: None, fails)):
+            with self.subTest(case=case):
+                self.write(rel + "/file")
+                shutil.rmtree(trash, ignore_errors=True)
+                if move is None:
+                    self.write(".Trash", 0)  # no folder, so nothing can go in
+                with patch.object(self.tool, "_into_trash", move or into_trash):
+                    out = self.applied(meanwhile, "--path", rel)
+                self.assertTrue(os.path.exists(os.path.join(self.home, rel, "another")), out)
+                self.assertIn("it was replaced since the dry run", out)
+                if move is None:
+                    os.unlink(trash)
+                shutil.rmtree(os.path.join(self.home, rel))
 
     def test_another_thing_at_the_place_the_dry_run_showed_stays(self):
         part, output = self.DERIVED + "/one", self.project("app")

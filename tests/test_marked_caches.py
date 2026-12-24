@@ -1,5 +1,6 @@
 """A folder is a cache when the program that filled it says so (CACHEDIR.TAG)."""
 
+import contextlib
 import json
 import os
 import subprocess
@@ -246,6 +247,43 @@ class Marked(HomeTestCase):
                          ["work/store", "code/part/store"], out)
         for project in ("work", "code"):
             self.assertIn(f"a running program uses its project ~/{project}\n", out)
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_an_empty_git_file_is_no_checkout(self):
+        self.repository("work")
+        self.mark("work/inner/store")
+        self.write("work/inner/.git", 0)
+        self.lsof(os.path.join(self.home, "work"))
+        self.rule()
+        self.applied()
+        self.assertEqual(self.there("work/inner/store"), ["work/inner/store"])
+        self.assertIn("a running program uses its project ~/work\n", self.run_tool("clean")[1])
+
+    def test_a_project_that_is_gone_at_the_last_look(self):
+        self.rule()
+        self.shift_clock(40)
+        for asked in ("git_check", "files_in_use"):  # before the running programs, and meanwhile
+            with self.subTest(asked=asked):
+                self.mark("work/store")
+                self.mark(".tool/store")
+                os.unlink(os.path.join(self.home, ".tool/build.gradle"))
+                self.run_tool("scan")
+                self.run_tool("clean")
+                real, last = getattr(self.tool, asked), self.tool.check_again
+
+                def gone(*args):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(os.path.join(self.home, "work/build.gradle"))
+                    return real(*args)
+
+                def check_again(home, scan, row, *args, **how):
+                    with patch.object(self.tool, asked, gone if row["rel"] == "work/store" else real):
+                        return last(home, scan, row, *args, **how)
+                with patch.object(self.tool, "check_again", check_again), patch.object(
+                        self.tool, "LOOK_MAX_AGE", -1):
+                    out = self.run_tool("clean", "--apply")[1]
+                self.assertEqual(self.there("work/store", ".tool/store"), ["work/store"], out)
+                self.assertIn("counts only in a project or a hidden folder", out)
 
     def test_not_in_a_library_with_other_capitals(self):
         for top in ("library", "APPLICATIONS"):

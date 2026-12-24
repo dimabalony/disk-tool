@@ -1034,7 +1034,7 @@ def _marked_place(home, rel):
             return os.path.lexists(os.path.join(home, *rel[:n], name))
         if all(map(here, ("HEAD", "objects", "refs"))):  # a bare repository
             return None
-        if n < len(rel) and here(".git"):
+        if n < len(rel) and here(".git") and _is_repository(os.path.join(home, *rel[:n])) is not False:
             checkout = rel[:n]
         elif n < len(rel) and any(map(here, _MARKER_FILES)):
             project = rel[:n]
@@ -1319,7 +1319,8 @@ def walker_main(base):
                     if kind == "dir" and st.st_dev != dev:
                         kind = "other-disk"
                     msg["self"] = [kind, st.st_blocks * 512,
-                                   st.st_mtime if written else max(st.st_mtime, st.st_ctime),
+                                   _seconds(st.st_mtime_ns if written else
+                                            max(st.st_mtime_ns, st.st_ctime_ns)),
                                    st.st_atime if kind == "file" and stat.S_ISREG(st.st_mode) else 0]
                     if kind != "dir":
                         if freeing and kind == "file":
@@ -1633,7 +1634,8 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
     # Project folders (those holding build output or a .git) and when anything in them
     # last changed: "newest" leaves out .git and the build output, "newest_all" only .git.
     # chains: folder not listed yet -> the project folders it is in.
-    projects, chains = {}, {}
+    # times: the last change of such a folder itself, from the list of the folder around it.
+    projects, chains, times = {}, {}, {}
     # Marked caches and the item around each; those of them that hold a repository or an app.
     marked, unmarked = {}, set()
     stats = {"folders": 0, "bytes": 0, "shown": t0}
@@ -1675,7 +1677,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
 
     def on_listing(rel, owner, msg):
         stats["folders"] += 1
-        chain = chains.pop(rel, ())
+        chain, itself = chains.pop(rel, ()), times.pop(rel, 0.0)
         if "err" in msg:
             if not rel:
                 nothing("your home folder could not be read")
@@ -1751,7 +1753,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
             target.add(crel, size, newest, disk, used)
             stats["bytes"] += disk
             if kind == 1:
-                subs[name] = child_owner
+                subs[name], times[crel] = child_owner, newest
         if "f" in msg:  # plain files summed by the child
             size, newest, _count, disk, used = msg["f"]
             (owner if owner is not None else anchor(rel[0])).add_files(rel, size, newest, disk, used)
@@ -1760,7 +1762,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
             if not in_output:
                 own = max(own, newest)
         if is_project and rel and _project_allowed(rel, owner) and rel not in projects:
-            projects[rel] = {"newest": 0.0, "newest_all": 0.0, "git": bool(msg.get("g")),
+            projects[rel] = {"newest": itself, "newest_all": itself, "git": bool(msg.get("g")),
                              "partial": False}
             chain = chain + (rel,)
         for name, reason in msg.get("x") or ():  # macOS did not let the tool look at these
@@ -5141,11 +5143,11 @@ def worktree_check(home, path, private=()):
                   "git_dir": git_dir}
 
 
-def remove_worktree(home, path, planned=None, private=()):
+def remove_worktree(home, path, approved, planned=None, private=()):
     """`git worktree remove` (never --force), after checking everything again: the
     worktree checks, files an outer repository tracks, and that its commit and upstream
     are still those the dry run saved (planned: {"upstream", "head"}; without them it
-    stays). private: as for worktree_check. Returns (how, why it
+    stays). approved: as for remove_item. private: as for worktree_check. Returns (how, why it
     stays, partly): partly is True when git failed after it may have deleted something."""
     reason = check_path(home, path)
     if reason:
@@ -5156,6 +5158,8 @@ def remove_worktree(home, path, planned=None, private=()):
     elif reason is None and any(info[k] != planned[k] for k in ("upstream", "head")):
         reason = "its commit or upstream changed since the dry run; run the dry run again"
     reason = reason or git_check(home, path, [])
+    if reason is None and not _still(path, approved):
+        reason = SWAPPED
     if reason:
         return None, reason, False
     # a long limit: stopping git while it deletes would leave half a worktree
@@ -5311,6 +5315,9 @@ def chat_git_check(home, path, git_dirs, bare):
     return reason
 
 
+MISPLACED = f"a {CACHE_TAG} counts only in a project or a hidden folder, and not in git's files"
+
+
 def marked_problem(home, rel, m, policy):
     """Why a folder that its own program marked as a cache must stay, or None. Its mark says
     nothing about a repository, an app or anything else in it that has a rule of its own."""
@@ -5319,7 +5326,7 @@ def marked_problem(home, rel, m, policy):
     if m["git"] or m["app"]:
         return "it holds a git repository or an app"
     if _marked_place(home, tuple(rel.split("/"))) is None:
-        return f"a {CACHE_TAG} counts only in a project or a hidden folder, and not in git's files"
+        return MISPLACED
     held = m["holds"] + [p for p in policy.get("paths") or () if p != rel and _inside(p, [rel])]
     return f"it holds {disp(held[0])}, which has a rule of its own" if held else None
 
@@ -5389,10 +5396,15 @@ def last_commit(repo):
 def project_activity(home, rel, time_limit, stall_limit, private, ours=None):
     """When anything in a project folder last changed outside .git and build output,
     read again now by the child walker (the same rule the scan uses): an epoch, or None
-    when the walk could not see all of it. ours: {folder: its time once this clean had moved
-    something out of it}; that is no use of the project."""
+    when the walk could not see all of it. The time of the project folder itself counts too:
+    only that shows that a file in it was deleted. ours: {folder: its time once this clean had
+    moved something out of it}; that is no use of the project."""
     root = tuple(rel.split("/"))
     state = {"newest": 0.0, "ok": True}
+
+    def count(name, newest):
+        if not ours or ours.get(name) != newest:
+            state["newest"] = max(state["newest"], newest)
 
     def on_listing(r, ctx, msg):
         if ctx is None:
@@ -5406,13 +5418,15 @@ def project_activity(home, rel, time_limit, stall_limit, private, ours=None):
             return {}
         if "x" in msg:
             state["ok"] = False
+        if "self" in msg:  # the project folder
+            count(rel, msg["self"][2])
+            state["ok"] = state["ok"] and msg["self"][0] == "dir"
         rows = msg.get("e") or ()
         names, subs = {row[0] for row in rows}, {}
         for name, kind, _size, newest, _link, markers, _disk, _used in rows:
             if not_activity(r + (name,), names, kind, markers):
                 continue  # not walked either
-            if not ours or ours.get("/".join(r + (name,))) != newest:
-                state["newest"] = max(state["newest"], newest)
+            count("/".join(r + (name,)), newest)
             if kind == 1:
                 subs[name] = True
         if "f" in msg:
@@ -5423,7 +5437,7 @@ def project_activity(home, rel, time_limit, stall_limit, private, ours=None):
         state["ok"] = False
 
     cut, _pending = walk(home, {root: True}, on_listing, time_limit, stall_limit,
-                         skip_slow=False, on_no_answer=failed, on_skipped=failed,
+                         describe=True, skip_slow=False, on_no_answer=failed, on_skipped=failed,
                          private={tuple(f.split("/")) for f in private}, prune=True)
     return state["newest"] if state["ok"] and not cut else None
 
@@ -5665,15 +5679,15 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
     def used(row):
         """Whether a running program uses it, or anything in the project it was made for. When
         nobody can say, only what the catalog itself calls a cache goes."""
-        key, project = tuple(row["rel"].split("/")), None
-        if row["id"] == MARKED.id:
+        key, project, marked = tuple(row["rel"].split("/")), "", row["id"] == MARKED.id
+        if marked:
             project = _marked_place(home, key)
         elif row["id"] in _PROJECT_IDS:
             project = project_of(scan, row["rel"]) or os.path.dirname(row["rel"])
-        if project:
-            key = (os.path.basename(home), *project.split("/"))
-        reason = in_use(row["id"], key)
-        if reason == LOOK_FAILED and row["kind"] == "cache" and row["id"] != MARKED.id:
+        reason = in_use(row["id"], (os.path.basename(home), *project.split("/")) if project else key)
+        if marked and None in (project, _marked_place(home, key)):  # the look can take long
+            return MISPLACED
+        if reason == LOOK_FAILED and row["kind"] == "cache" and not marked:
             return None
         return (f"a running program uses its project {disp(project)}" if project and reason == IN_USE
                 else reason)
@@ -6082,22 +6096,33 @@ def thing_identity(path):
                        "changed": st.st_ctime_ns}
 
 
+SWAPPED = "it was replaced since the dry run; run the dry run again"
+
+
 def _same_thing(a, b):
     return all(a[k] == b[k] for k in ("volume", "inode", "born"))
 
 
-def remove_item(home, path, rel, record, trash_only=False):
+def _still(path, approved):
+    """The identity of the thing at `path` now, or None when it is not the approved one."""
+    now = thing_identity(path)
+    return now if now and approved and _same_thing(now, approved) else None
+
+
+def remove_item(home, path, rel, approved, record, trash_only=False):
     """Move to the Trash when possible, otherwise delete (trash_only: leave it). Returns what
-    happened. record gets where it is in the Trash and, when that is certain, its identity
-    there."""
+    happened. approved: the identity of the thing that may go; another one stays. record gets
+    where it is in the Trash and, when that is certain, its identity there."""
     reason = check_path(home, path)
     if reason:
         return None, reason
     if rel.split("/")[0] != ".Trash":
         trash = os.path.join(home, ".Trash")
-        before = thing_identity(path)
         try:
             os.makedirs(trash, mode=0o700, exist_ok=True)
+            before = _still(path, approved)
+            if not before:
+                return None, SWAPPED
             dest = _into_trash(path, trash, os.path.basename(path))
         except OSError:
             pass
@@ -6105,12 +6130,13 @@ def remove_item(home, path, rel, record, trash_only=False):
             record["trash"] = disp(os.path.relpath(dest, home))
             moved = thing_identity(dest)
             # a disk that does not note the move could not show a later one either
-            if before and moved and _same_thing(before, moved) and (
-                    moved["changed"] > before["changed"]):
+            if moved and _same_thing(before, moved) and moved["changed"] > before["changed"]:
                 record["identity"] = moved
             return "moved to the Trash", None
     if trash_only:
         return None, "could not move it to the Trash"
+    if not _still(path, approved):
+        return None, SWAPPED
     try:
         _delete(path)
     except OSError as exc:
@@ -7281,7 +7307,7 @@ def cmd_clean(args, home):
             continue
         known = listed.get(row["rel"])
         if not (row["identity"] and _valid_identity(known) and _same_thing(row["identity"], known)):
-            row["reason"] = "it was replaced since the dry run; run the dry run again"
+            row["reason"] = SWAPPED
             record(row, reason=row["reason"])
             skipped.append(row)
             continue
@@ -7302,9 +7328,9 @@ def cmd_clean(args, home):
         how, reason = None, check_again(home, scan, row, only, in_use=in_use, ours=ours,
                                         time_limit=args.time_limit, stall_limit=args.stall_limit)
         if reason is None and row["id"] == WORKTREE.id:
-            how, reason, part = remove_worktree(home, row["path"], planned, private)
+            how, reason, part = remove_worktree(home, row["path"], row["identity"], planned, private)
         elif reason is None:
-            how, reason = remove_item(home, row["path"], row["rel"], extra,
+            how, reason = remove_item(home, row["path"], row["rel"], row["identity"], extra,
                                       trash_only=row["id"] == CHAT_SCRATCH)
             if "identity" in extra:
                 extra["looked"] = looked

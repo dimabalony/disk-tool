@@ -566,6 +566,9 @@ def _check_record(name, data):
     def number(n):
         return type(n) in (int, float) and math.isfinite(n)
 
+    def timestamp(n):
+        return number(n) and _shows(n)
+
     def names(values):
         return isinstance(values, list) and all(isinstance(v, str) for v in values)
 
@@ -581,7 +584,7 @@ def _check_record(name, data):
                 raise ValueError
 
     if name == "watched.json":
-        fields(data, at=str, at_epoch=number, free=number, paper=bool, catalog=totals, private=names,
+        fields(data, at=str, at_epoch=timestamp, free=number, paper=bool, catalog=totals, private=names,
                anew=names, gaps=list, privacy_blocked=lambda n: n is None or number(n), rows=dict)
         for gap in data["gaps"]:
             if not (isinstance(gap, list) and len(gap) == 3 and isinstance(gap[0], str)
@@ -603,29 +606,50 @@ def _check_record(name, data):
                 elif not names(view):
                     raise ValueError
     elif name in ("latest.json", "previous.json"):
-        fields(data, scanned_at=str, scanned_at_epoch=number, items=list)
+        def breakdown(row):
+            fields(row, optional=True, on_disk=number, biggest_inside=list)
+            for child in row.get("biggest_inside", []):
+                fields(child, name=str, bytes=number)
+                fields(child, optional=True, on_disk=number, private=bool)
+
+        fields(data, scanned_at=str, scanned_at_epoch=timestamp, items=list)
         fields(data, optional=True, home=str, catalog=totals, private=names, complete=bool, timed_out=bool,
-               not_measured=list, not_reached=list, projects=dict, kotlin_pins=list, kotlin_catalogs=list)
+               not_measured=list, not_reached=list, projects=dict, kotlin_pins=list, kotlin_catalogs=list,
+               outside=dict)
         fields(data["disk"], free=number)
         fields(data["disk"], optional=True, total=number, volumes=totals)
         for r in data["items"]:
-            fields(r, rel=str, kind=str, id=str, description=str, bytes=number)
-            fields(r, optional=True, on_disk=number, partial=bool, not_measured=number,
-                   biggest_inside=list, counted_elsewhere=dict)
-            for child in r.get("biggest_inside", []):
-                fields(child, name=str, bytes=number)
+            fields(r, rel=str, kind=str, id=str, description=str, bytes=number,
+                   last_changed_epoch=type(None) if r["kind"] == "private" else number)
+            fields(r, optional=True, partial=bool, not_measured=number, whole_folder_bytes=number,
+                   whole_folder_on_disk=number, counted_elsewhere=dict)
+            breakdown(r)
+            if "counted_elsewhere" in r:
+                fields(r["counted_elsewhere"], bytes=number, by_kind=totals, names=names)
+                fields(r["counted_elsewhere"], optional=True, on_disk=number)
         for r in data.get("not_measured", []):
             fields(r, rel=str, reason=str)
-            fields(r, optional=True, names=names, count=number)
+            fields(r, optional=True, names=names, count=number, id=str)
         for r in data.get("not_reached", []):
             fields(r, rel=str)
-        for key in ("kotlin_pins", "kotlin_catalogs"):
-            for r in data.get(key, []):
-                fields(r, project=str)
+        for r in data.get("projects", {}).values():
+            fields(r, newest=number, newest_all=number, git=bool, partial=bool)
+        for r in data.get("kotlin_pins", []):
+            fields(r, project=str, version=str)
+        for r in data.get("kotlin_catalogs", []):
+            fields(r, project=str, read=bool)
+        outside = data.get("outside", {})
+        fields(outside, optional=True, scanned=bool, locations=list, complete=bool, seconds=number,
+               bytes=number, on_disk=number, other_accounts=names,
+               local_snapshots=lambda n: n is None or number(n))
+        for r in outside.get("locations", []):
+            fields(r, path=str, description=str, bytes=number, partial=bool, not_measured=number)
+            fields(r, optional=True, cut=bool, gap_mark=number)
+            breakdown(r)
     elif name == "first-seen.json":
-        fields(data, optional=True, started_epoch=number)
+        fields(data, optional=True, started_epoch=timestamp)
         for r in data["items"].values():
-            fields(r, first_seen_epoch=number, first_bytes=number)
+            fields(r, first_seen_epoch=timestamp, first_bytes=number)
             fields(r, optional=True, first_on_disk=number, last_seen_epoch=number,
                    full_epoch=number, full_on_disk=number)
             fields(r, optional="full_epoch" not in r, full_bytes=number)
@@ -967,7 +991,9 @@ def _share(folder, name, size, refs, flags=0):
     if refs <= 1 or not size:
         return size, size
     own = 0 if size < 1000000 else _private_size(os.path.join(folder, name))
-    if own is None or own > size:
+    if own is None:
+        return size, 0
+    if own > size:
         return size, size
     return own + (size - own + refs // 2) // refs, own
 
@@ -2390,6 +2416,10 @@ Reading = namedtuple("Reading", "box kind size gaps")
 Change = namedtuple("Change", "box kind delta size word")
 
 
+def _too_long(scan, rel):
+    return len(os.fsencode(os.path.join(scan.get("home", ""), rel))) >= 1024
+
+
 def _readings(scan, paper=False):
     """An empty list means fully read. None means coverage cannot be compared."""
     size = (lambda r: r["bytes"]) if paper else _disk
@@ -2398,10 +2428,8 @@ def _readings(scan, paper=False):
              if _inside(r["rel"], private) in (None, r["rel"])}
     owned = _owned_gaps(_gaps(scan), items)
     areas = [r["rel"] for r in scan.get("not_reached", [])]
-    # A changing error beyond the path limit gives no information about coverage.
     too_long = {r["rel"] for r in scan.get("not_measured", [])
-                if r["reason"] == "error" and
-                len(os.fsencode(os.path.join(scan.get("home", ""), r["rel"]))) >= 1024}
+                if r["reason"] == "error" and _too_long(scan, r["rel"])}
     rows = {}
     for rel, r in items.items():
         gaps = []
@@ -2415,8 +2443,10 @@ def _readings(scan, paper=False):
                 gaps = [r["not_measured"]] if r.get("not_measured") else None
             elif names:
                 gaps = sorted(names - too_long)
-                if names & too_long:
-                    gaps.append("\0")  # one gap beyond the path limit, never a real name
+                if hidden := names & too_long:
+                    # Compare the same missing paths without keeping their names.
+                    key = os.fsencode("\0".join(sorted(hidden)))
+                    gaps.append("\0" + hashlib.sha256(key).hexdigest()[:16])
             else:
                 gaps = None
         rows[rel] = Reading(_box(r), r["kind"], size(r), gaps)
@@ -2439,7 +2469,7 @@ def _new_ledger(scan, rows, paper=False):
     return {"at": scan.get("scanned_at"), "at_epoch": scan.get("scanned_at_epoch"),
             "free": scan["disk"]["free"], "paper": paper, "catalog": _catalog_of(scan),
             "private": _outer_private(scan.get("private", [])), "anew": [],
-            "gaps": [[g, inside, False] for g, inside in _gaps(scan)],
+            "gaps": [[g, inside, False] for g, inside in _gaps(scan) if not _too_long(scan, g)],
             "privacy_blocked": _privacy_blocks(scan), "rows": rows}
 
 
@@ -2618,7 +2648,7 @@ def next_ledger(base, scan):
                       or any(p.startswith(gap[0] + "/") for p in private))
     covered = _not_measured_in(scan)
     after["gaps"] += [g for g in base["gaps"] if not g[2] and covered(g[0])
-                      and g not in after["gaps"]]
+                      and g not in after["gaps"] and not _too_long(scan, g[0])]
     return after, changes
 
 

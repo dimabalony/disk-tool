@@ -68,8 +68,12 @@ class Sizes(HomeTestCase):
             self.assertEqual(self.tool._share(".", "a", 4000, 2), (2000, 0))
             own.assert_not_called()
             self.assertEqual(self.tool._share(".", "a", 1000000, 2), (700000, 400000))
-            own.return_value = None
+            own.return_value = 1000001
             self.assertEqual(self.tool._share(".", "a", 1000000, 2), (1000000, 1000000))
+
+    def test_unknown_private_size_promises_no_space_for_one_copy(self):
+        with patch.object(self.tool, "_private_size", return_value=None):
+            self.assertEqual(self.tool._share(".", "a", 1000000, 2), (1000000, 0))
 
     def test_paper_note_and_first_seen(self):
         old = {"bytes": 3000000000}

@@ -330,6 +330,7 @@ class History(HomeTestCase):
         before = self.work(4 * t.GB, scanned_at=old["at"], scanned_at_epoch=old["at_epoch"],
                            disk={"free": 100 * t.GB}, complete=True)
         del before["items"][0]["on_disk"]
+        before["items"][0]["last_changed_epoch"] = old["at_epoch"]
         t.save_scan(self.home, before)
         base = t.load_ledger(self.home)
         scan = dict(before, catalog=t.CATALOG_MARKS, items=[

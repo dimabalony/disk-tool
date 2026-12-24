@@ -1,4 +1,5 @@
 """What watch can tell, even when two runs saw different parts of the disk."""
+import hashlib
 import json
 import os
 import random
@@ -13,12 +14,12 @@ MB = 1000000
 def item(rel, mb, name="unknown", partial=False):
     kind = name if name in ("private", "unknown") else "cache"
     return dict(rel=rel, bytes=mb * MB, on_disk=mb * MB, id=name, kind=kind,
-                partial=partial, description="")
+                partial=partial, description="", last_changed_epoch=None if kind == "private" else 0)
 
 
 def place(mb, missing=0):
     return dict(path="/private/var", bytes=mb * MB, on_disk=mb * MB,
-                partial=bool(missing), not_measured=missing)
+                partial=bool(missing), not_measured=missing, description="", biggest_inside=[])
 
 
 class Watched(HomeTestCase):
@@ -28,7 +29,7 @@ class Watched(HomeTestCase):
         self.day = 0
 
     def run_day(self, *items, gap=None, cut=None, outside=None, volumes=None, new=False,
-                manual=False, free=100000, error=False):
+                manual=False, free=100000, error=""):
         t = self.tool
         self.day += 1
         epoch = 1767268800 + self.day * 86400
@@ -42,8 +43,8 @@ class Watched(HomeTestCase):
                     not_reached=[dict(rel=cut, status="partly")] if cut else [],
                     disk=dict(total=500000 * MB, free=free * MB, volumes=volumes or {}),
                     outside=dict(scanned=True, locations=[outside] if outside else []))
-        for i in range(error):
-            path = "work/" + "x" * 1024 + f"{self.day}-{i}"
+        for name in error:
+            path = "work/" + "x" * 1024 + name
             scan["not_measured"].append(dict(rel=path, reason="error"))
         with patch.object(t, "scan_home", return_value=scan):
             rc, out = self.run_tool(*(("scan", "--json") if manual else ("watch", "--no-notify")))
@@ -88,13 +89,44 @@ class Watched(HomeTestCase):
 
     def test_visible_growth_with_different_long_paths_and_then_removal(self):
         self.run_day(item("work", 500))
-        self.run_day(item("work", 100, partial=True), error=5)
-        grown = self.run_day(item("work", 300, partial=True), error=3)
-        self.assertEqual(grown["moves"], {"~/work": 200 * MB})
-        self.assertEqual(self.run_day()["moves"], {"~/work": -700 * MB})
+        self.run_day(item("work", 100, partial=True), error="ABCDE")
+        grown = self.run_day(item("work", 300, partial=True), error="FGH")
+        self.assertEqual(grown["moves"], {})
+        self.assertEqual(self.run_day()["moves"], {"~/work": -500 * MB})
+
+    def test_different_long_paths_do_not_invent_growth_or_loss(self):
+        self.run_day(item("work", 500))
+        for size, hidden in ((100, "A"), (300, "B"), (500, "")):
+            entry = self.run_day(item("work", size, partial=bool(hidden)), error=hidden)
+            self.assertEqual(entry["moves"], {})
+
+    def test_same_long_paths_in_any_order_show_growth_and_shrinkage(self):
+        self.run_day(item("work", 500))
+        self.run_day(item("work", 100, partial=True), error="AB")
+        ledger = self.tool.load_ledger(self.home)
+        self.assertNotIn("x" * 1024, json.dumps(ledger))
+        paths = "\0".join("work/" + "x" * 1024 + name for name in "AB")
+        mark = "\0" + hashlib.sha256(paths.encode()).hexdigest()[:16]
+        self.assertEqual(ledger["rows"]["work"]["read"][0][0], [mark])
+        for size, hidden, change in ((300, "BA", 200), (220, "AB", -80)):
+            entry = self.run_day(item("work", size, partial=True), error=hidden)
+            self.assertEqual(entry["moves"], {"~/work": change * MB})
+
+    def test_old_long_path_mark_is_read_but_never_matched(self):
+        t = self.tool
+        self.run_day(item("work", 500))
+        self.run_day(item("work", 100, partial=True), error="A")
+        ledger = t.load_ledger(self.home)
+        ledger["rows"]["work"]["read"] = [[["\0"], 100 * MB]]
+        ledger["gaps"] = [["work/" + "x" * 1024 + "A", False, False]]
+        t._write_json(t.ledger_path(self.home), ledger)
+        entry = self.run_day(item("work", 300, partial=True), error="A")
+        self.assertFalse(entry["baseline"])
+        self.assertEqual(entry["moves"], {})
+        self.assertNotIn("x" * 1024, json.dumps(t.load_ledger(self.home)))
 
     def test_private_add_scrubs_long_paths_and_keeps_the_partial_reading(self):
-        self.run_day(item("work", 100, partial=True), error=1)
+        self.run_day(item("work", 100, partial=True), error="A")
         self.assertEqual(self.run_tool("private", "add", "work")[0], 0)
         ledger = self.tool.load_ledger(self.home)
         self.assertNotIn("x" * 1024, json.dumps(ledger))
@@ -123,6 +155,8 @@ class Watched(HomeTestCase):
                 ("watched", ("gaps", 0), ["work", False]),
                 ("watched", ("private",), [None]),
                 ("watched", ("free",), True),
+                ("watched", ("at_epoch",), 1e30),
+                ("latest", ("scanned_at_epoch",), 1e30),
                 ("latest", ("disk", "free"), False),
                 ("latest", ("items", 0, "on_disk"), None),
                 ("latest", ("not_measured", 0, "reason"), []),
@@ -130,6 +164,8 @@ class Watched(HomeTestCase):
                 ("previous", ("items", 0, "rel"), 7),
                 ("previous", ("items", 0, "bytes"), "100"),
                 ("first-seen", ("items", "work", "first_seen_epoch"), True),
+                ("first-seen", ("started_epoch",), 1e30),
+                ("first-seen", ("items", "work", "first_seen_epoch"), 1e30),
                 ("first-seen", ("items", "work", "last_seen_epoch"), None)):
             with self.subTest(name=name, keys=keys):
                 path = os.path.join(t.state_dir(self.home), name + ".json")
@@ -139,6 +175,55 @@ class Watched(HomeTestCase):
                 row[keys[-1]] = bad
                 with patch.object(json, "load", return_value=data):
                     self.assertIsNone(t._read_json(path))
+
+    def published_scan(self):
+        # Before copy accounting: only bytes, no catalog marks or volume roles.
+        row = dict(rel="work", id="unknown", kind="unknown", description="", bytes=10,
+                   last_changed_epoch=1, biggest_inside=[dict(name="src", bytes=10)],
+                   whole_folder_bytes=12, counted_elsewhere=dict(bytes=2, by_kind={"dev": 2},
+                                                               names=["target"]))
+        place = dict(path="/Library", description="", bytes=5, not_measured=0, partial=False,
+                     biggest_inside=[dict(name="Caches", bytes=5)])
+        return dict(scanned_at=self.tool.iso(2), scanned_at_epoch=2, disk=dict(free=100), items=[row],
+                    projects={"work": dict(newest=1, newest_all=2, git=False, partial=False)},
+                    kotlin_pins=[dict(project="work", version="1.9.0")],
+                    kotlin_catalogs=[dict(project="work", read=True)],
+                    outside=dict(scanned=True, locations=[place], local_snapshots=None),
+                    not_measured=[dict(rel="other", reason="permission")])
+
+    def test_published_scan_still_loads(self):
+        scan = self.published_scan()
+        self.tool.save_scan(self.home, scan)
+        self.assertEqual(self.tool.latest_scan(self.home), scan)
+
+    def test_damaged_nested_scan_fields_are_rejected(self):
+        t = self.tool
+        for path, bad in (
+                ("projects.work", None), ("projects.work.newest", True),
+                ("projects.work.newest_all", []), ("projects.work.git", 1),
+                ("projects.work.partial", "no"), ("kotlin_pins.0", {"project": "work"}),
+                ("kotlin_catalogs.0.read", 1), ("not_measured.0.id", []),
+                ("items.0.last_changed_epoch", "yesterday"), ("items.0.whole_folder_bytes", []),
+                ("items.0.whole_folder_on_disk", True), ("items.0.biggest_inside.0.private", 0),
+                ("items.0.counted_elsewhere.names", [1]), ("items.0.counted_elsewhere.by_kind", {"dev": False}),
+                ("items.0.counted_elsewhere.bytes", None), ("items.0.counted_elsewhere.on_disk", "1"),
+                ("outside", []), ("outside.scanned", 0), ("outside.locations", {}),
+                ("outside.complete", 1), ("outside.seconds", []), ("outside.bytes", None),
+                ("outside.locations.0.path", None), ("outside.locations.0.description", 7),
+                ("outside.locations.0.bytes", False), ("outside.locations.0.partial", 0),
+                ("outside.locations.0.not_measured", "1"), ("outside.locations.0.on_disk", []),
+                ("outside.locations.0.cut", 1), ("outside.locations.0.gap_mark", False),
+                ("outside.locations.0.biggest_inside", {}), ("outside.locations.0.biggest_inside.0.name", 1),
+                ("outside.locations.0.biggest_inside.0.on_disk", True), ("outside.local_snapshots", []),
+                ("outside.other_accounts", [None]), ("outside.on_disk", False)):
+            with self.subTest(path=path):
+                scan = row = self.published_scan()
+                *parents, key = path.split(".")
+                for part in parents:
+                    row = row[int(part) if isinstance(row, list) else part]
+                row[int(key) if isinstance(row, list) else key] = bad
+                with self.assertRaises((KeyError, TypeError, ValueError)):
+                    t._check_record("previous.json", scan)
 
     def test_time_limit_in_caches_does_not_hide_growth_next_to_it(self):
         cache = item("Library/Caches/A", 70, "library-caches")
@@ -345,7 +430,7 @@ class Watched(HomeTestCase):
                         free_now=100000 * MB, items=[dict(path="~/work", delta=900 * MB)]))
                 partial = not edge and rng.choice((True, False))
                 self.run_day(*rows, new=new, gap="work" if mode == "gap" else None,
-                             cut="work" if mode == "cut" else None, error=mode == "error",
+                             cut="work" if mode == "cut" else None, error=[str(day)] if mode == "error" else [],
                              outside=place(outside - 500, 2) if partial else place(outside),
                              volumes={"VM": swap * MB} if edge or rng.randrange(3) else {},
                              free=103000 - work - outside - swap)

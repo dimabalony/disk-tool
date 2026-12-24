@@ -37,6 +37,36 @@ class WatchTest(HomeTestCase):
         with open(os.path.join(self.home, ".local/state/disk-tool/changes.jsonl")) as f:
             return [json.loads(line) for line in f]
 
+    def test_project_marker_can_go_and_come_back_without_moving_bytes(self):
+        marker = self.write("work/app/package.json", 0)
+        self.write("work/app/node_modules/lib", 512 * KB)
+        self.watch()
+        os.unlink(marker)
+        self.watch()
+        self.assertEqual(self.log()[-1]["items"], [])
+        self.write("work/app/package.json", 0)
+        self.write("work/app/node_modules/new", 200 * KB)
+        rc, out = self.watch("--max-item-growth-gb", "0")
+        self.assertEqual(rc, 3, out)
+        row, = self.log()[-1]["items"]
+        self.assertEqual((row["path"], row["delta"]), ("~/work", 200 * KB))
+        self.assertNotIn("node_modules", out + self.notes[-1][1] + self.run_tool("why")[1])
+        shutil.rmtree(os.path.dirname(marker) + "/node_modules")
+        self.watch()
+        self.assertEqual(self.log()[-1]["items"][0]["change"], "gone")
+        self.write("work/app/node_modules/new", 200 * KB)
+        self.watch()
+        self.assertEqual(self.log()[-1]["items"][0]["change"], "new")
+
+    def test_marker_change_with_a_partial_parent_starts_over(self):
+        marker = self.write("work/app/package.json", 0)
+        self.write("work/app/node_modules/lib", 512 * KB)
+        self.watch()
+        os.unlink(marker)
+        os.chmod(self.mkdir("work/closed"), 0)
+        self.watch()
+        self.assertEqual(self.log()[-1]["items"], [])
+
     def test_first_run_records_a_baseline_without_an_alert(self):
         self.write("Downloads/a.dmg", 200 * KB)
         rc, out = self.watch()

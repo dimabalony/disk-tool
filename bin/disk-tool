@@ -2353,19 +2353,31 @@ def _new_baselines(base, scan, rows, seen, unread):
     reset.update(parent for p in private for r in (rows, seen) if (parent := _above(p, r)))
     then, now = base["catalog"], _catalog_of(scan)
     moved = {k for k in then.keys() | now.keys() if then.get(k) != now.get(k)}
-    if not moved:
-        return reset, private, moved
-
-    # A new pattern may match inside a place we cannot see today.
-    reset.update(k for k in rows if rows[k]["kind"] not in ("outside", "volume")
-                 and (seen[k].gaps != [] if k in seen else unread(k)))
-    reset.update(k for k in moved if k.startswith("/"))
+    if moved:
+        # A new pattern may match inside a place we cannot see today.
+        reset.update(k for k in rows if rows[k]["kind"] not in ("outside", "volume")
+                     and (seen[k].gaps != [] if k in seen else unread(k)))
+        reset.update(k for k in moved if k.startswith("/"))
+    common = rows.keys() & seen.keys()
+    covered = _not_measured_in(scan)
     for key in sorted(rows.keys() ^ seen.keys(), key=lambda k: (-seen[k].size if k in seen else 0, k)):
         box = rows[key]["box"] if key in rows else seen[key].box
-        if box.removeprefix("catalog:") not in moved:
-            continue
-        parent = _above(key, seen if key in rows else rows)
+        pattern = box.removeprefix("catalog:") in moved
+        if not pattern:
+            # A project marker may come or go while the build folder stays put.
+            if not box.startswith("catalog:") or key in reset or covered(key) or not scan.get("home"):
+                continue
+            try:
+                info = os.lstat(os.path.join(scan["home"], key))
+            except OSError:
+                continue
+            if not stat.S_ISDIR(info.st_mode) or key in seen and info.st_birthtime > base["at_epoch"]:
+                continue
+        parent = _above(key, seen if key in rows else rows) if pattern else _above(key, common)
         if not parent:
+            if not pattern:
+                reset.add(key)
+                reset.update(p for side in (rows, seen) if (p := _above(key, side)))
             continue
         if (parent in reset or key in reset or
                 any(not rows[p]["whole"] for p in (parent, key) if p in rows) or
@@ -2379,7 +2391,7 @@ def _new_baselines(base, scan, rows, seen, unread):
         else:  # split the old parent without inventing bytes it never had
             old = rows[parent]
             part = seen[key].size
-            if part > old["size"]:
+            if pattern and part > old["size"]:
                 part = max(0, old["size"] - (seen[parent].size if parent in seen else 0))
             old["size"] -= part
             rows[key] = _start(seen[key]._replace(size=part))

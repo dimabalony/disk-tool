@@ -2236,13 +2236,20 @@ def scan_and_save(args, home, progress):
     """Measure and save. Only a manual scan compares with the last saved scan."""
     prev, earlier = latest_scan(home), previous_scan(home)
     by, config, dispatched = run_origin(home)
-    result = scan_home(home, args.time_limit, args.stall_limit, progress=progress,
+    result = scan_home(home, args.time_limit, args.stall_limit, progress=progress, private=args.folders,
                        root=outside_root(args.home is not None or ENV_HOME in os.environ))
     changes = diff_scans(prev, result) if args.cmd == "scan" else None
+    # Keep private add/remove out until the scan, watch line and record are all saved.
+    os.makedirs(state_dir(home), mode=0o700, exist_ok=True)
+    args.lock(state_dir(home))
+    if load_private(home) != args.folders:
+        print(f"{NAME}: private folders changed during the scan. Nothing saved, run it again.",
+              file=sys.stderr)
+        raise SystemExit(1)
     save_scan(home, result)  # previous.json now holds prev; `earlier` is read already
     update_first_seen(home, prev, result, earlier)
     try:
-        save_coverage(home, result, by, config, dispatched)
+        save_coverage(home, result, by, config, dispatched, locked=True)
     except Exception as exc:  # a side record is never worth a finished scan
         print(f"{NAME}: the scan is saved, but not its numbers for `{NAME} schedule check`: "
               f"{exc}", file=sys.stderr)
@@ -2269,6 +2276,7 @@ WATCH_MAX_DROP_GB = 5  # drop since the last watch
 WATCH_MAX_ITEM_GROWTH_GB = 3  # alert when one item grew (or appeared) by more than this
 WATCH_LOG_TOP = 20  # changed items kept per change-log line, biggest first
 WATCH_CAUSES = 5  # causes named in an alert
+NEW_BASELINE = "this version compares from this run on"
 WATCH_LOG_SHOW = 10  # entries `watch --log` prints by default
 ALERT_EXIT = 3
 CHANGE_WORDS = {"new": "new", "grown": "grew", "shrunk": "shrank", "gone": "gone"}
@@ -2745,13 +2753,15 @@ def render_alert(e, log_path, undecided=None):
     out = [f"{NAME} watch: ALERT. {_cap(_free_text(e))}{since}.",
            "Why: " + "; ".join(e["reasons"]) + "."]
     causes = _causes(e)
+    if e.get("note") == NEW_BASELINE:
+        out.append(_cap(NEW_BASELINE) + ".")
     if causes:
         out.append("Biggest causes:" + (" last 7 days" if e.get("week") else ""))
         for r in causes:
             detail = (f"  ({r['kind']}, {r['change']}, now {fmt_bytes(_disk(r))})"
                       if "kind" in r else "")
             out.append(f"  {fmt_bytes(r['delta'], sign=True):>10}  {r['path']}{detail}")
-    elif e.get("baseline"):
+    elif e.get("baseline") and e.get("note") != NEW_BASELINE:
         out.append("First run: the next run shows what changed.")
     elif e.get("week") is not None:
         out.append(f"No recorded net growth of {fmt_bytes(CHANGE_MIN_BYTES)} or more in 7 days.")
@@ -2761,7 +2771,7 @@ def render_alert(e, log_path, undecided=None):
         if (e.get("free_change") or 0) < -CHANGE_MIN_BYTES:
             text += ": the space went outside it (apps, system data, other accounts)"
         out.append(text + ".")
-    elif e.get("note"):
+    elif e.get("note") and not e.get("baseline"):
         out.append(f"Not compared item by item: {e['note']}.")
     out.extend(_watch_notes(e))
     out.append(f"Logged in {log_path}; `{NAME} watch --log` shows the history.")
@@ -2828,7 +2838,7 @@ def render_log(entries, n):
     for e in reversed(shown):
         head = f"{when(e['at_epoch'])}  {_free_text(e)}"
         if e.get("baseline"):
-            head += "  (first run: baseline)"
+            head += f"  ({e.get('note') or 'first run: baseline'})"
         if e.get("alert"):
             head += "  ALERT: " + "; ".join(e.get("reasons", []))
         out.append("")
@@ -3056,11 +3066,14 @@ def cmd_watch(args, home):
     ledger, steps = next_ledger(base, result)
     earlier = unread_since_earlier(home, result) if base is None else None
     entry = watch_entry(base, result, ledger, steps, limits, earlier)
+    if entry.get("baseline") and read_change_log(home):
+        entry["note"] = NEW_BASELINE
     append_change_log(home, entry)
     _write_json(ledger_path(home), ledger)
     if not entry["alert"]:
         if entry["baseline"]:
-            print(f"{NAME} watch: first run, baseline saved; {_free_text(entry)}. No alert.")
+            note = NEW_BASELINE if entry["note"] == NEW_BASELINE else "first run, baseline saved"
+            print(f"{NAME} watch: {note}; {_free_text(entry)}. No alert.")
         else:
             n = entry["items_total"]
             print(f"{NAME} watch: {_free_text(entry)} since {when(entry['since_epoch'])}; "
@@ -7348,7 +7361,7 @@ def _access_proven(home):
         return False
 
 
-def save_coverage(home, result, by, config, dispatched=None):
+def save_coverage(home, result, by, config, dispatched=None, locked=False):
     """Keep, per way of running, how much the last scan could not open. Counts and the
     fixed GUARDED names only, so nothing inside a private folder can be in here. One file
     per way and a temporary name of its own: scans at the same time lose nothing, and a
@@ -7369,7 +7382,8 @@ def save_coverage(home, result, by, config, dispatched=None):
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     lock = os.open(os.path.dirname(path), os.O_RDONLY)
     try:
-        _lock_state(lock)
+        if not locked:
+            _lock_state(lock)
         saved = load_coverage(home, by)
         if saved and saved["at_epoch"] > record["at_epoch"]:
             return
@@ -7821,6 +7835,9 @@ def main(argv=None):
                 lock(home)
             if private or clean and os.path.isdir(state_dir(home)):
                 lock(state_dir(home))
+            if args.cmd == "scan" or args.cmd == "watch" and args.log is None:
+                args.folders = load_private(home)
+                args.lock = lock
             return handler(args, home)
     except PolicyError as exc:
         print(f"{NAME}: {exc}", file=sys.stderr)

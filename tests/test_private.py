@@ -174,6 +174,24 @@ class PrivateTest(HomeTestCase):
         self.assertEqual(sorted(p.name for p in state.iterdir()), ["dir.tmp", "link.tmp"])
         self.assertTrue(other.is_file())
 
+    def test_privacy_change_during_a_walk_saves_nothing(self):
+        self.build()
+        original = self.tool.scan_home
+        state = Path(self.tool.state_dir(self.home))
+
+        def change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.private_add("Developer/Acme")
+            return result
+
+        for cmd in (("watch", "--no-notify"), ("scan", "--json")):
+            with patch.object(self.tool, "scan_home", change):
+                rc, out = self.run_tool(*cmd)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("run it again", out)
+            self.assertEqual(list(state.iterdir()), [])
+            self.run_tool("private", "remove", "Developer/Acme")
+
     def test_writing_json_reaps_only_its_own_abandoned_files(self):
         state = Path(self.mkdir(".local/state/disk-tool"))
         path = state / "latest.json"

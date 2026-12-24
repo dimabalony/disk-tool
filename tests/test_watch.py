@@ -96,6 +96,17 @@ class WatchTest(HomeTestCase):
         self.assertEqual(len(self.notes), 1)
         self.assertTrue(self.log()[0]["baseline"])
 
+    def test_new_baseline_after_a_manual_scan_is_not_the_first_watch(self):
+        self.watch()
+        for minimum in ("0", "200"):
+            self.run_tool("scan", "--json")
+            os.unlink(self.tool.ledger_path(self.home))
+            rc, out = self.watch("--min-free-gb", minimum)
+            self.assertIn(rc, (0, 3), out)
+            for text in (out, self.watch("--log", "1")[1]):
+                self.assertNotIn("first run", text.lower())
+                self.assertIn("this version compares from this run on", text.lower())
+
     def test_damaged_records_are_reported_once_and_replaced(self):
         self.write("Downloads/a")
         self.watch()

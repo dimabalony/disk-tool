@@ -106,6 +106,8 @@ Only after a yes to that one suggestion run the command it prints; then show the
 (`disk-tool clean`). A yes to one suggestion is not a yes to the next. If the user does not want
 it, `disk-tool policy set <id> keep` ends it; if they only want to wait, change nothing.
 Never switch on a rule because a watch line or the list names it.
+“Known, without a rule” is no suggestion: say what it knows and why it waits, and offer no
+rule for it.
 If it ends with “Rules that look too short”, say which things keep coming back and offer the
 longer wait it prints, again only with a yes.
 

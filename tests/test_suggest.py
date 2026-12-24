@@ -60,6 +60,10 @@ class Days(HomeTestCase):
         lines = self.things(20, 8)
         lines[2:2] = [line(10, *((f"a{n}/build", "gone", 0) for n in range(20))), line(41)]
         self.assertEqual(self.propose(*lines), (7, True))
+        # until 30 days are over nobody knows
+        gone = lines[:2] + [line(8, *((f"a{n}/build", "gone", 0) for n in range(20)))]
+        for day, proposed in ((9, (30, False)), (38, (30, False)), (39, (7, True))):
+            self.assertEqual(self.propose(*gone, line(day)), proposed, day)
         # another one at its place within 30 days: it was needed
         for day, days in ((20, 30), (45, 7)):
             back = line(day, *((f"a{n}/build", "new", day) for n in range(2)))
@@ -277,6 +281,116 @@ class Suggest(Projects):
             self.assertIn("Frees at least 6.0 MB today and at least 6.0 MB", self.run_tool("suggest")[1])
         rc, out = self.run_tool("suggest", "--time-limit", "0")
         self.assertIn("Not enough time to measure: gradle-build", out)
+
+
+    def record(self, *rows, days):
+        """A record of so many days that ends now, with what `rows` say of (day, what, touched)."""
+        start = self.tool._now() - days * DAY
+        for day, things in rows + ((days, ()),):
+            self.tool._append_line(self.tool.history_path(self.home), dict(
+                line(day, *things), at_epoch=start + day * DAY, items=[
+                    dict(r, last_changed=start + r["last_changed"] - START)
+                    for r in line(day, *things)["items"]], **({"all": True} if not day else {})))
+
+    def test_what_it_knows_is_told_on_the_first_day(self):
+        self.project("a")
+        self.project("b")
+        self.project("small", 10)
+        s, = self.suggest()["without_a_rule"]
+        self.assertEqual((s["id"], s["things"], s["older_than_days"], s["days_from_record"]),
+                         ("gradle-build", 3, 30, False))
+        out = self.run_tool("suggest")[1]
+        self.assertIn(
+            "within 7 days.\nKnown, without a rule:\n"
+            "  Gradle build output: 3 folders, 6.0 MB. After 30 quiet days: 0 B within 7 days.\n"
+            "30 quiet days is a default: the record (0 days) is too short to say that fewer are "
+            "enough. From 7 days on it can.\n", out)
+        self.shift_clock(25)  # ripe in 5 days, when nobody works in b
+        self.project("b")
+        self.read_on("work/b/build/out", 24)
+        self.run_tool("scan")
+        self.assertIn("After 30 quiet days: 3.0 MB within 7 days.", self.run_tool("suggest")[1])
+        for rule in (["keep"], ["clean", "--older-than-days", "90"]):
+            self.run_tool("policy", "set", "gradle-build", *rule)
+            self.assertEqual(self.suggest(scan=False)["without_a_rule"], [])
+            self.assertNotIn("without a rule", self.run_tool("suggest")[1])
+
+    def test_a_suggestion_is_not_told_twice(self):
+        self.project("a", 6 * MB)
+        self.write("work/web/package.json", 10)
+        self.write("work/web/node_modules/m/file", 7 * MB)
+        self.store(size=9 * MB)
+        self.shift_clock(40)
+        self.read_on(CACHE + "/blob", 39)
+        self.lsof(os.path.join(self.home, "work/web"))
+        found = self.suggest()
+        self.assertEqual([s["id"] for s in found["suggestions"]], ["gradle-build"])
+        self.assertEqual([(s["id"], s["at_most"]) for s in found["without_a_rule"]],
+                         [("marked-cache", False), ("node-modules", True)])
+        out = self.run_tool("suggest")[1]
+        # the scan does not know what runs, and a closer look found less than it says
+        self.assertIn("After 30 quiet days: at most 7.0 MB within 7 days.", out)
+        self.assertLess(out.index("ends a suggestion"), out.index("Known, without a rule"))
+
+    def test_at_most_five_and_nothing_that_must_be_named(self):
+        t = self.tool
+        for e in t.CATALOG:
+            if "*" not in e.pattern and not e.units:
+                self.write(e.pattern + "/some/blob", 6 * MB)
+        self.write("notes/big", 9 * MB)
+        self.write("Library/Caches/hidden/blob", 9 * MB)
+        self.run_tool("private", "add", "Library/Caches/hidden")
+        t._write_json(t.policy_path(self.home), dict(t.default_policy(), kinds={}, items={}))
+        known = self.suggest()["without_a_rule"]
+        self.assertEqual(len(known), 5)
+        sizes = [s["size"] for s in known]
+        self.assertEqual(sizes, sorted(sizes, reverse=True))
+        t.SUGGEST_KNOWN = 999
+        known = {s["id"]: s for s in self.suggest(scan=False)["without_a_rule"]}
+        self.assertIn("npm-cache", known)
+        self.assertNotIn("library-caches", known)
+        for entry in map(t.ENTRIES.get, known):
+            self.assertTrue(entry.kind == "cache" or entry.id in t._PROJECT_IDS, entry.id)
+            self.assertFalse(entry.protected or entry.opt_in and entry is not t.MARKED, entry.id)
+
+    def test_on_paper_only_when_that_is_much_more(self):
+        self.project("a", 6 * MB)
+        self.run_tool("scan")
+        self.assertNotIn("on paper", self.run_tool("suggest")[1])
+        self.write("work/b/build.gradle", 10)
+        os.makedirs(os.path.join(self.home, "work/b/build"))
+        subprocess.run(["/bin/cp", "-c", os.path.join(self.home, "work/a/build/out"),
+                        os.path.join(self.home, "work/b/build/out")], check=True)
+        self.run_tool("scan")
+        self.assertIn("2 folders, 6.0 MB (12.0 MB on paper). After", self.run_tool("suggest")[1])
+
+    def test_what_the_record_says_about_the_days(self):
+        self.project("a0", 6 * MB)
+        self.run_tool("scan")
+        names = [f"work/a{n}/build" for n in range(20)]
+        first = (0, [(n, "first", 0) for n in names])
+        for used, days, texts in (
+                (31, 32, ["6.0 MB: used again even after 30 quiet days, so no rule is suggested."]),
+                (9, 10, ["quiet days is a default: the record (10 days) does not say yet that fewer"]),
+                (8, 23, ["After 14 quiet days: 0 B within 7 days."])):
+            with self.subTest(used=used):
+                shutil.rmtree(os.path.dirname(self.tool.history_path(self.home)))
+                self.run_tool("scan")
+                self.record(first, (used, [(n, "used", used) for n in names[:2]]), days=days)
+                out = self.run_tool("suggest")[1]
+                for text in texts:
+                    self.assertIn(text, out)
+                self.assertEqual("is a default" in out, used == 9, out)
+
+    def test_the_time_limit_holds_for_the_questions_too(self):
+        for name in "abc":
+            self.project(name, 6 * MB)
+        self.shift_clock(40)
+        self.run_tool("scan")
+        self.out_of_time_after("git_check")
+        with patch.object(self.tool, "project_idle", wraps=self.tool.project_idle) as asked:
+            self.assertTrue(self.found(scan=False)["gradle-build"]["at_least"])
+        self.assertEqual(asked.call_count, 1)
 
 
 class Watched(Projects):

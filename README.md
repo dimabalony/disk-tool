@@ -69,8 +69,8 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      the tool cannot see all files that programs use, only caches it knows by their place
      still go; the rest stays, and it says so.
    - `--apply` asks everything again for each thing right before it moves it: its size and dates,
-     that it is the very folder the dry run listed, the git checks, the running programs, your
-     policy.
+     that it is the very folder the dry run listed, the git checks, the running programs (that
+     look is at most five seconds old), your policy.
    - Some caches are cleaned part by part: Xcode DerivedData (per project), `~/.konan`
      (per Kotlin/Native version and dependency), JetBrains caches (per IDE version),
      Swift Package Manager (per package) and Gradle versions. Each part goes when nothing
@@ -307,10 +307,19 @@ at most 1 in 20 things was used again, counted over at least 20 things and a rec
 long as those days. With less it proposes 30 and says that this is a default. When more are
 used again even after 30 days, it suggests nothing. What no run saw never counts as quiet.
 
-It never writes the policy: the last line is the command that does. `disk-tool policy set
-gradle-build keep` ends a suggestion. Your own files, private and unknown folders, and rules
-that must be named (worktrees, Docker, chat folders, the Trash) are never suggested, except the
-one for marked caches. `watch` names a suggestion once, and again when it would free twice as much.
+After that it names what it knows but cannot suggest yet, at most five kinds of 500 MB or more
+without a rule. These numbers come from the last scan alone:
+
+```text
+Known, without a rule:
+  Gradle build output: 24 folders, 2.1 GB. After 30 quiet days: 12.0 MB within 7 days.
+```
+
+It never writes the policy: the last line of a suggestion is the command that does.
+`disk-tool policy set gradle-build keep` ends a suggestion. Your own files, private and unknown
+folders, and rules that must be named (worktrees, Docker, chat folders, the Trash) are never
+suggested, except the one for marked caches. `watch` names a suggestion once, and again when it
+would free twice as much.
 
 At the end it lists rules that look too short: of at least 10 things that very rule removed in the
 last 60 days, more than 1 in 5 came back within 30 days. What you picked with `--path` counts for

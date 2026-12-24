@@ -183,6 +183,8 @@ class LastUse(HomeTestCase):
             self.assertNotIn("always when a program", text)
             self.assertRegex(text, r"script (started by another program|that another program runs)")
             self.assertIn("waiting days are there for that", text)
+            self.assertNotIn("None of this changes when", text)
+            self.assertIn("the tool asks macOS not to move the read dates", text)
 
     def test_what_others_read_counts_whatever_its_name(self):
         self.shift_clock(40)

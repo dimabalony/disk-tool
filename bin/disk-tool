@@ -4166,7 +4166,7 @@ def _cleaned_since(home, lines, now):
             continue
         for r in (r for e in events[1:] for r in e["items"]):
             path = r["name"]
-            if (r["kind"] == "path" and r.get("removed") and path.startswith("~/")
+            if (r["kind"] in ("path", "worktree") and r.get("removed") and path.startswith("~/")
                     and (path, at) not in known and 0 <= now - at <= HISTORY_DAYS * 86400
                     and _inside(path[2:], private) is None):
                 cleaned.append({"path": path, "id": r.get("id") or _rule_id(path[2:]),
@@ -4353,6 +4353,7 @@ SUGGEST_DAYS = (7, 14, 30)
 SUGGEST_THINGS = 20  # so many must have been quiet for the days before that says anything
 SUGGEST_USED_AGAIN = 20  # and at most one in so many of them was used again
 SUGGEST_TIME_LIMIT = 60
+SUGGEST_KNOWN = 5  # so many kinds without a rule are named besides
 SHORT_THINGS, SHORT_DAYS, SHORT_BACK = 10, 60, 5  # see too_short
 
 
@@ -4396,7 +4397,10 @@ def _quiet_periods(lines):
             if not unread(path):
                 t["seen"] = at  # there, or its empty place
     for t in things.values():
-        t["periods"].append((t["seen"] - t["touched"] if t["gone"] is None else t["quiet"], False))
+        if t["gone"] is None:
+            t["periods"].append((t["seen"] - t["touched"], False))
+        elif t["seen"] - t["gone"] > CAME_BACK_DAYS * 86400:  # before that nobody knows
+            t["periods"].append((t["quiet"], False))
     return {path: (t["id"], t["periods"]) for path, t in things.items()}
 
 
@@ -4437,24 +4441,84 @@ def _how_known(entry):
         "with " + " or ".join(f"`{n}`" for n in project.contains) + " in it")
 
 
+def undecided_kinds(home, scan, policy, length, stats):
+    """The kinds a rule can be suggested for, by the scan alone: (entry, its things that wait for
+    a decision, days, whether the record says so, those of them that are quiet long enough
+    within SUGGEST_WITHIN days). length, stats: see quiet_record."""
+    soon, private = _now() + SUGGEST_WITHIN * 86400, load_private(home)
+    for entry in ENTRIES.values():
+        if (entry.kind != "cache" and entry.id not in _PROJECT_IDS or entry.protected
+                or entry.opt_in and entry is not MARKED):
+            continue
+        rows = [r for r in scan["items"] if r["id"] == entry.id and _inside(r["rel"], private) is None
+                and rule_for(policy, entry, r["rel"])["action"] == "ask"]
+        days, told = propose_days(length, stats.get(entry.id, {}))
+        yield entry, rows, days, told, [r for r in rows if days and (entry.units or days_since(
+            _quiet_since(entry, r["last_changed_epoch"], r.get("last_used_epoch")), soon) >= days)]
+
+
+def _title(entry):
+    """The first sentence of its description, and the rest."""
+    title, _, rest = entry.description.partition(". ")
+    return title.rstrip("."), rest
+
+
+def _scan_record(scan, lines):
+    return quiet_record(lines, {disp(r["rel"]): r["id"] for r in scan["items"]})
+
+
+def without_a_rule(home, scan, policy, lines, found):
+    """The biggest kinds that wait for a decision and have no suggestion in `found`, with what
+    the scan says; it does not know about git, projects in use and running programs."""
+    out, suggested = [], {s["id"] for s in found}
+    length, stats = _scan_record(scan, lines)
+    for entry, rows, days, told, ripe in undecided_kinds(home, scan, policy, length, stats):
+        size, quiet = sum(map(_disk, rows)), sum(map(_disk, ripe))
+        if size >= SUGGEST_MIN_BYTES and entry.id not in suggested:
+            out.append({
+                "id": entry.id, "title": _title(entry)[0], "things": len(rows), "size": size,
+                "on_paper": sum(r["bytes"] for r in rows), "older_than_days": days,
+                "days_from_record": told, "record_days": length, "quiet_then": quiet,
+                # so much would be a suggestion: a closer look found less, or had no time
+                "at_most": quiet >= SUGGEST_MIN_BYTES, "within_days": SUGGEST_WITHIN})
+    return sorted(out, key=lambda s: -s["size"])[:SUGGEST_KNOWN]
+
+
+def _known_lines(known):
+    """without_a_rule in words."""
+    out = ["Known, without a rule:"] if known else []
+    for s in known:
+        paper = (f" ({fmt_bytes(s['on_paper'])} on paper)"
+                 if abs(s["on_paper"] - s["size"]) * 10 > s["size"] else "")
+        what = f"  {s['title']}: {_folders(s['things'])}, {fmt_bytes(s['size'])}{paper}"
+        out.append(f"{what}: used again even after {SUGGEST_DAYS[-1]} quiet days, so no rule is "
+                   "suggested." if s["older_than_days"] is None else
+                   f"{what}. After {s['older_than_days']} quiet days: "
+                   f"{'at most ' if s['at_most'] else ''}{fmt_bytes(s['quiet_then'])} within "
+                   f"{s['within_days']} days.")
+    default = next((s for s in known if not s["days_from_record"]), None)
+    if default:
+        length, first = default["record_days"], SUGGEST_DAYS[0]
+        out.append(f"{default['older_than_days']} quiet days is a default: the record "
+                   f"({_days_text(length)}) " + (
+                       "is too short to say that fewer are enough. "
+                       f"From {first} days on it can." if length < first else
+                       "does not say yet that fewer are enough."))
+    return out
+
+
+def _folders(count):
+    return f"{count:,} folder{'s' if count != 1 else ''}"
+
+
 def suggestions(home, scan, policy, lines, time_limit, stall_limit, named=None):
     """(rules worth switching on, ids there was no time to measure), biggest first. named: what
     each id would have freed when it was last named; it counts again once that has doubled."""
     named, end = named or {}, time.monotonic() + time_limit
     now, week = _now(), SUGGEST_WITHIN * 86400
-    length, stats = quiet_record(lines, {disp(r["rel"]): r["id"] for r in scan["items"]})
+    length, stats = _scan_record(scan, lines)
     found, unmeasured, todo, in_use = [], [], [], in_use_check()
-    for entry in ENTRIES.values():
-        if (entry.kind != "cache" and entry.id not in _PROJECT_IDS or entry.protected
-                or entry.opt_in and entry is not MARKED):
-            continue
-        rows = [r for r in scan["items"] if r["id"] == entry.id
-                and rule_for(policy, entry, r["rel"])["action"] == "ask"]
-        days, told = propose_days(length, stats.get(entry.id, {}))
-        if days is None:
-            continue
-        ripe = [r for r in rows if entry.units or days_since(
-            _quiet_since(entry, r["last_changed_epoch"], r.get("last_used_epoch")), now + week) >= days]
+    for entry, rows, days, told, ripe in undecided_kinds(home, scan, policy, length, stats):
         need = max(SUGGEST_MIN_BYTES, 2 * named.get(entry.id, 0))
         size = sum(map(_disk, ripe))
         if size >= need:  # else it cannot free that much, whatever a closer look says
@@ -4481,10 +4545,10 @@ def suggestions(home, scan, policy, lines, time_limit, stall_limit, named=None):
             if cut:
                 unmeasured.append(entry.id)
             continue
-        title, _, rest = entry.description.partition(". ")
+        title, rest = _title(entry)
         things, again = stats.get(entry.id, {}).get(days, (0, 0))
         found.append({
-            "id": entry.id, "title": title.rstrip("."), "things": len(rows),
+            "id": entry.id, "title": title, "things": len(rows),
             "how_it_knows": _how_known(entry), "after_that": rest or RETURNS[entry.returns] + ".",
             "older_than_days": days, "days_from_record": told, "record_days": length,
             "quiet_things": things, "used_again": again,
@@ -4532,9 +4596,10 @@ def cmd_suggest(args, home):
     policy = load_policy(home, required=False) or default_policy()
     lines = read_history(home)
     found, unmeasured = suggestions(home, scan, policy, lines, args.time_limit, args.stall_limit)
-    short = too_short(policy, lines)
+    known, short = without_a_rule(home, scan, policy, lines, found), too_short(policy, lines)
     if args.json:
         print(json.dumps({"scanned_at": scan["scanned_at"], "suggestions": found,
+                          "without_a_rule": known,
                           "not_enough_time_for": unmeasured, "rules_that_look_too_short": short},
                          indent=2, ensure_ascii=False))
         return 0
@@ -4543,7 +4608,7 @@ def cmd_suggest(args, home):
               f"decided yet would free {fmt_bytes(SUGGEST_MIN_BYTES)} within {SUGGEST_WITHIN} days.")
     for n, s in enumerate(found, 1):
         days, more = s["older_than_days"], "at least " if s["at_least"] else ""
-        print(f"{n}. {s['title']}, {s['things']:,} folder{'s' if s['things'] != 1 else ''}")
+        print(f"{n}. {s['title']}, {_folders(s['things'])}")
         print(f"   How it knows: {s['how_it_knows']}. {s['after_that']}")
         print(f"   Frees {more if s['frees_today'] else ''}{fmt_bytes(s['frees_today'])} today and "
               f"{more}{fmt_bytes(s['frees'])} within {s['within_days']} days if nobody uses them "
@@ -4562,6 +4627,7 @@ def cmd_suggest(args, home):
               "suggestion.")
     if unmeasured:
         print(f"Not enough time to measure: {', '.join(unmeasured)}.")
+    print("".join(text + "\n" for text in _known_lines(known)), end="")
     if short:
         print("Rules that look too short:")
     for r in short:
@@ -5551,6 +5617,10 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
     now, end = now or _now(), time.monotonic() + time_limit
     in_use = in_use or in_use_check()
 
+    def late():
+        """Whether there is no time left to ask git, its project and the running programs."""
+        return time.monotonic() >= end
+
     def limit():
         return max(0.0, end - time.monotonic()) if ids else time_limit
 
@@ -5717,7 +5787,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
             else:
                 unit_rows[row["rel"]] = _unit_rows(home, row, r, m["units"], only, now,
                                                    blocking, recent, pinned, used, policy,
-                                                   lambda rel: scan_gap(scan, rel))
+                                                   late, lambda rel: scan_gap(scan, rel))
                 reason = "a container: its parts are judged one by one"
         elif reason is None:
             row["bytes"], row["on_disk"] = m["bytes"], m["on_disk"]
@@ -5730,6 +5800,10 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                 reason = "another disk is mounted inside it"
             elif problem:
                 reason = problem
+            elif row["id"] != WORKTREE.id and not only and row["days_quiet"] < r["older_than_days"]:
+                reason = _recent_text(m["newest"], quiet, now)
+            elif late():
+                reason = OUT_OF_TIME
             elif row["id"] == WORKTREE.id:
                 reason, info = worktree_check(home, row["path"], private)
                 if reason is None:
@@ -5744,8 +5818,6 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                         reason = "it holds another git project"
                     else:
                         reason = git_check(home, row["path"], [])
-            elif not only and row["days_quiet"] < r["older_than_days"]:
-                reason = _recent_text(m["newest"], quiet, now)
             elif not only and row["id"] in _PROJECT_IDS:
                 idle, where = project_idle(home, scan, row["rel"], now, commits,
                                            activity if fresh else None)
@@ -5757,7 +5829,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                 else:
                     row["project"], row["project_idle_days"] = where, idle
             if reason is None and row["id"] != WORKTREE.id:
-                reason = git_check(home, row["path"], m["git"])
+                reason = OUT_OF_TIME if late() else git_check(home, row["path"], m["git"])
             reason = reason or used(row)
         row["reason"] = reason
     if unit_rows:
@@ -5962,7 +6034,7 @@ def in_use_check():
 
 
 def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, used, policy,
-               gap=lambda rel: None):
+               late, gap=lambda rel: None):
     """One row per unit of a container. Units that changed recently are only counted.
     A unit's own path rule, when the policy has one, beats the container's."""
     out = []
@@ -5997,6 +6069,8 @@ def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, used
                 _add_recent(recent, unit, m["newest"], quiet, r.get(
                     "older_than_days", rule["older_than_days"]), now)
                 continue
+            elif late():
+                reason = OUT_OF_TIME
             else:
                 reason = row["id"] == "konan" and pinned()(row["id"], key) or blocking(rel) or (
                     chat_git_check(home, unit["path"], m["git"], m["bare"])
@@ -8735,8 +8809,8 @@ What it does
            of backups; that is only a hint.
   suggest  Which caches and project folders without a rule are worth one: what a rule
            would free today and within {within} days, and after how many quiet days they were
-           rarely used again. It only prints the command. It also names rules whose
-           things keep coming back.
+           rarely used again. It only prints the command. It also names what it knows but
+           cannot suggest yet, and rules whose things keep coming back.
   history  One thing, or one kind of thing, over time: `{name} history ~/app/build` or
            `{name} history gradle-build --since 30d`. Every watch adds what is new, gone,
            changed or used to history.jsonl; {history_days} days are kept.
@@ -8844,7 +8918,9 @@ What it never does
     first {tag_length} bytes of a file named CACHEDIR.TAG (does it mark a cache?), a
     .git file (a git worktree or submodule has one, a pointer), the gitdir file a
     worktree's repository keeps for it, and what git itself reads when `clean` or
-    `suggest` checks a git project. None of this changes when a file was last read.
+    `suggest` checks a git project. None of that counts as a use of the file: the
+    tool asks macOS not to move the read dates. git moves a few all the same; the tool
+    notes which, and does not count them.
   - It never uses the network and sends nothing anywhere. (With docker-volumes on,
     the docker command talks to the Docker it is set up for, normally this Mac's.)
   - It never removes your own files (user) or anything it does not recognise (unknown).

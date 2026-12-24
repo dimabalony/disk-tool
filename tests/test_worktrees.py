@@ -63,6 +63,26 @@ class WorktreeTest(HomeTestCase):
         self.assertIn("it was replaced since the dry run", self.run_tool("clean", "--apply")[1])
         self.assertTrue(os.path.isdir(path))
 
+    def test_out_of_time_before_git_is_asked(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        self.worktree("one")
+        self.worktree("two")
+        calls = self.out_of_time_after("worktree_check")
+        remove, left = self.plan()
+        self.assertEqual((len(calls), len(remove)), (1, 1))
+        self.assertEqual(set(left.values()), {self.tool.OUT_OF_TIME})
+
+    def test_the_record_names_what_a_clean_removed(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        self.worktree("one")
+        self.plan()
+        self.assertIn("git worktree remove", self.run_tool("clean", "--apply")[1])
+        self.run_tool("watch", "--no-notify", "--min-free-gb", "0", "--max-drop-gb", "9999")
+        cleaned, = self.tool.read_history(self.home)[-1]["cleaned"]
+        self.assertEqual((cleaned["path"], cleaned["id"], cleaned["rule"]["name"]),
+                         ("~/Developer/one", "git-worktree", "git-worktree"))
+        self.assertIn("cleaned by this tool", self.run_tool("history", "~/Developer/one")[1])
+
     def test_another_worktree_after_the_last_look_stays(self):
         self.run_tool("policy", "set", "git-worktree", "clean")
         path, check_again = self.worktree("one"), self.tool.check_again

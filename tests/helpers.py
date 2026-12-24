@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import tempfile
 import time
+import types
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(ROOT, "bin", "disk-tool")
@@ -117,6 +119,22 @@ class HomeTestCase(unittest.TestCase):
             f.write("cat <<'EOF'\n" + "\n".join(lines) + f"\nEOF\nexit {code}\n")
         os.chmod(path, 0o755)
         self.tool.LSOF = path
+
+    def out_of_time_after(self, name):
+        """From the first call of the tool's function `name` on, every time limit is over.
+        Returns a list that gets one entry per call."""
+        real, calls, clock = getattr(self.tool, name), [], types.SimpleNamespace(**vars(time))
+        clock.monotonic = lambda: time.monotonic() + (10 ** 6 if calls else 0)
+
+        def called(*args, **kwargs):
+            calls.append(args)
+            return real(*args, **kwargs)
+
+        for attr, value in (("time", clock), (name, called)):
+            patcher = patch.object(self.tool, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return calls
 
     def waits(self):
         """A list that gets, for each folder that does not answer, how long the scan waited

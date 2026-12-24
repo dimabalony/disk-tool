@@ -421,6 +421,25 @@ class LastLookTest(HomeTestCase):
         with patch.object(self.tool.subprocess, "run", side_effect=slow):
             self.assertEqual(self.tool.files_in_use(), (["/some/where"], False))
 
+    def late(self, asked):
+        """(What a dry run would remove, what it had no time for) when `asked` takes too long."""
+        for name in ("one", "two"):
+            self.write(f"{self.DERIVED}/{name}/file")
+        self.project("web")
+        self.project("app")
+        self.run_tool("scan")
+        calls = self.out_of_time_after(asked)
+        rows = json.loads(self.run_tool("clean", "--json")[1])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual({r["reason"] for r in rows["left_alone"]}, {self.tool.OUT_OF_TIME})
+        return len(rows["remove"]), len(rows["left_alone"])
+
+    def test_out_of_time_before_git_is_asked_about_a_thing(self):
+        self.assertEqual(self.late("git_check"), (1, 4))
+
+    def test_out_of_time_before_its_project_is_asked(self):
+        self.assertEqual(self.late("project_idle"), (3, 2))
+
     def test_the_normal_way_still_works(self):
         idle = ["Library/Caches/example", self.DERIVED + "/one", self.project("web"),
                 self.project("app", "build.gradle", "build"), "work/app/store", ".tool/store"]

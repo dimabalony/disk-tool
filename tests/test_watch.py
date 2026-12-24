@@ -5,6 +5,8 @@ import os
 import shutil
 import stat
 import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 from helpers import HomeTestCase
 
@@ -93,6 +95,50 @@ class WatchTest(HomeTestCase):
         self.assertIn("free space 10.0 GB is below 40.0 GB", out)
         self.assertEqual(len(self.notes), 1)
         self.assertTrue(self.log()[0]["baseline"])
+
+    def test_damaged_records_are_reported_once_and_replaced(self):
+        self.write("Downloads/a")
+        self.watch()
+        self.watch()
+        state = Path(self.tool.state_dir(self.home))
+        for name, bad in (("watched", "garbage"), ("watched", ""), ("watched", "{}"),
+                          ("latest", "garbage"), ("previous", "[]"), ("first-seen", "null")):
+            path = state / (name + ".json")
+            path.write_text(bad)
+            rc, out = self.watch()
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out.count(path.name), 1, out)
+            self.assertIsInstance(json.loads(path.read_text()), dict)
+        for name, key in (("latest", "disk"), ("previous", "items"),
+                          ("first-seen", "items"), ("watched", "rows")):
+            path = state / (name + ".json")
+            data = json.loads(path.read_text())
+            del data[key]
+            path.write_text(json.dumps(data))
+            rc, out = self.watch() if name == "watched" else self.run_tool("scan", "--json")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out.count(path.name), 1, out)
+            self.assertIn(key, json.loads(path.read_text()))
+
+    def test_damaged_settings_stop_the_command(self):
+        for path, args in ((self.tool.private_path(self.home), ("watch",)),
+                           (self.tool.policy_path(self.home), ("policy", "show"))):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text("garbage")
+            self.assertEqual(self.run_tool(*args)[0], 2)
+            os.unlink(path)
+
+    def test_sync_complete_json_before_replacement(self):
+        path = Path(self.home) / "file.json"
+        path.write_text("before")
+
+        def sync(fd):
+            self.assertEqual(path.read_text(), "before")
+            self.assertEqual(os.fstat(fd).st_size, len(json.dumps({"a": 1}, indent=2) + "\n"))
+
+        with patch.object(os, "fsync", side_effect=sync) as fsync:
+            self.tool._write_json(str(path), {"a": 1})
+        fsync.assert_called_once()
 
     def test_a_quiet_run_logs_the_changes_and_says_one_line(self):
         self.write("Downloads/a.dmg", 200 * KB)

@@ -531,15 +531,44 @@ def _write_json(path, data):
     with os.fdopen(fd, "w") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
         f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
+_damaged = set()
+
+
 def _read_json(path):
+    name = os.path.basename(path)
     try:
         with open(path) as f:
-            return json.load(f)
+            data = json.load(f)
+        valid = True
+        if name == "watched.json":
+            required = "at at_epoch free paper catalog private anew gaps privacy_blocked rows"
+            valid = set(required.split()) <= data.keys() and all(
+                {"box", "kind", "size", "known", "whole", "read"} <= r.keys() for r in data["rows"].values())
+        elif name in ("latest.json", "previous.json"):
+            valid = {"scanned_at", "scanned_at_epoch"} <= data.keys() and "free" in data["disk"].keys() and all(
+                {"rel", "kind", "id", "bytes", "description"} <= r.keys() for r in data["items"])
+        elif name == "first-seen.json":
+            valid = all({"first_seen_epoch", "first_bytes"} <= r.keys() and
+                        ("full_epoch" not in r or "full_bytes" in r) for r in data["items"].values())
+        elif name == "private.json" and not isinstance(data["folders"], list):
+            raise ValueError
+        if valid:
+            return data
     except FileNotFoundError:
         return None
+    except (ValueError, AttributeError, TypeError, KeyError):
+        if name == "private.json":
+            raise PolicyError(f"cannot read {path}") from None
+        if name not in ("latest.json", "previous.json", "watched.json", "first-seen.json"):
+            raise
+    if path not in _damaged:
+        print(f"{NAME}: ignoring damaged {path}", file=sys.stderr)
+        _damaged.add(path)
 
 
 def latest_scan(home):
@@ -1968,7 +1997,7 @@ def _not_measured_in(scan):
 def save_scan(home, result):
     folder = state_dir(home)
     latest = os.path.join(folder, "latest.json")
-    if os.path.exists(latest):
+    if latest not in _damaged and os.path.exists(latest):
         os.makedirs(folder, mode=0o700, exist_ok=True)
         os.replace(latest, os.path.join(folder, "previous.json"))
     _write_json(latest, result)
@@ -3289,10 +3318,7 @@ def first_seen_path(home):
 
 
 def load_first_seen(home):
-    data = _read_json(first_seen_path(home))
-    if not isinstance(data, dict) or not isinstance(data.get("items"), dict):
-        return None
-    return data
+    return _read_json(first_seen_path(home))
 
 
 def _remember_size(entry, prefix, row):
@@ -7752,6 +7778,7 @@ def main(argv=None):
     args.argv = list(argv) if argv is not None else None
     if getattr(args, "time_limit", 0) is None:
         args.time_limit = DEFAULT_TIME_LIMIT if run_by() == "terminal" else SCHEDULED_TIME_LIMIT
+    _damaged.clear()
     home = resolve_home(args.home)
     handler = {"scan": cmd_scan, "explain": cmd_explain, "policy": cmd_policy,
                "clean": cmd_clean, "private": cmd_private, "watch": cmd_watch, "why": cmd_why,

@@ -46,6 +46,10 @@ class ProjectMoves(HomeTestCase):
         app.rename(app.with_name("shop"))
         self.assert_moves({})
 
+    def test_watch_does_not_measure_live_volumes_in_the_test_home(self):
+        with patch.object(subprocess, "run", side_effect=AssertionError("live volume query")):
+            self.watch()
+
     def test_rename_past_the_path_limit_and_back_is_not_a_change(self):
         if os.uname().sysname != "Darwin":
             self.skipTest("macOS path limit")
@@ -299,10 +303,14 @@ class WatchTest(HomeTestCase):
         earlier, _ = self.scan()
         self.run_tool("scan", "--json")
         latest = self.tool.latest_scan(self.home)
-        with patch.object(self.tool, "scan_home", return_value=earlier):
+        with patch.object(self.tool, "scan_home", return_value=earlier), \
+                patch.object(self.tool, "run_origin", return_value=("cron", None, None)):
             self.assertEqual(self.watch()[0], 0)
         self.assertEqual(self.tool.latest_scan(self.home), latest)
         self.assertEqual(self.log()[-1]["moves"]["~/work"], 200 * KB)
+        coverage = self.tool.load_coverage(self.home, "cron")
+        self.assertIsNotNone(coverage)
+        self.assertEqual(coverage["at_epoch"], earlier["scanned_at_epoch"])
 
     def test_scan_and_watch_save_when_file_locks_are_unavailable(self):
         self.write("Downloads/file")

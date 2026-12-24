@@ -52,6 +52,7 @@ class HomeTestCase(unittest.TestCase):
             else:
                 os.environ[key] = value
         self.tool = load_tool()
+        self.tool._volume_used = lambda home: (None, {})  # keep live swap changes out of test scans
 
     @staticmethod
     def _restore_env(key, old):

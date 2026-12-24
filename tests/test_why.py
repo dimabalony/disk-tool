@@ -5,12 +5,12 @@ import plistlib
 import subprocess
 from unittest.mock import patch
 
-from helpers import HomeTestCase
+from helpers import HomeTestCase, load_tool
 
 
 class History(HomeTestCase):
     def test_same_container(self):
-        t = self.tool
+        t = load_tool()  # exercise the real volume reader against the two replies below
         volumes = [{"DeviceIdentifier": "disk1s1", "Roles": ["Data"], "CapacityInUse": 30},
                    {"DeviceIdentifier": "disk1s2", "Roles": ["VM"], "CapacityInUse": 5},
                    {"DeviceIdentifier": "disk1s3", "Roles": [], "CapacityInUse": 3}]

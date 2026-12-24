@@ -599,8 +599,9 @@ def _check_record(name, data):
                 if r["kind"] == "outside" and type(view) is int:
                     continue  # older records kept only the count
                 if r["kind"] in ("outside", "private"):
-                    count = 2 if r["kind"] == "outside" else 1
-                    if not (isinstance(view, list) and len(view) == count
+                    # Older private readings kept just the count.
+                    lengths = (1, 2) if r["kind"] == "private" else (2,)
+                    if not (isinstance(view, list) and len(view) in lengths
                             and all(type(n) is int for n in view)):
                         raise ValueError
                 elif not names(view):
@@ -622,7 +623,7 @@ def _check_record(name, data):
             fields(r, rel=str, kind=str, id=str, description=str, bytes=number,
                    last_changed_epoch=type(None) if r["kind"] == "private" else number)
             fields(r, optional=True, partial=bool, not_measured=number, whole_folder_bytes=number,
-                   whole_folder_on_disk=number, counted_elsewhere=dict)
+                   whole_folder_on_disk=number, counted_elsewhere=dict, gap_mark=lambda n: type(n) is int)
             breakdown(r)
             if "counted_elsewhere" in r:
                 fields(r["counted_elsewhere"], bytes=number, by_kind=totals, names=names)
@@ -743,13 +744,13 @@ def _add_size(counts, key, size, disk):
 
 class Item:
     __slots__ = ("rel", "entry", "bytes", "on_disk", "newest", "partial", "unreadable", "children",
-                 "grandchildren", "private_children", "not_measured")
+                 "grandchildren", "private_children", "not_measured", "gap_mark")
 
     def __init__(self, rel, entry):
         self.rel, self.entry = rel, entry
         self.bytes, self.on_disk, self.newest = 0, 0, 0.0
         self.partial = self.unreadable = False
-        self.not_measured = 0
+        self.not_measured = self.gap_mark = 0
         self.children = {}
         self.grandchildren = {} if entry is UNKNOWN else None
         self.private_children = []  # private folders inside: shown as one entry each
@@ -1089,10 +1090,12 @@ def _entries(path, dev, out=None):
 
 
 def _private_total(path, dev, out, hang):
-    """Only totals leave this function."""
-    total, disk, unread, seen, stack, count = 0, 0, 0, set(), [path], 0
+    """Only sizes, a count and a mark made from folder inodes leave here, never names."""
+    total = disk = unread = mark = count = 0
+    seen, stack = set(), [(path, 0)]
     while stack:
-        p, hidden = stack.pop(), False
+        p, folder_ino = stack.pop()
+        hidden = False
         if hang and os.path.basename(p) in hang:
             while True:
                 time.sleep(3600)
@@ -1105,7 +1108,7 @@ def _private_total(path, dev, out, hang):
                     hidden = hidden or bool(error and error != "gone")
                     continue
                 if kind == 1:
-                    stack.append(os.path.join(p, name))
+                    stack.append((os.path.join(p, name), ino))
                 elif links > 1:
                     if ino in seen:
                         continue
@@ -1114,8 +1117,10 @@ def _private_total(path, dev, out, hang):
                 disk += _share(p, name, size, refs, flags)[0]
         except OSError:
             hidden = True
-        unread += hidden
-    return total, unread, disk
+        if hidden:
+            unread += 1
+            mark ^= int(hashlib.sha256(str(folder_ino).encode()).hexdigest()[:16], 16)
+    return total, unread, disk, mark
 
 
 def walker_main(base):
@@ -1139,9 +1144,7 @@ def walker_main(base):
                 rel = stack.pop()
                 out.send({"o": rel})  # if open() blocks now, the parent knows where
                 if private and _any_capitals(rel) in private:
-                    # one message with the total: no names, no folders
-                    total, unread, disk = _private_total(os.path.join(base, *rel), dev, out, hang)
-                    out.send({"d": rel, "p": [total, unread, disk]})
+                    out.send({"d": rel, "p": _private_total(os.path.join(base, *rel), dev, out, hang)})
                     continue
                 if rel and rel[-1] in hang:
                     while True:
@@ -1512,12 +1515,13 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
             blocked(rel, owner, msg["err"])
             unseen(chain, owner)
             return {}
-        if "p" in msg:  # a private folder: its total, nothing else
+        if "p" in msg:
             unseen(chain)
-            total, unread, disk = msg["p"]
+            total, unread, disk, gap_mark = msg["p"]
             owner.bytes += total
             owner.on_disk += disk
-            owner.not_measured = unread
+            owner.not_measured += unread
+            owner.gap_mark ^= gap_mark
             owner.partial = owner.partial or unread > 0
             stats["bytes"] += disk
             return {}
@@ -1542,7 +1546,8 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
                 hidden = True
                 private_as[_any_capitals(crel)] = crel
                 item = items[crel] = Item(crel, PRIVATE)
-                (owner if owner is not None else anchor(crel[0])).private_children.append(item)
+                if rel:  # a top-level private folder has no enclosing item
+                    (owner if owner is not None else anchor(crel[0])).private_children.append(item)
                 item.bytes += size
                 item.on_disk += disk
                 stats["bytes"] += disk
@@ -1880,6 +1885,7 @@ def _base_record(it, home, now):
                 "last_changed_epoch": None, "days_unchanged": None,
                 "description": PRIVATE.description, "comes_back": RETURNS["no"],
                 "protected": True, "partial": it.partial, "not_measured": it.not_measured,
+                **({"gap_mark": it.gap_mark} if it.not_measured else {}),
                 "biggest_inside": []}
     return {
         "rel": "/".join(it.rel),
@@ -2334,6 +2340,7 @@ def scan_and_save(args, home, progress):
               file=sys.stderr)
         raise SystemExit(1)
     prev, earlier = latest_scan(home), previous_scan(home)
+    keep_newer = False
     if args.cmd == "watch":
         # Another watch may have finished while we walked. Compare under the lock.
         base = _read_json(ledger_path(home)) or base
@@ -2342,11 +2349,11 @@ def scan_and_save(args, home, progress):
         if base and started <= base["at_epoch"] <= now:
             print(f"{NAME} watch: a watch started at the same time or later already saved its results.")
             return None, None, None
-        if prev and started < prev["scanned_at_epoch"] <= now:
-            return base, result, None  # keep a newer manual scan
+        keep_newer = prev is not None and started < prev["scanned_at_epoch"] <= now
     changes = diff_scans(prev, result) if args.cmd == "scan" else None
-    save_scan(home, result)
-    update_first_seen(home, prev, result, earlier)
+    if not keep_newer:
+        save_scan(home, result)
+        update_first_seen(home, prev, result, earlier)
     try:
         save_coverage(home, result, by, config, dispatched, locked=True)
     except Exception as exc:  # a side record is never worth a finished scan
@@ -2439,8 +2446,9 @@ def _readings(scan, paper=False):
                     or any(a.startswith(rel + "/") for a in areas)):
                 gaps = None
             elif r["kind"] == "private":
-                # Only counts leave private folders, never names or their fingerprints.
-                gaps = [r["not_measured"]] if r.get("not_measured") else None
+                # The mark uses only inodes. A count alone cannot identify the missing folders.
+                gaps = ([r["not_measured"], r["gap_mark"]]
+                        if r.get("not_measured") and "gap_mark" in r else None)
             elif names:
                 gaps = sorted(names - too_long)
                 if hidden := names & too_long:
@@ -2531,6 +2539,8 @@ def _new_baselines(base, scan, rows, seen, unread):
     private = set(base["anew"]) | (set(base["private"]) ^ set(_outer_private(scan.get("private", ()))))
     reset = {k for k in rows.keys() | seen.keys() if not k.startswith("/") and _inside(k, private)}
     reset.update(parent for p in private for r in (rows, seen) if (parent := _above(p, r)))
+    # Older watches saved an empty unknown row over a top-level private folder.
+    reset.update(k for k in base["private"] if k in rows and rows[k]["kind"] == "unknown")
     then, now = base["catalog"], _catalog_of(scan)
     moved = {k for k in then.keys() | now.keys() if then.get(k) != now.get(k)}
     if moved:

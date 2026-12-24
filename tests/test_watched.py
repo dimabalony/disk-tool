@@ -383,7 +383,101 @@ class Watched(HomeTestCase):
             self.assertIn("not compared this once", changes["reason"])
             self.assertTrue(self.run_day(item("work", 100), new=True, manual=True)["available"])
 
-    def test_private_totals_include_only_a_count_of_blocked_folders(self):
+    def private_watch(self):
+        rc, out = self.run_tool("watch", "--no-notify", "--min-free-gb", "0")
+        self.assertEqual(rc, 0, out)
+        return self.tool.read_change_log(self.home)[-1]
+
+    def test_different_closed_private_folders_do_not_mean_a_loss(self):
+        self.run_tool("private", "add", "work/client")
+        unit = 1024 * 1024
+        self.write("work/client/small/data", unit)
+        self.write("work/client/large/data", 9 * unit)
+        whole = self.private_watch()["boxes"]["private:~/work/client"]
+        self.assertNotIn("gap_mark", self.private_row())
+        marks = []
+        for name in ("small", "large"):
+            path = self.home + "/work/client/" + name
+            os.chmod(path, 0)
+            try:
+                line = self.private_watch()
+            finally:
+                os.chmod(path, 0o700)
+            self.assertNotIn("private:~/work/client", line["moves"])
+            self.assertEqual(line["boxes"]["private:~/work/client"], whole)
+            marks.append(self.private_row()["gap_mark"])
+        for name in ("small", "large"):
+            os.chmod(self.home + "/work/client/" + name, 0)
+        self.private_watch()
+        self.assertNotIn(self.private_row()["gap_mark"], marks)
+
+    def private_row(self):
+        scan = self.tool.latest_scan(self.home)
+        return next(r for r in scan["items"] if r["kind"] == "private")
+
+    def test_same_closed_private_folder_shows_growth_and_shrinkage(self):
+        self.run_tool("private", "add", "work")
+        os.chmod(self.mkdir("work/closed"), 0)
+        self.private_watch()
+        file = self.write("work/visible", 65536)
+        self.assertEqual(self.private_watch()["moves"].get("private:~/work"), 65536)
+        os.unlink(file)
+        self.assertEqual(self.private_watch()["moves"].get("private:~/work"), -65536)
+
+    def test_old_empty_row_for_a_top_level_private_folder_is_not_growth(self):
+        self.run_tool("private", "add", "work")
+        self.run_day(item("work", 0))
+        line = self.run_day(item("work", 10000, "private"))
+        self.assertEqual(line["moves"], {})
+        self.assertEqual(line["boxes"]["private:~/work"], 10000 * MB)
+
+    def test_private_count_without_a_mark_is_not_comparable(self):
+        t = self.tool
+        self.run_tool("private", "add", "work")
+        self.run_day(item("work", 10000, "private"))
+        self.run_day(dict(item("work", 9000, "private", partial=True), not_measured=1))
+        ledger = t.load_ledger(self.home)
+        self.assertEqual(ledger["rows"]["work"]["read"], [])
+        # Earlier versions saved just the count. Accept it without matching it.
+        ledger["rows"]["work"]["read"] = [[[1], 9000 * MB]]
+        t._write_json(t.ledger_path(self.home), ledger)
+        line = self.run_day(dict(item("work", 1000, "private", partial=True), not_measured=1, gap_mark=7))
+        self.assertFalse(line["baseline"])
+        self.assertEqual(line["moves"], {})
+        self.assertEqual(line["boxes"]["private:~/work"], 10000 * MB)
+
+    def test_renaming_closed_private_folders_keeps_the_mark_and_saves_no_names(self):
+        t = self.tool
+        self.run_tool("private", "add", "work")
+        one = self.mkdir("work/hidden-one")
+        os.chmod(one, 0)
+        os.chmod(self.mkdir("work/hidden-two"), 0)
+        self.private_watch()
+        mark = self.private_row()["gap_mark"]
+        os.rename(one, self.home + "/work/hidden-three")
+        self.private_watch()
+        self.assertEqual(self.private_row()["gap_mark"], mark)
+        self.assertEqual(t.load_ledger(self.home)["rows"]["work"]["read"][0][0], [2, mark])
+        for name in os.listdir(t.state_dir(self.home)):
+            with open(os.path.join(t.state_dir(self.home), name)) as f:
+                self.assertNotIn("hidden-", f.read(), name)
+
+    def test_private_readings_for_one_item_combine_counts_and_marks(self):
+        def walk(root, roots, on_listing, *args, **kwargs):
+            owner = on_listing((), None, {"e": [["work", 1, 0, 0, None, [], 0]]})["work"]
+            for message in ([10, 1, 8, 17], [20, 2, 18, 23]):
+                on_listing(("work",), owner, {"p": message})
+            return None, {}
+
+        with patch.object(self.tool, "walk", walk):
+            scan = self.tool.scan_home(self.home, 60, private=["work"])
+        row = next(r for r in scan["items"] if r["kind"] == "private")
+        self.assertEqual((row["on_disk"], row["not_measured"], row["gap_mark"]), (26, 3, 17 ^ 23))
+        row["gap_mark"] = True
+        with self.assertRaises(ValueError):
+            self.tool._check_record("latest.json", scan)
+
+    def test_private_parent_hides_the_names_of_blocked_folders(self):
         t = self.tool
         self.run_tool("private", "add", "work/client")
         self.write("work/client/open")

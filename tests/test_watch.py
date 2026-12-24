@@ -238,6 +238,23 @@ class WatchTest(HomeTestCase):
         self.assertEqual(len(self.notes), 1)
         self.assertTrue(self.log()[0]["baseline"])
 
+    def test_watch_recovers_from_future_records_on_the_next_run(self):
+        t = self.tool
+        self.watch()
+        now = t._now()
+        for name, key in (("watched", "at_epoch"), ("latest", "scanned_at_epoch")):
+            path = Path(t.state_dir(self.home)) / (name + ".json")
+            data = json.loads(path.read_text())
+            data[key] = now + 3650 * 86400
+            path.write_text(json.dumps(data))
+        self.write("work/data", 200 * KB)
+        with patch.object(t, "_now", return_value=now):
+            self.assertEqual(self.watch()[0], 0)
+        self.assertEqual(len(self.log()), 2)
+        self.assertEqual(self.log()[-1]["moves"]["~/work"], 200 * KB)
+        self.assertEqual(t.load_ledger(self.home)["at_epoch"], now)
+        self.assertEqual(t.latest_scan(self.home)["scanned_at_epoch"], now)
+
     def overlapping_watches(self, seconds):
         t = self.tool
         os.environ["XDG_STATE_HOME"] = self.outside
@@ -253,11 +270,11 @@ class WatchTest(HomeTestCase):
                 self.assertEqual(self.watch("--max-item-growth-gb", "0")[0], 3)
             return second
 
-        with patch.object(t, "scan_home", finish_first):
+        newest = max(epoch, first["scanned_at_epoch"])
+        with patch.object(t, "scan_home", finish_first), patch.object(t, "_now", return_value=newest):
             rc, out = self.watch("--max-item-growth-gb", "0")
         self.assertEqual(rc, 0, out)
         self.assertEqual(len(self.notes), 1)
-        newest = max(epoch, first["scanned_at_epoch"])
         self.assertEqual(t.latest_scan(self.home)["scanned_at_epoch"], newest)
         self.assertEqual(t.load_ledger(self.home)["at_epoch"], newest)
         return out

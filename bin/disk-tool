@@ -2311,10 +2311,12 @@ def scan_and_save(args, home, progress):
     if args.cmd == "watch":
         # Another watch may have finished while we walked. Compare under the lock.
         base = _read_json(ledger_path(home)) or base
-        if base and base["at_epoch"] >= result["scanned_at_epoch"]:
+        # A future timestamp left by a wrong clock cannot be a concurrent run.
+        started, now = result["scanned_at_epoch"], _now()
+        if base and started <= base["at_epoch"] <= now:
             print(f"{NAME} watch: a watch started at the same time or later already saved its results.")
             return None, None, None
-        if prev and prev["scanned_at_epoch"] > result["scanned_at_epoch"]:
+        if prev and started < prev["scanned_at_epoch"] <= now:
             return base, result, None  # keep a newer manual scan
     changes = diff_scans(prev, result) if args.cmd == "scan" else None
     save_scan(home, result)

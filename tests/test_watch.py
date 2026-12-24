@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +13,73 @@ from helpers import HomeTestCase
 
 KB = 1024
 GB = 1000 * 1000 * 1000
+
+
+class ProjectMoves(HomeTestCase):
+    def setUp(self):
+        super().setUp()
+        os.environ["XDG_STATE_HOME"] = self.outside  # exclude changes to the log itself
+        self.tool.CHANGE_MIN_BYTES = 100 * KB
+
+    def watch(self):
+        rc, out = self.run_tool("watch", "--no-notify", "--min-free-gb", "0")
+        self.assertEqual(rc, 0, out)
+        return self.tool.read_change_log(self.home)[-1]
+
+    def node_project(self):
+        self.write("work/app/package.json", 0)
+        self.write("work/app/node_modules/lib", 2000 * KB)
+        self.watch()
+        return Path(self.home) / "work/app"
+
+    def assert_moves(self, expected):
+        self.assertEqual(self.watch()["moves"], expected)
+        rc, out = self.run_tool("why", "--json")
+        self.assertEqual(rc, 0, out)
+        report = json.loads(out)
+        self.assertEqual({r["box"]: r["delta"] for r in report["took"] + report["gave_back"]},
+                         expected)
+
+    def test_rename_project_within_work(self):
+        app = self.node_project()
+        app.rename(app.with_name("shop"))
+        self.assert_moves({})
+
+    def test_rename_top_level_project(self):
+        self.write("app/Cargo.toml", 4 * KB)
+        self.write("app/target/lib", 2000 * KB)
+        self.write("app/src/code", 300 * KB)
+        self.watch()
+        os.rename(self.home + "/app", self.home + "/shop")
+        self.assert_moves({"~/app": -304 * KB, "~/shop": 304 * KB})
+
+    def test_rename_and_grow_project(self):
+        app = self.node_project()
+        app.rename(app.with_name("shop"))
+        self.write("work/shop/node_modules/extra", 200 * KB)
+        self.assert_moves({"catalog:node-modules": 200 * KB})
+
+    def test_rename_cache_next_to_another_cache(self):
+        self.write("Library/Caches/one/lib", 2000 * KB)
+        self.write("Library/Caches/two/lib", 300 * KB)
+        self.watch()
+        os.rename(self.home + "/Library/Caches/one", self.home + "/Library/Caches/three")
+        self.assert_moves({})
+
+    def test_move_project_out_of_home_and_back(self):
+        app = self.node_project()
+        away = app.rename(Path(self.outside) / "app")
+        self.assert_moves({"catalog:node-modules": -2000 * KB})
+        away.rename(app)
+        self.assertEqual(self.watch()["moves"], {"catalog:node-modules": 2000 * KB})
+
+    def test_copy_project_with_original_dates(self):
+        app = self.node_project()
+        copy = app.with_name("shop")
+        subprocess.run(["cp", "-Rp", app, copy], check=True)
+        first, = self.tool.read_change_log(self.home)
+        self.assertLessEqual((copy / "node_modules").stat().st_birthtime, first["at_epoch"])
+        self.assert_moves({"catalog:node-modules": 2000 * KB})
 
 
 class WatchTest(HomeTestCase):

@@ -2449,7 +2449,7 @@ def _new_baselines(base, scan, rows, seen, unread):
                 continue
         parent = _above(key, seen if key in rows else rows) if pattern else _above(key, common)
         if not parent:
-            if not pattern:
+            if not pattern and key in rows:
                 reset.add(key)
                 reset.update(p for side in (rows, seen) if (p := _above(key, side)))
             continue
@@ -2462,8 +2462,12 @@ def _new_baselines(base, scan, rows, seen, unread):
             if parent not in rows:
                 rows[parent] = _start(seen[parent]._replace(size=0))
             rows[parent]["size"] += old["size"]
-        else:  # split the old parent without inventing bytes it never had
+        else:
             old = rows[parent]
+            # A move or a copy can preserve the birth time. Only a drop in the
+            # parent suggests a marker returned. Keep any growth on that parent.
+            if not pattern and old["size"] <= seen[parent].size:
+                continue
             part = seen[key].size
             if pattern and part > old["size"]:
                 part = max(0, old["size"] - (seen[parent].size if parent in seen else 0))

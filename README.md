@@ -29,6 +29,13 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
    | user | your own files | Documents, Desktop, Downloads, Pictures, Movies, Music |
    | unknown | anything else that is big | you judge these |
 
+   On APFS, the Mac file system, copies can share space. The tool divides shared space
+   among the copies and adds each copy’s own blocks. In JSON, `on_disk` is this estimate
+   and `bytes` counts each copy in full. After a rewrite, macOS can lose track of how
+   many copies still share a block. For files of 1 MB or more the tool then counts half
+   the shared space. Smaller copies count as fully shared while macOS groups them.
+   Where the disk cannot report sharing, each copy counts in full.
+
    It keeps the result, so the next scan can say what is new or has grown. Something the
    last scan skipped or measured only partly is shown apart, as *measured now, skipped last
    time*, and is not counted as new or grown. The other way round, something this scan
@@ -38,7 +45,11 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
    or per path: *keep*, *ask*, or *clean when unused for N days*. The defaults clean only caches that
    rebuild themselves, after 30 days unused. Claude writes it only after you agree.
 3. **Clean.** First a dry run: the exact list and how much it frees. Only after your yes to
-   that list does it remove them, moving them to the Trash where it can.
+   that list does it remove them, moving them to the Trash where it can. The estimate
+   separates space freed now from space freed when the Trash is emptied. Shared space
+   returns only when the last copy goes. For partly rewritten copies with an unknown
+   count, “at least” includes only their own blocks. The clean log also shows measured
+   free space.
 
    What *unused for N days* means:
    - Some caches are cleaned part by part: Xcode DerivedData (per project), `~/.konan`
@@ -119,11 +130,11 @@ folder macOS holds for more than 20 seconds is skipped, and a whole scan stops a
 minutes (an hour when a schedule started it) with what it has and names what it did not
 reach, so it never hangs.
 
-Outside your home folder it only adds up sizes, read-only, of /Applications, /Library,
-/Users/Shared, /private/var, /opt and /usr/local, names other accounts on the Mac without
-looking inside them, and counts local Time Machine snapshots. Nothing outside your home
-folder is ever offered for cleaning. To measure those folders, give your terminal
-app Full Disk Access in System Settings › Privacy & Security.
+Outside your home folder it measures /Applications, /Library, /Users/Shared, /private/var,
+/opt, /usr/local and /System/Library/AssetsV2 (simulator systems, voices and updates).
+It names other accounts without looking inside them and counts local Time Machine snapshots.
+Nothing outside your home folder is ever offered for cleaning. If macOS blocks access,
+you can give your terminal app Full Disk Access in System Settings › Privacy & Security.
 
 ## Never surprised by a full disk
 
@@ -206,15 +217,34 @@ that opens only with Full Disk Access (`~/Library/Application Support/com.apple.
 at names only). Two equal numbers alone are *not known*: they can be different folders. The
 saved numbers hold counts and eight fixed folder names, never other paths.
 
-Each run scans, compares with the last scan and adds one line to
-`~/.local/state/disk-tool/changes.jsonl`: free space then and now, and the 20 biggest
-items that are new, grew, shrank or are gone. An item this run could not read, or read only
-partly, where the last run could, is not counted as shrunk or gone: the run says *not
-readable this time: N folders (X at the last scan); sizes there are not compared*. It alerts when free space is below 40 GB,
-dropped by more than 5 GB since the last scan, or one item grew by more than 3 GB
+## Where did the space go?
+
+Run `disk-tool why` for the last seven days, or `disk-tool why --since 30d` for a month.
+A date such as `--since 2026-01-31` works too. It compares the nearest recorded day
+with the latest one, without scanning. It shows when space went, what gave space back,
+cleans and the unexplained difference. It lists the ten biggest changes each way
+and adds up the rest. Use `--json` for the full list. Older log entries
+cover only big changes, so more may be unexplained.
+
+Each `watch` compares with the last `watch`. A manual `scan` in between does not
+change that comparison. The file `~/.local/state/disk-tool/watched.json` keeps each
+item’s last known size and which parts the tool could read. Each watch adds one line
+to `changes.jsonl` with the changes, free space, totals across the disk, the local
+snapshot count and up to 20 large item changes.
+
+If a folder stays partly readable, the tool can compare the same parts each day.
+Changes it could not see count when it can read the folder again. A first reading
+cannot say when the files arrived. Changes during a catalog update or a change of
+privacy settings can also go unexplained. A manual `scan` compares with the latest
+scan and skips that comparison once if the catalog or private folders changed.
+
+A watch alerts when free space is below 40 GB, dropped by more than 5 GB since
+the last watch, or one item grew by more than 3 GB
 (`--min-free-gb`, `--max-drop-gb`, `--max-item-growth-gb` change these). An alert prints
-the free space and the biggest causes, shows a macOS notification (`--no-notify` turns it
-off) and exits with code 3; otherwise it prints one line and exits with 0. A run that could
+free space and what grew most in seven days, shows a macOS notification (`--no-notify` turns it
+off) and exits with code 3. A completed run without an alert exits with 0.
+If the private folder list changes during a scan or watch, the tool saves nothing
+and exits with 1. Run the command again with the new list. A run that could
 measure nothing (the home folder did not answer) saves nothing, adds no line and exits with 2.
 `watch --log [N]` prints the last N runs in plain words. Private folders appear there as
 their path and total only.
@@ -278,7 +308,7 @@ For `docker rm -v`, “gone with the container” means an attached volume was a
 when checked afterwards on the same Docker socket. Another program could have
 removed it. “Not known” means the tool could not confirm what happened.
 
-The state folder holds the scan history in `changes.jsonl` and the clean log in
+The state folder holds the watch history in `changes.jsonl` and the clean log in
 `~/.local/state/disk-tool/cleans.jsonl` (owner only, up to 200 runs or 5 MB).
 The newest run is always kept whole, even if it alone exceeds 5 MB. Of older runs it
 keeps what still waits in the Trash, so `moved-to-trash` can find it.
@@ -338,6 +368,7 @@ $T clean --log      # what the last 10 cleans removed or left alone
 $T watch            # for a schedule: scan, log what changed, alert when space runs low
 $T schedule on      # the plan for a daily watch (--clean daily adds a clean); --yes installs
 $T schedule check   # did the last scheduled run see everything?
+$T why              # where the space went in seven days (--since 30d for a month)
 $T watch --log      # what changed on the disk, and when
 $T undecided        # what nothing decided yet, biggest first (--since 30d: only new)
 $T policy set ~/Movies/old keep   # decide one item; it leaves the undecided list

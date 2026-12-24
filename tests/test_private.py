@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import time
+from pathlib import Path
 from unittest.mock import patch
 
 from helpers import TOOL, HomeTestCase
@@ -150,6 +151,145 @@ class PrivateTest(HomeTestCase):
             rc, out = self.run_tool("private", "remove", path)
             self.assertEqual(rc, 0, out)
         self.assertEqual(self.saved(), [])
+
+    def test_private_after_rename_scrubs_both_spellings(self):
+        self.spelled()
+        self.tool.CHANGE_MIN_BYTES = 1
+        self.run_tool("watch", "--no-notify")
+        self.write("Developer/Acme/secret-project-zebra/node_modules/extra")
+        self.run_tool("watch", "--no-notify")
+        os.rename(self.home + "/Developer/Acme", self.home + "/Developer/ACME")
+        self.private_add("Developer/ACME")
+        self.check_records()
+        self.assert_no_secrets(self.run_tool("why", "--json")[1], "history")
+
+    def test_private_add_removes_damaged_records_with_private_names(self):
+        state = Path(self.mkdir(".local/state/disk-tool"))
+        for name in ("latest", "previous", "watched", "first-seen"):
+            (state / (name + ".json")).write_text('{"items": ["work/secret"]}')
+        self.private_add("work")
+        self.assertEqual(list(state.iterdir()), [])
+
+    def test_private_add_reports_failure_to_remove_a_damaged_record_and_retries(self):
+        path = Path(self.write(".local/state/disk-tool/latest.json"))
+        path.write_text('{"work/secret"')
+        plan = Path(self.tool._plan_file(self.home))
+        plan.write_text("work/secret")
+        unlink = os.unlink
+
+        def refuse_record(file):
+            if Path(file) == path:
+                raise PermissionError(errno.EACCES, "denied")
+            unlink(file)
+
+        with patch.object(os, "unlink", refuse_record):
+            rc, out = self.run_tool("private", "add", "work")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("denied", out)
+        self.private_add("work")
+        self.assertFalse(path.exists())
+        self.assertFalse(plan.exists())
+
+    def test_private_add_waits_until_it_can_remove_the_plan(self):
+        plan = Path(self.write(".local/state/disk-tool/clean-plan-cron.json"))
+        plan.write_text("work/secret")
+        unlink = os.unlink
+
+        def refuse_plan(file):
+            if Path(file) == plan:
+                raise PermissionError(errno.EACCES, "denied")
+            unlink(file)
+
+        with patch.object(os, "unlink", refuse_plan):
+            rc, out = self.run_tool("private", "add", "work")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("~/work is not private yet", out)
+        self.assertIn(plan.name, out)
+        self.assertIn("denied", out)
+        self.assertEqual(self.tool.load_private(self.home), [])
+        self.private_add("work")
+        self.assertFalse(plan.exists())
+        self.assertEqual(self.saved(), ["work"])
+        plan.write_text("later plan")
+        self.private_add("work")
+        self.assertEqual(plan.read_text(), "later plan")
+
+    def test_private_add_removes_only_regular_state_temp_files(self):
+        state = Path(self.mkdir(".local/state/disk-tool"))
+        other = Path(self.write("outside.tmp"))
+        (state / "latest.json.999999.tmp").write_text("hidden")
+        (state / "changes.jsonl.tmp").write_text("hidden")
+        (state / "link.tmp").symlink_to(other)
+        (state / "dir.tmp").mkdir()
+        self.private_add("work")
+        self.assertEqual(sorted(p.name for p in state.iterdir()), ["dir.tmp", "link.tmp"])
+        self.assertTrue(other.is_file())
+
+    def test_privacy_change_during_a_walk_saves_nothing(self):
+        self.build()
+        original = self.tool.scan_home
+        state = Path(self.tool.state_dir(self.home))
+
+        def change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.private_add("Developer/Acme")
+            return result
+
+        for cmd in (("watch", "--no-notify"), ("scan", "--json")):
+            with patch.object(self.tool, "scan_home", change):
+                rc, out = self.run_tool(*cmd)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("run it again", out)
+            self.assertEqual(list(state.iterdir()), [])
+            self.run_tool("private", "remove", "Developer/Acme")
+
+    def test_writing_json_reaps_only_its_own_abandoned_files(self):
+        state = Path(self.mkdir(".local/state/disk-tool"))
+        path = state / "latest.json"
+        abandoned = state / "latest.json.999999.tmp"
+        other = state / "previous.json.999999.tmp"
+        active = state / f"latest.json.{os.getppid()}.tmp"
+        for p in (abandoned, other, active):
+            p.write_text("in progress")
+        self.tool._write_json(str(path), {})
+        self.assertFalse(abandoned.exists())
+        self.assertTrue(other.exists())
+        self.assertTrue(active.exists())
+
+    def check_records(self, child_only=False):
+        folder = self.tool.state_dir(self.home)
+        for name in os.listdir(folder):
+            with open(os.path.join(folder, name)) as f:
+                if child_only:
+                    self.assertNotIn("quokka", f.read(), name)
+                else:
+                    self.assert_no_secrets(f.read(), name)
+
+    def test_private_parent_after_rename_hides_nested_setting(self):
+        self.spelled()
+        self.private_add("Developer/Acme/ClientDocs")
+        self.run_tool("watch", "--no-notify")
+        os.rename(self.home + "/Developer/Acme", self.home + "/Developer/ACME")
+        self.private_add("Developer/ACME")
+        self.check_records()
+        self.assert_no_secrets(self.run_tool("scan", "--json")[1], "scan")
+        self.run_tool("private", "remove", "Developer/ACME")
+        self.assertEqual(self.saved(), ["Developer/Acme/ClientDocs"])
+        self.assertNotIn("quokka", self.run_tool("watch", "--no-notify")[1])
+        output = self.run_tool("scan", "--json")[1]
+        self.assertNotIn("quokka", output)
+        items = json.loads(output)["kinds"]["private"]["items"]
+        self.assertEqual([r["rel"] for r in items], ["Developer/ACME/ClientDocs"])
+        self.check_records(child_only=True)
+
+    def test_case_sensitive_volume_keeps_different_folders(self):
+        self.build()
+        with patch.object(os, "pathconf", return_value=1):
+            self.run_tool("scan")
+            self.private_add("Developer/Acme")
+            self.assertIsNone(self.tool._inside("Developer/acme/other", self.saved()))
+            self.assertEqual(self.tool._outer_private(["A", "a/b"]), ["A", "a/b"])
+            self.assertNotEqual(self.tool._any_capitals(("A",)), self.tool._any_capitals(("a",)))
 
     def test_an_entry_saved_with_other_capitals_works(self):
         self.spelled()

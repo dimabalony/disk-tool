@@ -1,15 +1,163 @@
 """watch: a scan on a schedule that keeps a change log and alerts before the disk is full."""
 
+import errno
 import json
 import os
 import shutil
 import stat
+import subprocess
 import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 from helpers import HomeTestCase
 
 KB = 1024
 GB = 1000 * 1000 * 1000
+
+
+class ProjectMoves(HomeTestCase):
+    def setUp(self):
+        super().setUp()
+        os.environ["XDG_STATE_HOME"] = self.outside  # exclude changes to the log itself
+        self.tool.CHANGE_MIN_BYTES = 100 * KB
+
+    def watch(self):
+        rc, out = self.run_tool("watch", "--no-notify", "--min-free-gb", "0")
+        self.assertEqual(rc, 0, out)
+        return self.tool.read_change_log(self.home)[-1]
+
+    def node_project(self):
+        self.write("work/app/package.json", 0)
+        self.write("work/app/node_modules/lib", 2000 * KB)
+        self.watch()
+        return Path(self.home) / "work/app"
+
+    def assert_moves(self, expected):
+        self.assertEqual(self.watch()["moves"], expected)
+        rc, out = self.run_tool("why", "--json")
+        self.assertEqual(rc, 0, out)
+        report = json.loads(out)
+        self.assertEqual({r["box"]: r["delta"] for r in report["took"] + report["gave_back"]},
+                         expected)
+
+    def test_rename_project_within_work(self):
+        app = self.node_project()
+        app.rename(app.with_name("shop"))
+        self.assert_moves({})
+
+    def test_watch_does_not_measure_live_volumes_in_the_test_home(self):
+        with patch.object(subprocess, "run", side_effect=AssertionError("live volume query")):
+            self.watch()
+
+    def test_rename_past_the_path_limit_and_back_is_not_a_change(self):
+        if os.uname().sysname != "Darwin":
+            self.skipTest("macOS path limit")
+        short = Path(self.home) / "work/a"
+        deep = short
+        while len(os.fsencode(deep)) < 840:
+            deep /= "x" * 140
+        self.write(deep / "file", 200 * KB)
+        self.watch()
+        long = short.rename(short.with_name("y" * 220))
+        try:
+            hidden = self.watch()
+        finally:
+            long.rename(short)
+        self.assertEqual([hidden["moves"], self.watch()["moves"]], [{}, {}])
+
+    def test_rename_top_folder_by_capitals_only(self):
+        self.write("work/video", 1200 * KB)
+        renamed = Path(self.home) / "Work"
+        if not renamed.is_dir():
+            self.skipTest("the disk tells capitals apart")
+        self.node_project().parent.rename(renamed)
+        self.assert_moves({"~/work": -1200 * KB, "~/Work": 1200 * KB})
+
+    def test_rename_project_and_delete_a_large_video(self):
+        video = self.write("work/video", 1200 * KB)
+        app = self.node_project()
+        app.rename(app.with_name("shop"))
+        os.unlink(video)
+        self.assert_moves({"~/work": -1200 * KB})
+
+    def test_marker_returns_with_an_unreadable_folder_inside_the_build(self):
+        os.chmod(self.mkdir("work/app/node_modules/closed"), 0)
+        app = self.node_project()
+        (app / "package.json").unlink()
+        self.assert_moves({})
+        self.write("work/app/package.json", 0)
+        self.assert_moves({})
+
+    def test_rename_project_and_delete_a_small_note(self):
+        self.tool.CHANGE_MIN_BYTES = 1
+        note = self.write("work/note", 8 * KB)
+        app = self.node_project()
+        app.rename(app.with_name("shop"))
+        os.unlink(note)
+        self.assert_moves({"~/work": -8 * KB})
+
+    def test_rename_project_next_to_an_unreadable_folder(self):
+        os.chmod(self.mkdir("work/closed"), 0)
+        app = self.node_project()
+        app.rename(app.with_name("shop"))
+        self.assert_moves({})
+
+    def test_marker_returns_with_the_same_unreadable_neighbour(self):
+        os.chmod(self.mkdir("work/closed"), 0)
+        self.write("work/app/node_modules/lib", 2000 * KB)
+        self.watch()
+        self.write("work/app/package.json", 0)
+        self.assert_moves({})
+
+    def test_copy_project_when_a_neighbour_becomes_unreadable(self):
+        closed = self.mkdir("work/closed")
+        app = self.node_project()
+        os.chmod(closed, 0)
+        subprocess.run(["cp", "-Rp", app, app.with_name("shop")], check=True)
+        self.assert_moves({"catalog:node-modules": 2000 * KB})
+
+    def test_one_project_marker_replaces_another(self):
+        self.write("work/shop/target/lib", 1500 * KB)
+        app = self.node_project()
+        (app / "package.json").rename(app.parent / "shop/Cargo.toml")
+        self.assert_moves({})
+
+    def test_rename_top_level_project(self):
+        self.write("app/Cargo.toml", 4 * KB)
+        self.write("app/target/lib", 2000 * KB)
+        self.write("app/src/code", 300 * KB)
+        self.watch()
+        os.rename(self.home + "/app", self.home + "/shop")
+        self.assert_moves({"~/app": -304 * KB, "~/shop": 304 * KB})
+
+    def test_rename_and_grow_project(self):
+        app = self.node_project()
+        app.rename(app.with_name("shop"))
+        self.write("work/shop/node_modules/extra", 200 * KB)
+        self.assert_moves({"catalog:node-modules": 200 * KB})
+
+    def test_rename_cache_next_to_another_cache(self):
+        self.write("Library/Caches/one/lib", 2000 * KB)
+        self.write("Library/Caches/two/lib", 300 * KB)
+        self.watch()
+        os.rename(self.home + "/Library/Caches/one", self.home + "/Library/Caches/three")
+        self.assert_moves({})
+
+    def test_move_project_out_of_home_and_back(self):
+        app = self.node_project()
+        away = app.rename(Path(self.outside) / "app")
+        self.assert_moves({"catalog:node-modules": -2000 * KB})
+        away.rename(app)
+        self.assertEqual(self.watch()["moves"], {"catalog:node-modules": 2000 * KB})
+
+    def test_copy_project_with_original_dates(self):
+        app = self.node_project()
+        copy = app.with_name("shop")
+        subprocess.run(["cp", "-Rp", app, copy], check=True)
+        first, = self.tool.read_change_log(self.home)
+        self.assertLessEqual((copy / "node_modules").stat().st_birthtime, first["at_epoch"])
+        self.assert_moves({"catalog:node-modules": 2000 * KB})
 
 
 class WatchTest(HomeTestCase):
@@ -37,6 +185,36 @@ class WatchTest(HomeTestCase):
         with open(os.path.join(self.home, ".local/state/disk-tool/changes.jsonl")) as f:
             return [json.loads(line) for line in f]
 
+    def test_project_marker_can_go_and_come_back_without_moving_bytes(self):
+        marker = self.write("work/app/package.json", 0)
+        self.write("work/app/node_modules/lib", 512 * KB)
+        self.watch()
+        os.unlink(marker)
+        self.watch()
+        self.assertEqual(self.log()[-1]["items"], [])
+        self.write("work/app/package.json", 0)
+        self.write("work/app/node_modules/new", 200 * KB)
+        rc, out = self.watch("--max-item-growth-gb", "0")
+        self.assertEqual(rc, 3, out)
+        row, = self.log()[-1]["items"]
+        self.assertEqual((row["path"], row["delta"]), ("~/work", 200 * KB))
+        self.assertNotIn("node_modules", out + self.notes[-1][1] + self.run_tool("why")[1])
+        shutil.rmtree(os.path.dirname(marker) + "/node_modules")
+        self.watch()
+        self.assertEqual(self.log()[-1]["items"][0]["change"], "gone")
+        self.write("work/app/node_modules/new", 200 * KB)
+        self.watch()
+        self.assertEqual(self.log()[-1]["items"][0]["change"], "new")
+
+    def test_marker_change_with_a_partial_parent_starts_over(self):
+        marker = self.write("work/app/package.json", 0)
+        self.write("work/app/node_modules/lib", 512 * KB)
+        self.watch()
+        os.unlink(marker)
+        os.chmod(self.mkdir("work/closed"), 0)
+        self.watch()
+        self.assertEqual(self.log()[-1]["items"], [])
+
     def test_first_run_records_a_baseline_without_an_alert(self):
         self.write("Downloads/a.dmg", 200 * KB)
         rc, out = self.watch()
@@ -63,6 +241,153 @@ class WatchTest(HomeTestCase):
         self.assertIn("free space 10.0 GB is below 40.0 GB", out)
         self.assertEqual(len(self.notes), 1)
         self.assertTrue(self.log()[0]["baseline"])
+
+    def test_watch_recovers_from_future_records_on_the_next_run(self):
+        t = self.tool
+        self.watch()
+        now = t._now()
+        for name, key in (("watched", "at_epoch"), ("latest", "scanned_at_epoch")):
+            path = Path(t.state_dir(self.home)) / (name + ".json")
+            data = json.loads(path.read_text())
+            data[key] = now + 3650 * 86400
+            path.write_text(json.dumps(data))
+        self.write("work/data", 200 * KB)
+        with patch.object(t, "_now", return_value=now):
+            self.assertEqual(self.watch()[0], 0)
+        self.assertEqual(len(self.log()), 2)
+        self.assertEqual(self.log()[-1]["moves"]["~/work"], 200 * KB)
+        self.assertEqual(t.load_ledger(self.home)["at_epoch"], now)
+        self.assertEqual(t.latest_scan(self.home)["scanned_at_epoch"], now)
+
+    def overlapping_watches(self, seconds):
+        t = self.tool
+        os.environ["XDG_STATE_HOME"] = self.outside
+        self.watch()
+        self.write("work/data", 200 * KB)
+        with patch.object(t, "_now", return_value=t._now() + 2):
+            first, _ = self.scan()
+        epoch = first["scanned_at_epoch"] + seconds
+        second = dict(first, scanned_at_epoch=epoch, scanned_at=t.iso(epoch))
+
+        def finish_first(*args, **kwargs):
+            with patch.object(t, "scan_home", return_value=first):
+                self.assertEqual(self.watch("--max-item-growth-gb", "0")[0], 3)
+            return second
+
+        newest = max(epoch, first["scanned_at_epoch"])
+        with patch.object(t, "scan_home", finish_first), patch.object(t, "_now", return_value=newest):
+            rc, out = self.watch("--max-item-growth-gb", "0")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.notes), 1)
+        self.assertEqual(t.latest_scan(self.home)["scanned_at_epoch"], newest)
+        self.assertEqual(t.load_ledger(self.home)["at_epoch"], newest)
+        return out
+
+    def test_second_watch_uses_the_record_written_during_its_walk(self):
+        self.overlapping_watches(1)
+        _, first, second = self.tool.read_change_log(self.home)
+        self.assertEqual(second["since_epoch"], first["at_epoch"])
+        self.assertEqual(second["moves"], {})
+
+    def test_older_watch_finishing_last_does_not_save_or_alert(self):
+        self.assertIn("already", self.overlapping_watches(-1))
+        self.assertEqual(len(self.tool.read_change_log(self.home)), 2)
+
+    def test_watches_started_together_save_only_once(self):
+        self.assertIn("already", self.overlapping_watches(0))
+        self.assertEqual(len(self.tool.read_change_log(self.home)), 2)
+
+    def test_watch_keeps_a_newer_manual_scan(self):
+        self.watch()
+        self.write("work/data", 200 * KB)
+        earlier, _ = self.scan()
+        self.run_tool("scan", "--json")
+        latest = self.tool.latest_scan(self.home)
+        with patch.object(self.tool, "scan_home", return_value=earlier), \
+                patch.object(self.tool, "run_origin", return_value=("cron", None, None)):
+            self.assertEqual(self.watch()[0], 0)
+        self.assertEqual(self.tool.latest_scan(self.home), latest)
+        self.assertEqual(self.log()[-1]["moves"]["~/work"], 200 * KB)
+        coverage = self.tool.load_coverage(self.home, "cron")
+        self.assertIsNotNone(coverage)
+        self.assertEqual(coverage["at_epoch"], earlier["scanned_at_epoch"])
+
+    def test_scan_and_watch_save_when_file_locks_are_unavailable(self):
+        self.write("Downloads/file")
+        for code in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            for command in (("scan", "--json"), ("watch", "--no-notify")):
+                with self.subTest(code=code, command=command), patch.object(
+                        self.tool.fcntl, "flock", side_effect=OSError(code, "unsupported")):
+                    rc, out = self.run_tool(*command)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIsNotNone(self.tool.latest_scan(self.home))
+                    if command[0] == "watch":
+                        self.assertEqual(self.tool.load_ledger(self.home)["at_epoch"],
+                                         self.log()[-1]["at_epoch"])
+
+    def test_scan_and_watch_do_not_ignore_other_lock_errors(self):
+        with patch.object(self.tool.fcntl, "flock", side_effect=OSError(errno.EIO, "I/O error")):
+            for command in (("scan", "--json"), ("watch", "--no-notify")):
+                with self.subTest(command=command):
+                    with self.assertRaises(OSError) as error:
+                        self.run_tool(*command)
+                    self.assertEqual(error.exception.errno, errno.EIO)
+                    self.assertIsNone(self.tool.latest_scan(self.home))
+
+    def test_new_baseline_after_a_manual_scan_is_not_the_first_watch(self):
+        self.watch()
+        for minimum in ("0", "200"):
+            self.run_tool("scan", "--json")
+            os.unlink(self.tool.ledger_path(self.home))
+            rc, out = self.watch("--min-free-gb", minimum)
+            self.assertIn(rc, (0, 3), out)
+            for text in (out, self.watch("--log", "1")[1]):
+                self.assertNotIn("first run", text.lower())
+                self.assertIn("this version compares from this run on", text.lower())
+
+    def test_damaged_records_are_reported_once_and_replaced(self):
+        self.write("Downloads/a")
+        self.watch()
+        self.watch()
+        state = Path(self.tool.state_dir(self.home))
+        for name, bad in (("watched", "garbage"), ("watched", ""), ("watched", "{}"),
+                          ("latest", "garbage"), ("previous", "[]"), ("first-seen", "null")):
+            path = state / (name + ".json")
+            path.write_text(bad)
+            rc, out = self.watch()
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out.count(path.name), 1, out)
+            self.assertIsInstance(json.loads(path.read_text()), dict)
+        for name, key in (("latest", "disk"), ("previous", "items"),
+                          ("first-seen", "items"), ("watched", "rows")):
+            path = state / (name + ".json")
+            data = json.loads(path.read_text())
+            del data[key]
+            path.write_text(json.dumps(data))
+            rc, out = self.watch() if name == "watched" else self.run_tool("scan", "--json")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out.count(path.name), 1, out)
+            self.assertIn(key, json.loads(path.read_text()))
+
+    def test_damaged_settings_stop_the_command(self):
+        for path, args in ((self.tool.private_path(self.home), ("watch",)),
+                           (self.tool.policy_path(self.home), ("policy", "show"))):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text("garbage")
+            self.assertEqual(self.run_tool(*args)[0], 2)
+            os.unlink(path)
+
+    def test_sync_complete_json_before_replacement(self):
+        path = Path(self.home) / "file.json"
+        path.write_text("before")
+
+        def sync(fd):
+            self.assertEqual(path.read_text(), "before")
+            self.assertEqual(os.fstat(fd).st_size, len(json.dumps({"a": 1}, indent=2) + "\n"))
+
+        with patch.object(os, "fsync", side_effect=sync) as fsync:
+            self.tool._write_json(str(path), {"a": 1})
+        fsync.assert_called_once()
 
     def test_a_quiet_run_logs_the_changes_and_says_one_line(self):
         self.write("Downloads/a.dmg", 200 * KB)

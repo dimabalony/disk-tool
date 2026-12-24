@@ -1,6 +1,6 @@
 ---
 name: disk-tool
-description: Walks the user through what fills their Mac's disk and cleans what rebuilds itself, only with their yes. Use when the user says "what's on my disk", "what's taking space", "my disk is full", "free up space", "clean my Mac", "clean caches", "what changed on my disk", "set up disk-tool", or asks about a disk-tool scan, policy or clean.
+description: Walks the user through what fills their Mac's disk and cleans what rebuilds itself, only with their yes. Use when the user says "what's on my disk", "what's taking space", "my disk is full", "free up space", "clean my Mac", "clean caches", "what changed on my disk", "why is my disk full again", "set up disk-tool", or asks about a disk-tool scan, policy or clean.
 ---
 
 # Disk walk-through
@@ -12,7 +12,22 @@ worktree's repository keeps for it, and what `git` reads during clean's checks),
 the network, and removes nothing without `clean --apply`. You never remove files yourself:
 no `rm`, no Finder, no other cleaners. Everything goes through the tool.
 
-## Every time
+## Where did the space go?
+
+For “why is my disk full again?” or what changed, run `disk-tool why` first.
+It reads the watch and clean logs without scanning. The default is seven days.
+Each `watch` compares with the last `watch`, even after a manual scan. Its record
+in `~/.local/state/disk-tool/watched.json` keeps sizes and what could be read.
+If the same part was readable twice, the tool can report changes there. A change
+inside a blocked folder can show up on the day it was read again. The log cannot
+date files seen for the first time or explain every change in coverage.
+Use `--since 30d` or a date like `--since 2026-01-31` for another period.
+Give free space then and now, what grew most and when, what came back and what
+is unexplained. Clean results are already included. Older entries only cover big
+changes. If the history answers the question, stop here. If there is too little
+history, say so and start the walk-through below.
+
+## Disk walk-through
 
 1. Run `disk-tool explain`. If its last line is `Last scan: never`, this is the first run:
    tell the user in at most five plain lines how it works (what it measures, what it never
@@ -24,6 +39,8 @@ no `rm`, no Finder, no other cleaners. Everything goes through the tool.
    and total size. Never look inside a private folder yourself (no `ls`, `du`, `find`),
    and never guess what it holds. `disk-tool private list` shows them;
    `disk-tool private add` works any time later too.
+   If `scan` or `watch` says the private folders changed during the scan, it saved
+   nothing. Run that command again with the new list.
 2. Run `disk-tool scan --json --time-limit 540` (give the shell call a 10-minute timeout).
    Never pass `--home`: that is for tests. macOS may show the user a prompt asking whether
    the terminal may open a folder; tell them before the scan that they can answer it or
@@ -35,13 +52,16 @@ no `rm`, no Finder, no other cleaners. Everything goes through the tool.
      partly (`last_time`): say it was measured now and skipped last time, never call it
      new or grown. `changes.kinds` already leaves it out.
    - Free space, and where the used space is (`disk`): home folder, the folders outside it
-     (`outside`: /Applications, /Library, /private/var, /opt …, each with its biggest
-     contents), and the rest it could not measure (other accounts, which it never looks
+     (`outside` includes /Applications, /Library, /Users/Shared, /private/var, /opt,
+     /usr/local and /System/Library/AssetsV2 for simulator systems, voices and updates),
+     and the rest it could not measure (other accounts, which it never looks
      into, and system data the account may not read). Free space is approximate: Finder
      also counts purgeable space as free. Mention local Time Machine snapshots if any.
    - Nothing outside the home folder is ever a clean candidate. If something there is big
      (Xcode in /Applications, Homebrew in /opt), say what it is and that removing it is
      the user's call, done with the app's own uninstaller or `brew`, not with this tool.
+   - Use `on_disk` for sizes. Copies share space, so `bytes` in Finder can be larger.
+     Where the disk cannot report sharing, each copy counts in full.
    - The biggest things, each with its kind in words: cache (comes back by itself),
      temporary, developer files, app data, your files, not in the catalog.
    - Say which space is cache and which is not.
@@ -86,8 +106,9 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
 
 ## Cleaning
 
-5. Run `disk-tool clean` (a dry run). Show its list and the total it frees, and what it
-   leaves alone and why. Some caches are cleaned part by part (Xcode DerivedData,
+5. Run `disk-tool clean` (a dry run). Show its list, what it leaves alone and why,
+   and the estimated space freed now and when the Trash is emptied. Shared space
+   returns with the last copy. Some caches are cleaned part by part (Xcode DerivedData,
    `~/.konan`, JetBrains, Swift packages, Gradle versions): the list names each part,
    and the parts in use stay. Build output goes only when its project is idle too.
    Git worktrees are `ask` until the user names them: `disk-tool policy set
@@ -172,7 +193,7 @@ after they gave the access, say so plainly and show what it printed. A run that 
 read folders the run before could lists them as *not readable this time*, never as shrunk or
 gone.
 
-An alert means free space is below 40 GB, dropped by more than 5 GB since the last scan,
+An alert means free space is below 40 GB, dropped by more than 5 GB since the last watch,
 or one item grew by more than 3 GB. Then `watch` exits with code 3 and shows a macOS
 notification naming the free space and the biggest causes; its last line counts the
 undecided items. An item set to keep still alerts when it grows past the limit. The
@@ -182,9 +203,8 @@ scheduled `watch` uses these default limits (`watch --min-free-gb N`, `--max-dro
 Schedule only through `disk-tool schedule`: never edit the crontab, run `launchctl` or add
 login items yourself.
 
-When the user asks what changed on the disk, or why space went, run `disk-tool watch --log`
-(last 10 runs; `--log N` for more) and tell them in plain words what changed and when. It
-does not scan. If it says there is no change log yet, run step 2 instead.
+Alerts name what grew most in seven days. For individual runs after `why`, use
+`disk-tool watch --log` (last 10 runs, `--log N` for more).
 
 When the user asks why space came back or what the last clean removed, run
 `disk-tool clean --log` (last 10 cleans, newest last, `--log N` for more). Say what

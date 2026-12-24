@@ -25,7 +25,7 @@ class ReportTest(HomeTestCase):
         self.write("Library/Locked/x")
         os.chmod(os.path.join(self.home, "Library/Locked"), 0)
         self.addCleanup(os.chmod, os.path.join(self.home, "Library/Locked"), 0o700)
-        self.tool._volume_used = lambda home: 900 * 1000 * 1000 * 1000
+        self.tool._volume_used = lambda home: (900 * 1000 * 1000 * 1000, {})
         result, _ = self.scan()
         d = result["disk"]
         self.assertEqual(d["home_measured"], result["measured_bytes"])
@@ -39,7 +39,7 @@ class ReportTest(HomeTestCase):
                               r"accounts\) or in the 1 folder not measured\.")
         self.assertIn("purgeable", out)
 
-        self.tool._volume_used = lambda home: None  # diskutil missing: the volume's numbers
+        self.tool._volume_used = lambda home: (None, {})  # diskutil missing: the volume's numbers
         result, _ = self.scan()
         self.assertIsNone(result["disk"]["data_volume_used"])
         self.assertEqual(result["disk"]["rest"],

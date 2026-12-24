@@ -183,7 +183,7 @@ class OutsideTest(HomeTestCase):
         os.environ[ROOT_ENV] = self.root
         os.environ[HANG_ENV] = "alice"  # if anything walked into alice, it would hang there
         self.tool._snapshot_count = lambda root: 3
-        self.tool._volume_used = lambda home: 50 * 1000 * 1000
+        self.tool._volume_used = lambda home: (50 * 1000 * 1000, {})
 
     def test_outside_summary_sizes_and_other_accounts_by_name_only(self):
         self.build()
@@ -213,6 +213,22 @@ class OutsideTest(HomeTestCase):
         self.assertIn("Local Time Machine snapshots: 3", out)
         self.assertRegex(out, r"Your data uses [0-9.]+ MB = [0-9.]+ KB in your home folder \+ "
                               r"[0-9.]+ MB in the folders outside it listed below \+ ")
+
+    def test_system_downloads_have_their_own_history(self):
+        path = "/System/Library/AssetsV2"
+        os.environ[ROOT_ENV] = self.root
+        self.tool.CHANGE_MIN_BYTES = 100 * KB
+        self.put(path[1:] + "/voices")
+        self.run_tool("watch", "--no-notify")
+        self.shift_clock(1)
+        self.put(path[1:] + "/simulator", 512 * KB)
+        self.run_tool("watch", "--no-notify")
+        locations = self.tool.latest_scan(self.home)["outside"]["locations"]
+        self.assertEqual([r["path"] for r in locations], [path])
+        before, after = self.tool.read_change_log(self.home)
+        self.assertEqual(after["boxes"][path], locations[0]["on_disk"])
+        self.assertEqual(after["boxes"][path] - before["boxes"][path], 512 * KB)
+        self.assertIn("524 KB  " + path, self.run_tool("why")[1])
 
     def test_nothing_outside_home_can_be_cleaned(self):
         self.build()

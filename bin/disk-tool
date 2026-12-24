@@ -4579,11 +4579,13 @@ def suggestions(home, scan, policy, lines, time_limit, stall_limit, named=None):
 
 def too_short(policy, lines):
     """Rules whose things keep coming back: [{"id", "removed", "came_back", "older_than_days"}].
-    Only what a rule removed that is still the same. id: also a kind, or a path."""
-    since = _now() - SHORT_DAYS * 86400
+    Only what a rule removed that is still the same, and nothing from the future: the clock may
+    have been set back. id: also a kind, or a path."""
+    now = _now()
+    since = now - SHORT_DAYS * 86400
     removed, back = (collections.Counter(
         (r["rule"]["from"], r["rule"]["name"], r["rule"]["days"]) for line in lines
-        for r in line.get(key, ()) if r["removed"] >= since and r.get("rule"))
+        for r in line.get(key, ()) if since <= r["removed"] <= now and r.get("rule"))
         for key in ("cleaned", "back"))
     out = []
     for which, count in removed.items():
@@ -4624,7 +4626,8 @@ def cmd_suggest(args, home):
                          indent=2, ensure_ascii=False))
         return 0
     if not found:
-        print(f"Nothing to suggest{' among the kinds it could check' if left_out else ''}: no rule "
+        checked = " among the kinds it could check" if left_out or unmeasured else ""
+        print(f"Nothing to suggest{checked}: no rule "
               "for a cache or a project folder that you have not decided yet would free "
               f"{fmt_bytes(SUGGEST_MIN_BYTES)} within {SUGGEST_WITHIN} days.")
     for n, s in enumerate(found, 1):
@@ -5404,13 +5407,14 @@ def chat_git_check(home, path, git_dirs, bare):
 
 
 MISPLACED = f"a {CACHE_TAG} counts only in a project or a hidden folder, and not in git's files"
+UNMARKED = f"its {CACHE_TAG} is gone, so nothing says that it is a cache"
 
 
 def marked_problem(home, rel, m, policy):
     """Why a folder that its own program marked as a cache must stay, or None. Its mark says
     nothing about a repository, an app or anything else in it that has a rule of its own."""
     if not _is_cache_tag(os.path.join(home, rel, CACHE_TAG)):
-        return f"its {CACHE_TAG} is gone, so nothing says that it is a cache"
+        return UNMARKED
     if m["git"] or m["app"]:
         return "it holds a git repository or an app"
     if _marked_place(home, tuple(rel.split("/"))) is None:
@@ -5481,18 +5485,24 @@ def last_commit(repo):
         return None
 
 
+def _before_us(ours, folder, changed):
+    """`changed`, the time of a folder, or the one before when our own move left it there."""
+    after, before = (ours or {}).get(folder, (None, None))
+    return before if changed == after else changed
+
+
 def project_activity(home, rel, time_limit, stall_limit, private, ours=None):
     """When anything in a project folder last changed outside .git and build output,
     read again now by the child walker (the same rule the scan uses): an epoch, or None
     when the walk could not see all of it. The time of the project folder itself counts too:
-    only that shows that a file in it was deleted. ours: {folder: its time once this clean had
-    moved something out of it}; that is no use of the project."""
+    only that shows that a file in it was deleted. ours: {folder: (its time once this clean had
+    moved something out of it, its time before)}; our move is no use of the project, so the
+    time before counts."""
     root = tuple(rel.split("/"))
     state = {"newest": 0.0, "ok": True}
 
     def count(name, newest):
-        if not ours or ours.get(name) != newest:
-            state["newest"] = max(state["newest"], newest)
+        state["newest"] = max(state["newest"], _before_us(ours, name, newest))
 
     def on_listing(r, ctx, msg):
         if ctx is None:
@@ -5777,8 +5787,11 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
         elif row["id"] in _PROJECT_IDS:
             project = project_of(scan, row["rel"]) or os.path.dirname(row["rel"])
         reason = in_use(row["id"], (os.path.basename(home), *project.split("/")) if project else key)
-        if marked and None in (project, _marked_place(home, key)):  # the look can take long
+        place = marked and _marked_place(home, key)  # again: the look can take long
+        if marked and None in (project, place):
             return MISPLACED
+        if marked and project != place:  # the look was for the project it had before
+            return "its project changed while the clean ran"
         if reason == LOOK_FAILED and row["kind"] == "cache" and not marked:
             return None
         return (f"a running program uses its project {disp(project)}" if project and reason == IN_USE
@@ -5890,8 +5903,12 @@ def check_again(home, scan, row, only, **how):
         return now["reason"]
     if not (now["identity"] and row["identity"] and _same_thing(now["identity"], row["identity"])):
         return REPLACED
-    return ("it changed while the clean ran"
-            if now["last_changed_epoch"] != row["last_changed_epoch"] else None)
+    if now["last_changed_epoch"] != row["last_changed_epoch"]:
+        return "it changed while the clean ran"
+    # Last, as git and the look at the running programs came after the plan read the mark.
+    if row["id"] == MARKED.id and not _is_cache_tag(os.path.join(row["path"], CACHE_TAG)):
+        return UNMARKED
+    return None
 
 
 KONAN_COMPILER = re.compile(r"^kotlin-native(?:-prebuilt)?-(?:macos|linux|windows|mingw)"
@@ -7265,6 +7282,15 @@ def _names_in(folder):
         return None
 
 
+def _changed(path):
+    """When it last changed, as the walker has it, or None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return _seconds(max(st.st_mtime_ns, st.st_ctime_ns))
+
+
 def cmd_clean(args, home):
     if args.log is not None:
         return show_clean_log(args, home)
@@ -7419,8 +7445,10 @@ def cmd_clean(args, home):
                 record(row, reason=row["reason"])
                 skipped.append(row)
                 continue
-        around = os.path.dirname(row["path"])
-        names = _names_in(around)  # before the last look: one of the two sees every change
+        around, folder = os.path.dirname(row["path"]), os.path.dirname(row["rel"])
+        # Before the last look, and the time after the names: one of them sees every change.
+        names = _names_in(around)
+        before = _changed(around)
         how, reason = None, check_again(home, scan, row, only, in_use=in_use, ours=ours,
                                         time_limit=args.time_limit, stall_limit=args.stall_limit)
         if reason is None and row["id"] == WORKTREE.id:
@@ -7431,10 +7459,10 @@ def cmd_clean(args, home):
             if "identity" in extra:
                 extra["looked"] = looked
         if how:
-            with contextlib.suppress(OSError):
-                st = os.stat(around)  # its time is ours when nothing else in it came or went
-                if names and _names_in(around) == names - {os.path.basename(row["path"])}:
-                    ours[os.path.dirname(row["rel"])] = _seconds(max(st.st_mtime_ns, st.st_ctime_ns))
+            after = _changed(around)  # its time is ours when nothing else in it came or went
+            if (names and None not in (before, after)
+                    and _names_in(around) == names - {os.path.basename(row["path"])}):
+                ours[folder] = after, _before_us(ours, folder, before)
         record(row, how, reason, extra)
         if how:
             row["done"] = how

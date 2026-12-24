@@ -324,6 +324,36 @@ class LastLookTest(HomeTestCase):
                 self.assertEqual(len(self.there(*both)), 1, out)
                 self.assertIn(f"its project ~/work/{name} was in use 0 days ago", out)
 
+    def test_our_own_move_does_not_hide_an_earlier_change(self):
+        """Somebody deletes a file after the plan, before the tool first looks at the folder."""
+        build = self.project("app", "build.gradle", "build")
+        with open(self.write("work/app/store/CACHEDIR.TAG", 0), "wb") as f:
+            f.write(self.tool.CACHE_TAG_START)
+        self.write("work/app/store/blob", 800 * 1024)  # goes before the build output
+        shutil.rmtree(os.path.join(self.home, "Library/Caches/first"))
+        self.run_tool("policy", "set", "marked-cache", "clean")
+        source, app = self.write("work/app/src.py", 10), os.path.join(self.home, "work/app")
+        remove_item, names_in = self.tool.remove_item, self.tool._names_in
+
+        def now():
+            os.utime(app, (time.time() + 40 * 86400,) * 2)
+
+        def deleted(folder):
+            if os.path.exists(source):
+                os.unlink(source)
+                now()
+            return names_in(folder)
+
+        def moved(*args, **kwargs):
+            how = remove_item(*args, **kwargs)
+            now()
+            return how
+        with patch.object(self.tool, "remove_item", moved), patch.object(
+                self.tool, "_names_in", deleted):
+            out = self.applied()
+        self.assertEqual(self.there("work/app/store", build), [build], out)
+        self.assertIn("its project ~/work/app was in use 0 days ago", out)
+
     def test_only_the_approved_thing_goes(self):
         """Another one that takes its place after the last look stays, whatever the Trash does."""
         rel, trash = "Library/Caches/example", os.path.join(self.home, ".Trash")

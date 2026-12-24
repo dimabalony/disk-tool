@@ -285,6 +285,48 @@ class Marked(HomeTestCase):
                 self.assertEqual(self.there("work/store", ".tool/store"), ["work/store"], out)
                 self.assertIn("counts only in a project or a hidden folder", out)
 
+    def at_the_last_look(self, rel, asked, change):
+        """What a clean says when `change` happens while the last look at `rel` asks `asked`."""
+        self.run_tool("scan")
+        self.run_tool("clean")
+        real, last = getattr(self.tool, asked), self.tool.check_again
+
+        def meanwhile(*args):
+            change()
+            return real(*args)
+
+        def check_again(home, scan, row, *args, **how):
+            with patch.object(self.tool, asked, meanwhile if row["rel"] == rel else real):
+                return last(home, scan, row, *args, **how)
+        with patch.object(self.tool, "check_again", check_again), patch.object(
+                self.tool, "LOOK_MAX_AGE", -1):
+            return self.run_tool("clean", "--apply")[1]
+
+    def test_a_mark_that_goes_while_git_is_asked(self):
+        self.rule()
+        self.shift_clock(40)
+
+        def overwrite():
+            with open(tag, "wb") as f:
+                f.write(b"x" * len(LINE))
+        for change in (lambda: os.unlink(tag), overwrite):
+            with self.subTest(change=change):
+                tag = self.mark("work/store")
+                out = self.at_the_last_look("work/store", "git_check", change)
+                self.assertEqual(self.there("work/store"), ["work/store"], out)
+                self.assertIn("its CACHEDIR.TAG is gone", out)
+
+    def test_another_project_after_the_look_at_programs(self):
+        self.rule()
+        self.shift_clock(40)
+        self.write("work/package.json", 10)
+        self.mark("work/sub/store")
+        self.lsof(os.path.join(self.home, "work"))  # not in work/sub, which is a project too
+        out = self.at_the_last_look("work/sub/store", "files_in_use", lambda: os.unlink(
+            os.path.join(self.home, "work/sub/build.gradle")))
+        self.assertEqual(self.there("work/sub/store"), ["work/sub/store"], out)
+        self.assertIn("its project changed while the clean ran", out)
+
     def test_not_in_a_library_with_other_capitals(self):
         for top in ("library", "APPLICATIONS"):
             self.mark(f"{top}/tool/store")

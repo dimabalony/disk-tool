@@ -334,6 +334,7 @@ class Suggest(Projects):
             self.assertIn("Frees at least 6.0 MB today and at least 6.0 MB", self.run_tool("suggest")[1])
         rc, out = self.run_tool("suggest", "--time-limit", "0")
         self.assertIn("Not enough time to measure: gradle-build", out)
+        self.assertIn("Nothing to suggest among the kinds it could check", out)
 
 
     def record(self, *rows, days):
@@ -509,7 +510,7 @@ class Watched(Projects):
 
 
 class TooShort(HomeTestCase):
-    def rules(self, removed, back, ago=5, days=7, rule=None, later=0):
+    def rules(self, removed, back, ago=5, days=7, rule=None, later=0, back_ago=None):
         """What `suggest` says `later` days after the last line of the record."""
         self.tool._now = lambda: START + later * DAY
         self.run_tool("policy", "init")
@@ -520,7 +521,9 @@ class TooShort(HomeTestCase):
                  "rule": rule or {"from": "id", "name": "gradle-build", "days": days}}
                 for n in range(removed)]
         self.tool._append_line(self.tool.history_path(self.home),
-                               line(0, all=True, cleaned=rows, back=rows[:back]))
+                               line(0, all=True, cleaned=rows, back=[
+                                   dict(r, removed=START - (ago if back_ago is None else back_ago) * DAY)
+                                   for r in rows[:back]]))
         self.run_tool("scan")
         rc, out = self.run_tool("suggest", "--json")
         self.assertEqual(rc, 0, out)
@@ -541,6 +544,13 @@ class TooShort(HomeTestCase):
         # counted from today, also when no watch ran for long
         self.assertEqual(self.rules(10, 5, ago=20, later=100), [])
         self.assertEqual(len(self.rules(10, 5, ago=20, later=40)), 1)
+
+    def test_nothing_from_the_future(self):
+        self.assertEqual(len(self.rules(10, 5, ago=0)), 1)
+        with self.subTest("removed"):  # the clock was set back
+            self.assertEqual(self.rules(10, 5, ago=-1), [])
+        with self.subTest("came back"):
+            self.assertEqual(self.rules(10, 5, back_ago=-1), [])
 
     def test_the_rule_that_removed_it_is_the_one_that_is_too_short(self):
         def rule(place, name, days=7):

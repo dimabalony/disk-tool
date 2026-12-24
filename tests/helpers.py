@@ -96,6 +96,11 @@ class HomeTestCase(unittest.TestCase):
                 os.utime(os.path.join(root, name), (t, t))
         os.utime(top, (t, t))
 
+    def read_on(self, rel, day):
+        """As if the file was read `day` days from the real now, and macOS noted it."""
+        path = os.path.join(self.home, rel)
+        os.utime(path, (time.time() + day * 86400, os.lstat(path).st_mtime))
+
     def close(self, path):
         """Let nobody look at `path`, while the folder around it lists it as before."""
         subprocess.run(["/bin/chmod", "+a", "everyone deny readattr", path], check=True)

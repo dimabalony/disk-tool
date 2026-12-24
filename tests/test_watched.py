@@ -319,7 +319,7 @@ class Watched(HomeTestCase):
         def walk(root, roots, on_listing, *args, **kwargs):
             rel = ("Library",)
             on_listing(rel, roots[rel], {"x": [[name, "permission"] for name in failed],
-                                         "f": [size, 0, 1, size]})
+                                         "f": [size, 0, 1, size, 0]})
             return None, {}
 
         with patch.object(self.tool, "walk", walk):
@@ -464,7 +464,7 @@ class Watched(HomeTestCase):
 
     def private_readings(self, *messages):
         def walk(root, roots, on_listing, *args, **kwargs):
-            owner = on_listing((), None, {"e": [["work", 1, 0, 0, None, [], 0]]})["work"]
+            owner = on_listing((), None, {"e": [["work", 1, 0, 0, None, [], 0, 0]]})["work"]
             for message in messages:
                 on_listing(("work",), owner, {"p": message})
             return None, {}
@@ -477,7 +477,7 @@ class Watched(HomeTestCase):
         self.run_tool("private", "add", "work")
         self.run_day(item("work", 10000, "private"))
         for failed in ("small", "large"):
-            entries = [(name, "permission" if name == failed else None, 0, size, 0, 0, 1, 0, 0, 1, 0)
+            entries = [(name, "permission" if name == failed else None, 0, size, 0, 0, 1, 0, 0, 1, 0, 0)
                        for name, size in (("small", t.GB), ("large", 9 * t.GB))]
             with patch.object(t, "_entries", return_value=entries):
                 message = t._private_total(self.home, 0, None, None)
@@ -489,7 +489,7 @@ class Watched(HomeTestCase):
         self.assertNotIn("gap_mark", row)
 
     def test_a_vanished_private_entry_does_not_make_the_reading_partial(self):
-        gone = ("vanished", "gone", 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        gone = ("vanished", "gone", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         with patch.object(self.tool, "_entries", return_value=[gone]):
             self.assertEqual(self.tool._private_total(self.home, 0, None, None), (0, 0, 0, 0))
 

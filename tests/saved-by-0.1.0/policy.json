@@ -1,0 +1,152 @@
+{
+  "about": "Cleaning rules. keep = never touch. ask = list it so you decide. clean = remove when nothing in it changed for older_than_days (only when you run clean --apply). 'items' (catalog ids) override 'kinds'; 'paths' (one item, as a path under home) override both. 'user' and 'unknown' can never be clean.",
+  "kinds": {
+    "cache": {
+      "action": "ask"
+    },
+    "temp": {
+      "action": "ask"
+    },
+    "dev": {
+      "action": "ask"
+    },
+    "apps": {
+      "action": "ask"
+    },
+    "user": {
+      "action": "keep"
+    },
+    "private": {
+      "action": "keep"
+    },
+    "unknown": {
+      "action": "ask"
+    }
+  },
+  "items": {
+    "library-caches": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "homebrew-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "pip-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "yarn-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "cocoapods-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "go-build-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "swiftpm-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "jetbrains-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "chrome-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "safari-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "firefox-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "brave-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "edge-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "app-container-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "xcode-derived-data": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "simulator-caches": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "npm-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "npx-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "pnpm-store": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "pnpm-store-xdg": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "pnpm-store-old": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "yarn-berry-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "bun-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "uv-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "gradle-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "gradle-wrapper": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "maven-repo": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "cargo-registry": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "cargo-git": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "go-mod-cache": {
+      "action": "clean",
+      "older_than_days": 30
+    },
+    "cocoapods-repos": {
+      "action": "clean",
+      "older_than_days": 30
+    }
+  }
+}

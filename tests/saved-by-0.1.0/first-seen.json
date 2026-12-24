@@ -1,0 +1,96 @@
+{
+  "about": "When each item was first seen by a scan, and its size then. Kept by disk-tool for `disk-tool undecided`; safe to delete.",
+  "items": {
+    "notes": {
+      "first_seen_epoch": 1798101029.2926269,
+      "last_seen_epoch": 1801643429.2926269,
+      "first_bytes": 4001792,
+      "first_on_disk": 4001792,
+      "full_epoch": 1801643429.2926269,
+      "full_bytes": 4001792,
+      "full_on_disk": 4001792
+    },
+    "work/app/build": {
+      "first_seen_epoch": 1798101029.2926269,
+      "last_seen_epoch": 1801643429.2926269,
+      "first_bytes": 3002368,
+      "first_on_disk": 3002368,
+      "full_epoch": 1801643429.2926269,
+      "full_bytes": 5005312,
+      "full_on_disk": 5005312
+    },
+    "Library/Caches/example": {
+      "first_seen_epoch": 1798101029.2926269,
+      "last_seen_epoch": 1801557029.2926269,
+      "first_bytes": 2002944,
+      "first_on_disk": 2002944,
+      "full_epoch": 1801557029.2926269,
+      "full_bytes": 2002944,
+      "full_on_disk": 2002944
+    },
+    ".config": {
+      "first_seen_epoch": 1798101029.2926269,
+      "last_seen_epoch": 1801643429.2926269,
+      "first_bytes": 4096,
+      "first_on_disk": 4096,
+      "full_epoch": 1801643429.2926269,
+      "full_bytes": 4096,
+      "full_on_disk": 4096
+    },
+    "work": {
+      "first_seen_epoch": 1798101029.2926269,
+      "last_seen_epoch": 1801643429.2926269,
+      "first_bytes": 4096,
+      "first_on_disk": 4096,
+      "full_epoch": 1801643429.2926269,
+      "full_bytes": 4096,
+      "full_on_disk": 4096
+    },
+    "Library/Caches": {
+      "first_seen_epoch": 1798101029.2926269,
+      "last_seen_epoch": 1801643429.2926269,
+      "first_bytes": 0,
+      "first_on_disk": 0,
+      "full_epoch": 1801643429.2926269,
+      "full_bytes": 0,
+      "full_on_disk": 0
+    },
+    "Library": {
+      "first_seen_epoch": 1798101029.2926269,
+      "last_seen_epoch": 1801643429.2926269,
+      "first_bytes": 0,
+      "first_on_disk": 0,
+      "full_epoch": 1801643429.2926269,
+      "full_bytes": 0,
+      "full_on_disk": 0
+    },
+    ".local": {
+      "first_seen_epoch": 1798187429.2926269,
+      "last_seen_epoch": 1801643429.2926269,
+      "first_bytes": 32768,
+      "first_on_disk": 32768,
+      "full_epoch": 1801643429.2926269,
+      "full_bytes": 49152,
+      "full_on_disk": 49152
+    },
+    ".Trash/example": {
+      "first_seen_epoch": 1801643429.2926269,
+      "last_seen_epoch": 1801643429.2926269,
+      "first_bytes": 2002944,
+      "first_on_disk": 2002944,
+      "full_epoch": 1801643429.2926269,
+      "full_bytes": 2002944,
+      "full_on_disk": 2002944
+    },
+    ".Trash": {
+      "first_seen_epoch": 1801643429.2926269,
+      "last_seen_epoch": 1801643429.2926269,
+      "first_bytes": 0,
+      "first_on_disk": 0,
+      "full_epoch": 1801643429.2926269,
+      "full_bytes": 0,
+      "full_on_disk": 0
+    }
+  },
+  "started_epoch": 1798101029.2926269
+}

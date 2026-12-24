@@ -1,0 +1,313 @@
+"""Which rules are worth switching on, how many days they need, and which are too short."""
+
+import json
+import os
+import shutil
+import subprocess
+from unittest.mock import patch
+
+from helpers import HomeTestCase
+
+DAY = 86400
+MB = 10 ** 6
+START = 1.7e9
+CACHE = "work/tool/store"
+
+
+def line(day, *rows, **more):
+    return {"at_epoch": START + day * DAY, "items": [
+        {"path": f"~/{path}", "id": "gradle-build", "kind": "dev", "size": 0 if what == "gone" else 5,
+         "what": what, "last_changed": START + touched * DAY, "last_used": None}
+        for path, what, touched in rows], **more}
+
+
+class Days(HomeTestCase):
+    """What the record says about waiting, from made-up lines."""
+
+    def propose(self, *lines):
+        length, stats = self.tool.quiet_record(list(lines), {})
+        return self.tool.propose_days(length, stats.get("gradle-build", {}))
+
+    def things(self, count, quiet, again=0, length=60):
+        """`count` things last touched on day 0; `again` of them used after `quiet` days."""
+        return [line(0, *((f"a{n}/build", "first", 0) for n in range(count)), all=True),
+                line(quiet, *((f"a{n}/build", "used", quiet) for n in range(again))),
+                line(length)]
+
+    def test_7_days_when_at_most_one_in_20_was_used_again(self):
+        self.assertEqual(self.propose(*self.things(20, 8, 1)), (7, True))
+        self.assertEqual(self.propose(*self.things(39, 8, 1)), (7, True))
+
+    def test_14_and_30_days(self):
+        self.assertEqual(self.propose(*self.things(20, 8, 2)), (14, True))
+        self.assertEqual(self.propose(*self.things(20, 15, 2)), (30, True))
+
+    def test_none_when_even_30_days_are_not_enough(self):
+        self.assertEqual(self.propose(*self.things(20, 31, 2)), (None, True))
+
+    def test_used_again_exactly_on_the_day_counts(self):
+        self.assertEqual(self.propose(*self.things(20, 7, 2)), (14, True))
+        self.assertEqual(self.propose(*self.things(20, 6, 2)), (7, True))
+
+    def test_too_little_record_proposes_30(self):
+        self.assertEqual(self.propose(), (30, False))
+        self.assertEqual(self.propose(*self.things(19, 8)), (30, False))
+        # 20 things that were quiet for long before the record began: it has seen 6 days
+        self.assertEqual(self.propose(line(100, *((f"a{n}/build", "first", 0) for n in range(20))),
+                                      line(106)), (30, False))
+
+    def test_gone_after_its_quiet_days_was_not_needed(self):
+        lines = self.things(20, 8)
+        lines.insert(2, line(10, *((f"a{n}/build", "gone", 0) for n in range(20))))
+        self.assertEqual(self.propose(*lines), (7, True))
+        # another one at its place within 30 days: it was needed
+        for day, days in ((20, 30), (45, 7)):
+            back = line(day, *((f"a{n}/build", "new", day) for n in range(2)))
+            self.assertEqual(self.propose(*sorted(lines + [back], key=lambda e: e["at_epoch"]))[0],
+                             days, day)
+
+
+class Projects(HomeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.tool.SUGGEST_MIN_BYTES = 5 * MB
+        self.run_tool("policy", "init")
+
+    def project(self, name, size=3 * MB):
+        self.write(f"work/{name}/build.gradle", 10)
+        return self.write(f"work/{name}/build/out", size)
+
+
+class Suggest(Projects):
+    def store(self, rel=CACHE, size=6 * MB):
+        with open(self.write(rel + "/CACHEDIR.TAG", 0), "wb") as f:
+            f.write(b"Signature: 8a477f597d28d172789f06886806bc55\n")
+        return self.write(rel + "/blob", size)
+
+    def suggest(self, scan=True):
+        if scan:
+            self.run_tool("scan")
+        rc, out = self.run_tool("suggest", "--json")
+        self.assertEqual(rc, 0, out)
+        return json.loads(out)
+
+    def found(self, scan=True):
+        return {s["id"]: s for s in self.suggest(scan)["suggestions"]}
+
+    def test_what_it_says(self):
+        self.project("a")
+        self.project("b")
+        self.shift_clock(40)
+        s = self.found()["gradle-build"]
+        self.assertEqual((s["things"], s["older_than_days"], s["days_from_record"]), (2, 30, False))
+        self.assertAlmostEqual(s["frees"], 6 * MB, delta=50000)
+        self.assertEqual((s["frees_today"], s["at_least"]), (s["frees"], False))
+        out = self.run_tool("suggest")[1]
+        for text in ("1. Gradle build output, 2 folders", "next to `build.gradle`",
+                     "Frees 6.0 MB today and 6.0 MB within 7 days", "30 quiet days is a default",
+                     "Switch it on: disk-tool policy set gradle-build clean --older-than-days 30"):
+            self.assertIn(text, out)
+        with open(self.tool.policy_path(self.home)) as f:
+            self.assertNotIn("gradle-build", f.read())
+
+    def test_today_and_within_a_week(self):
+        self.project("a", 4 * MB)
+        path = self.project("b", 4 * MB)
+        self.shift_clock(40)
+        self.read_on("work/b/build/out", 14)  # 26 days ago: ripe in 4
+        s = self.found()["gradle-build"]
+        self.assertAlmostEqual(s["frees"], 8 * MB, delta=50000)
+        self.assertAlmostEqual(s["frees_today"], 4 * MB, delta=50000)
+        self.assertEqual((s["things_then"], s["things_today"]), (2, 1))
+        self.read_on("work/b/build/out", 20)
+        self.assertEqual(self.found(), {})
+        self.assertTrue(os.path.exists(path))
+
+    def test_too_small(self):
+        self.project("a", 4 * MB)
+        self.shift_clock(40)
+        self.assertEqual(self.found(), {})
+        self.assertIn("Nothing to suggest", self.run_tool("suggest")[1])
+
+    def test_a_rule_ends_it(self):
+        self.project("a", 6 * MB)
+        self.shift_clock(40)
+        self.assertEqual(set(self.found()), {"gradle-build"})
+        self.run_tool("policy", "set", "gradle-build", "keep")
+        self.assertEqual(self.found(), {})
+        self.run_tool("policy", "set", "gradle-build", "clean", "--older-than-days", "90")
+        self.assertEqual(self.found(), {})
+
+    def test_a_rule_ends_it_also_when_one_path_is_undecided(self):
+        self.project("a", 6 * MB)
+        self.run_tool("scan")
+        self.run_tool("policy", "set", "gradle-build", "clean", "--older-than-days", "90")
+        self.assertEqual(self.run_tool("policy", "set", "~/work/a/build", "ask")[0], 0)
+        self.shift_clock(40)
+        self.assertEqual(self.found(), {})
+
+    def test_a_path_with_its_own_rule_counts_for_nothing(self):
+        self.project("a", 6 * MB)
+        self.project("b", 3 * MB)
+        self.run_tool("scan")
+        self.run_tool("policy", "set", "~/work/b/build", "clean", "--older-than-days", "7")
+        self.shift_clock(40)
+        self.assertAlmostEqual(self.found()["gradle-build"]["frees"], 6 * MB, delta=50000)
+
+    def test_what_went_since_the_scan_frees_nothing(self):
+        path = self.project("a", 6 * MB)
+        self.shift_clock(40)
+        self.run_tool("scan")
+        os.unlink(path)
+        self.assertEqual(self.found(scan=False), {})
+
+    def test_never_what_the_tool_protects_or_the_user_must_opt_in_to(self):
+        self.project("a", 6 * MB)
+        self.shift_clock(40)
+        self.assertEqual(set(self.found()), {"gradle-build"})
+        entry = self.tool.ENTRIES["gradle-build"]
+        for more in ({"protected": True}, {"opt_in": True}):
+            with patch.dict(self.tool.ENTRIES, {entry.id: entry._replace(**more)}):
+                self.assertEqual(self.found(scan=False), {}, more)
+
+    def test_a_kept_path_is_left_out(self):
+        self.project("a", 3 * MB)
+        self.project("b", 3 * MB)
+        self.run_tool("scan")
+        rc, out = self.run_tool("policy", "set", "~/work/b/build", "keep")
+        self.assertEqual(rc, 0, out)
+        self.shift_clock(40)
+        self.assertEqual(self.found(), {})
+
+    def test_shared_copies_count_once(self):
+        self.project("a", 4 * MB)
+        self.write("work/b/build.gradle", 10)
+        os.makedirs(os.path.join(self.home, "work/b/build"))
+        subprocess.run(["/bin/cp", "-c", os.path.join(self.home, "work/a/build/out"),
+                        os.path.join(self.home, "work/b/build/out")], check=True)
+        self.shift_clock(40)
+        self.assertEqual(self.found(), {})  # 8 MB on paper
+        self.tool.SUGGEST_MIN_BYTES = 3 * MB
+        s = self.found()["gradle-build"]
+        self.assertAlmostEqual(s["frees"], 4 * MB, delta=50000)
+        self.assertAlmostEqual(s["on_paper"], 8 * MB, delta=50000)
+
+    def test_only_caches_and_project_folders(self):
+        t = self.tool
+        self.store()
+        self.write("notes/big", 9 * MB)
+        self.write("Documents/big", 9 * MB)
+        for e in t.CATALOG:  # one of everything the tool knows
+            if "*" not in e.pattern and not e.units:
+                self.write(e.pattern + "/some/blob", 6 * MB)
+        self.write("private/blob", 9 * MB)
+        self.run_tool("private", "add", "private")
+        with open(t.policy_path(self.home)) as f:
+            policy = json.load(f)
+        policy["items"] = {}
+        with open(t.policy_path(self.home), "w") as f:
+            json.dump(policy, f)
+        self.shift_clock(400)
+        found = self.found()
+        self.assertIn("marked-cache", found)
+        self.assertIn("npm-cache", found)
+        for item_id in found:
+            entry = t.ENTRIES[item_id]
+            self.assertTrue(entry.kind == "cache" or item_id in t._PROJECT_IDS, item_id)
+            self.assertFalse(entry.protected or entry.opt_in, item_id)
+
+    def test_out_of_time_says_at_least(self):
+        self.project("a", 6 * MB)
+        self.project("b", 6 * MB)
+        self.shift_clock(40)
+        self.run_tool("scan")
+        build_plan = self.tool.build_plan
+
+        def cut(*args, **kwargs):
+            plan, recent = build_plan(*args, **kwargs)
+            plan[0].update(remove=False, reason=self.tool.OUT_OF_TIME)
+            return plan, recent
+
+        with patch.object(self.tool, "build_plan", cut):
+            self.assertTrue(self.found(scan=False)["gradle-build"]["at_least"])
+            self.assertIn("Frees at least 6.0 MB today and at least 6.0 MB", self.run_tool("suggest")[1])
+        rc, out = self.run_tool("suggest", "--time-limit", "0")
+        self.assertIn("Not enough time to measure: gradle-build", out)
+
+
+class Watched(Projects):
+    def watch(self):
+        rc, out = self.run_tool("watch", "--no-notify", "--min-free-gb", "0", "--max-drop-gb", "9999")
+        self.assertEqual(rc, 0, out)
+        return "a rule for gradle-build would free" in out
+
+    def test_named_once_and_again_when_doubled(self):
+        self.project("a", 6 * MB)
+        self.watch()
+        self.shift_clock(40)
+        self.assertTrue(self.watch())
+        logged = self.tool.read_change_log(self.home)[-1]["suggestions"]
+        self.assertEqual([(s["id"], s["older_than_days"]) for s in logged], [("gradle-build", 30)])
+        self.assertIn("a rule for gradle-build would free", self.run_tool("watch", "--log")[1])
+        self.assertFalse(self.watch())
+        self.project("b", 5 * MB)
+        self.assertFalse(self.watch())
+        self.project("c", 2 * MB)
+        self.assertTrue(self.watch())
+        self.assertFalse(self.watch())
+
+    def test_not_named_with_a_rule(self):
+        self.project("a", 6 * MB)
+        self.run_tool("policy", "set", "gradle-build", "keep")
+        self.shift_clock(40)
+        self.assertFalse(self.watch())
+
+    def test_it_raises_no_alert_and_a_broken_one_costs_nothing(self):
+        self.project("a", 6 * MB)
+        self.shift_clock(40)
+        told = []
+        self.tool.notify = lambda *args: told.append(args)
+        with patch.object(self.tool, "suggestions", side_effect=RuntimeError("broken")):
+            rc, out = self.run_tool("watch", "--min-free-gb", "0", "--max-drop-gb", "9999")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("could not look for suggestions: broken", out)
+        rc, out = self.run_tool("watch", "--min-free-gb", "0", "--max-drop-gb", "9999")
+        self.assertEqual((rc, told), (0, []))
+        self.assertIn("a rule for gradle-build would free", out)
+        # and in an alert, the notification is as before
+        self.run_tool("watch", "--min-free-gb", "9999999")
+        self.assertEqual(len(told), 1)
+        self.assertNotIn("gradle", str(told))
+
+
+class TooShort(HomeTestCase):
+    def rules(self, removed, back, ago=5, days=7):
+        self.run_tool("policy", "init")
+        self.run_tool("policy", "set", "gradle-build", "clean", "--older-than-days", str(days))
+        shutil.rmtree(self.tool.state_dir(self.home), ignore_errors=True)
+        rows = [{"path": f"~/work/a{n}/build", "id": "gradle-build", "size": 5, "days": 3,
+                 "removed": START - ago * DAY} for n in range(removed)]
+        self.tool._append_line(self.tool.history_path(self.home),
+                               line(0, all=True, cleaned=rows, back=rows[:back]))
+        self.run_tool("scan")
+        rc, out = self.run_tool("suggest", "--json")
+        self.assertEqual(rc, 0, out)
+        return json.loads(out)["rules_that_look_too_short"]
+
+    def test_more_than_one_in_five_of_ten(self):
+        self.assertEqual(self.rules(10, 3), [
+            {"id": "gradle-build", "removed": 10, "came_back": 3, "older_than_days": 7}])
+        out = self.run_tool("suggest")[1]
+        self.assertIn("gradle-build (after 7 days): 3 of 10 things removed", out)
+        self.assertIn("policy set gradle-build clean --older-than-days 14", out)
+        self.assertEqual(self.rules(10, 2), [])
+        self.assertEqual(self.rules(9, 9), [])
+
+    def test_only_the_last_60_days(self):
+        self.assertEqual(len(self.rules(10, 5, ago=60)), 1)
+        self.assertEqual(self.rules(10, 5, ago=61), [])
+
+    def test_only_rules_that_clean(self):
+        self.rules(10, 5)
+        self.run_tool("policy", "set", "gradle-build", "keep")
+        self.assertNotIn("too short", self.run_tool("suggest")[1])

@@ -1,0 +1,360 @@
+{
+  "tool": "disk-tool",
+  "version": "0.1.0",
+  "home": "@HOME@",
+  "scanned_at": "2027-02-02T16:30:29+08:00",
+  "scanned_at_epoch": 1801557029.2926269,
+  "seconds": 0.1,
+  "complete": true,
+  "timed_out": false,
+  "incomplete_reason": null,
+  "disk": {
+    "total": 500000000000,
+    "free": 200000000000,
+    "used": 300000000000,
+    "data_volume_used": null,
+    "volumes": {},
+    "home_measured": 11063296,
+    "outside_measured": null,
+    "rest": 299988936704,
+    "system_and_other_volumes": null,
+    "not_measured_count": 0,
+    "note": "Approximate. Free space here does not count purgeable space; Finder does, so Finder can show more free space."
+  },
+  "measured_bytes": 11063296,
+  "outside": {
+    "scanned": false
+  },
+  "not_reached": [],
+  "private": [],
+  "catalog": {
+    "library-caches": 1108120477,
+    "homebrew-cache": 4017425861,
+    "pip-cache": 3098666443,
+    "yarn-cache": 1348253059,
+    "cocoapods-cache": 1198310536,
+    "go-build-cache": 3503678567,
+    "swiftpm-cache": 3971611005,
+    "jetbrains-cache": 3351002811,
+    "chrome-cache": 3282050266,
+    "safari-cache": 499879613,
+    "firefox-cache": 607556248,
+    "brave-cache": 47954171,
+    "edge-cache": 2143091607,
+    "app-container-cache": 1129859437,
+    "xcode-derived-data": 1488679372,
+    "simulator-caches": 1933115166,
+    "npm-cache": 285896216,
+    "npx-cache": 3329867604,
+    "pnpm-store": 2778454570,
+    "pnpm-store-xdg": 2950666180,
+    "pnpm-store-old": 470156184,
+    "yarn-berry-cache": 2792134981,
+    "bun-cache": 4169725164,
+    "uv-cache": 2503235621,
+    "xdg-cache": 2771908400,
+    "gradle-cache": 1208113601,
+    "gradle-wrapper": 3229171438,
+    "maven-repo": 2892670585,
+    "cargo-registry": 955452095,
+    "cargo-git": 2812783885,
+    "go-mod-cache": 1324012447,
+    "cocoapods-repos": 2197579784,
+    "trash": 3566990402,
+    "gradle-tmp": 218263260,
+    "logs": 3279388105,
+    "device-support": 144770485,
+    "simulator-device": 4213509421,
+    "xcode-previews": 4047615182,
+    "orca-chat-scratch": 244317348,
+    "xcode-archives": 3816558569,
+    "android-sdk": 704809047,
+    "android-avd": 938143598,
+    "nvm-versions": 559501139,
+    "pyenv-versions": 834507573,
+    "konan": 3168418695,
+    "rustup-toolchains": 3950791904,
+    "huggingface": 2011407087,
+    "lm-studio": 2462686831,
+    "lm-studio-home": 2887870247,
+    "ollama": 2820064601,
+    "docker-desktop": 2543288293,
+    "colima": 748090732,
+    "lima": 702490897,
+    "orbstack": 2413709047,
+    "orbstack-data": 458997322,
+    "library-other": 4137837941,
+    "app-support": 3323607517,
+    "macos-aerials": 750221208,
+    "app-container": 1720188367,
+    "app-group-container": 2978075119,
+    "user-apps": 257607476,
+    "documents": 4231963032,
+    "desktop": 980884201,
+    "downloads": 2763992671,
+    "pictures": 3322938027,
+    "movies": 2505516643,
+    "music": 3235175603,
+    "icloud-drive": 1855827320,
+    "cloud-storage": 1943354229,
+    "device-backups": 4269263887,
+    "node-modules": 3980095944,
+    "python-venv": 2526871273,
+    "rust-target": 1040773871,
+    "swift-build": 1379755442,
+    "gradle-build": 2859057036,
+    "gradle-project-cache": 3022299254,
+    "cocoapods-pods": 2457655069,
+    "next-build": 4120561442,
+    "dart-tool": 3534144688,
+    "tox-envs": 4019767178,
+    "git-worktree": 3124956181,
+    "docker-volumes": 4014506265,
+    "docker-testcontainers": 378703321,
+    "moved-to-trash": 3286970264,
+    "unknown": 136507444,
+    "private": 136507444,
+    "/Applications": 1041634801,
+    "/Library": 1041634801,
+    "/Users/Shared": 1041634801,
+    "/private/var": 1041634801,
+    "/opt": 1041634801,
+    "/usr/local": 1041634801,
+    "/System/Library/AssetsV2": 1041634801
+  },
+  "kinds": {
+    "cache": 2002944,
+    "temp": 0,
+    "dev": 5005312,
+    "apps": 0,
+    "user": 0,
+    "private": 0,
+    "unknown": 4055040
+  },
+  "not_measured": [],
+  "kotlin_pins": [],
+  "kotlin_catalogs": [],
+  "projects": {
+    "work/app": {
+      "newest": 1798101029.292933,
+      "newest_all": 1798101029.435368,
+      "git": false,
+      "partial": false
+    }
+  },
+  "items": [
+    {
+      "rel": "work/app/build",
+      "path": "@HOME@/work/app/build",
+      "id": "gradle-build",
+      "kind": "dev",
+      "bytes": 5005312,
+      "on_disk": 5005312,
+      "last_changed": "2026-12-24T16:30:29+08:00",
+      "last_changed_epoch": 1798101029.435368,
+      "days_unchanged": 39,
+      "description": "Gradle build output. The next build makes it again.",
+      "comes_back": "a command brings it back",
+      "protected": false,
+      "partial": false,
+      "biggest_inside": [
+        {
+          "name": "(files)",
+          "bytes": 5005312,
+          "on_disk": 5005312
+        }
+      ]
+    },
+    {
+      "rel": "notes",
+      "path": "@HOME@/notes",
+      "id": "unknown",
+      "kind": "unknown",
+      "bytes": 4001792,
+      "on_disk": 4001792,
+      "last_changed": "2026-12-24T16:30:29+08:00",
+      "last_changed_epoch": 1798101029.298142,
+      "days_unchanged": 39,
+      "description": "Not in the catalog. Look at it and decide yourself.",
+      "comes_back": "does not come back",
+      "protected": false,
+      "partial": false,
+      "biggest_inside": [
+        {
+          "name": "big.bin",
+          "bytes": 4001792,
+          "on_disk": 4001792
+        }
+      ],
+      "whole_folder_bytes": 4001792,
+      "whole_folder_on_disk": 4001792,
+      "counted_elsewhere": {
+        "bytes": 0,
+        "on_disk": 0,
+        "by_kind": {},
+        "names": []
+      }
+    },
+    {
+      "rel": "Library/Caches/example",
+      "path": "@HOME@/Library/Caches/example",
+      "id": "library-caches",
+      "kind": "cache",
+      "bytes": 2002944,
+      "on_disk": 2002944,
+      "last_changed": "2026-12-24T16:30:29+08:00",
+      "last_changed_epoch": 1798101029.2948134,
+      "days_unchanged": 39,
+      "description": "An app's cache. The app rebuilds it when it needs it.",
+      "comes_back": "comes back by itself",
+      "protected": false,
+      "partial": false,
+      "biggest_inside": [
+        {
+          "name": "(files)",
+          "bytes": 2002944,
+          "on_disk": 2002944
+        }
+      ]
+    },
+    {
+      "rel": ".local",
+      "path": "@HOME@/.local",
+      "id": "unknown",
+      "kind": "unknown",
+      "bytes": 45056,
+      "on_disk": 45056,
+      "last_changed": "2026-12-24T16:30:29+08:00",
+      "last_changed_epoch": 1798101029.5478272,
+      "days_unchanged": 39,
+      "description": "Not in the catalog. Look at it and decide yourself.",
+      "comes_back": "does not come back",
+      "protected": false,
+      "partial": false,
+      "biggest_inside": [
+        {
+          "name": "state",
+          "bytes": 45056,
+          "on_disk": 45056
+        }
+      ],
+      "whole_folder_bytes": 45056,
+      "whole_folder_on_disk": 45056,
+      "counted_elsewhere": {
+        "bytes": 0,
+        "on_disk": 0,
+        "by_kind": {},
+        "names": []
+      }
+    },
+    {
+      "rel": ".config",
+      "path": "@HOME@/.config",
+      "id": "unknown",
+      "kind": "unknown",
+      "bytes": 4096,
+      "on_disk": 4096,
+      "last_changed": "2026-12-24T16:30:29+08:00",
+      "last_changed_epoch": 1798101029.3143196,
+      "days_unchanged": 39,
+      "description": "Not in the catalog. Look at it and decide yourself.",
+      "comes_back": "does not come back",
+      "protected": false,
+      "partial": false,
+      "biggest_inside": [
+        {
+          "name": "disk-tool",
+          "bytes": 4096,
+          "on_disk": 4096
+        }
+      ],
+      "whole_folder_bytes": 4096,
+      "whole_folder_on_disk": 4096,
+      "counted_elsewhere": {
+        "bytes": 0,
+        "on_disk": 0,
+        "by_kind": {},
+        "names": []
+      }
+    },
+    {
+      "rel": "work",
+      "path": "@HOME@/work",
+      "id": "unknown",
+      "kind": "unknown",
+      "bytes": 4096,
+      "on_disk": 4096,
+      "last_changed": "2026-12-24T16:30:29+08:00",
+      "last_changed_epoch": 1798101029.2929907,
+      "days_unchanged": 39,
+      "description": "Not in the catalog. Look at it and decide yourself.",
+      "comes_back": "does not come back",
+      "protected": false,
+      "partial": false,
+      "biggest_inside": [
+        {
+          "name": "app",
+          "bytes": 4096,
+          "on_disk": 4096
+        }
+      ],
+      "whole_folder_bytes": 5009408,
+      "whole_folder_on_disk": 5009408,
+      "counted_elsewhere": {
+        "bytes": 5005312,
+        "on_disk": 5005312,
+        "by_kind": {
+          "dev": 5005312
+        },
+        "names": [
+          "build"
+        ]
+      }
+    },
+    {
+      "rel": "Library/Caches",
+      "path": "@HOME@/Library/Caches",
+      "id": "library-other",
+      "kind": "apps",
+      "bytes": 0,
+      "on_disk": 0,
+      "last_changed": "2026-12-24T16:30:29+08:00",
+      "last_changed_epoch": 1798101029.294509,
+      "days_unchanged": 39,
+      "description": "App data and settings.",
+      "comes_back": "does not come back",
+      "protected": false,
+      "partial": false,
+      "biggest_inside": []
+    },
+    {
+      "rel": "Library",
+      "path": "@HOME@/Library",
+      "id": "unknown",
+      "kind": "unknown",
+      "bytes": 0,
+      "on_disk": 0,
+      "last_changed": "2026-12-24T16:30:29+08:00",
+      "last_changed_epoch": 1798101029.2944672,
+      "days_unchanged": 39,
+      "description": "Not in the catalog. Look at it and decide yourself.",
+      "comes_back": "does not come back",
+      "protected": false,
+      "partial": false,
+      "biggest_inside": [],
+      "whole_folder_bytes": 2002944,
+      "whole_folder_on_disk": 2002944,
+      "counted_elsewhere": {
+        "bytes": 2002944,
+        "on_disk": 2002944,
+        "by_kind": {
+          "cache": 2002944,
+          "apps": 0
+        },
+        "names": [
+          "example"
+        ]
+      }
+    }
+  ]
+}

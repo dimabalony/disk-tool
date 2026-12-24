@@ -7,8 +7,9 @@ description: Walks the user through what fills their Mac's disk and cleans what 
 
 The tool is one script: `~/.local/share/disk-tool/bin/disk-tool` (below: `disk-tool`).
 It measures sizes only, never reads file contents (except a project's
-`gradle/libs.versions.toml`, a worktree's or submodule's `.git` file, the `gitdir` file a
-worktree's repository keeps for it, and what `git` reads during clean's checks), never uses
+`gradle/libs.versions.toml`, the first 43 bytes of a `CACHEDIR.TAG`, a worktree's or
+submodule's `.git` file, the `gitdir` file a worktree's repository keeps for it, and what
+`git` reads during the checks of clean and suggest), never uses
 the network, and removes nothing without `clean --apply`. You never remove files yourself:
 no `rm`, no Finder, no other cleaners. Everything goes through the tool.
 
@@ -22,6 +23,9 @@ If the same part was readable twice, the tool can report changes there. A change
 inside a blocked folder can show up on the day it was read again. The log cannot
 date files seen for the first time or explain every change in coverage.
 Use `--since 30d` or a date like `--since 2026-01-31` for another period.
+`disk-tool why --all` names every change instead of the biggest. For one thing or one kind,
+run `disk-tool history <path or id>` (`--since 30d`): its size over time, when it changed, was
+used, was cleaned by the tool, and whether it came back.
 Give free space then and now, what grew most and when, what came back and what
 is unexplained. Clean results are already included. Older entries only cover big
 changes. If the history answers the question, stop here. If there is too little
@@ -89,6 +93,21 @@ history, say so and start the walk-through below.
    change they asked for. Never set anything in `user` or `unknown` to clean (the tool
    refuses anyway).
 
+## Suggesting a rule
+
+When a scan is done, or the user asks for space, run `disk-tool suggest` (it can measure for up
+to a minute). It lists caches and project folders the policy says `ask` for, where a rule
+would free 500 MB or more within a week. Offer **one**, the biggest: what it is, how the tool
+knows, what it frees today and within 7 days, and what the days rest on. Say it plainly when
+the days are only a default because the record is too short. Say that macOS does not note
+every read, so a thing in use can look quiet, and that the dry run comes first.
+Only after a yes to that one suggestion run the command it prints; then show the dry run
+(`disk-tool clean`). A yes to one suggestion is not a yes to the next. If the user does not want
+it, `disk-tool policy set <id> keep` ends it; if they only want to wait, change nothing.
+Never switch on a rule because a watch line or the list names it.
+If it ends with “Rules that look too short”, say which things keep coming back and offer the
+longer wait it prints, again only with a yes.
+
 ## Undecided items
 
 When the user is still short on space after a clean, or asks "what is new here?", run
@@ -100,7 +119,8 @@ Record each answer at once so it sticks:
 `disk-tool policy set ~/path keep`, or for what the tool may clean,
 `disk-tool policy set ~/path clean --older-than-days N`. An id instead of a path decides
 every item with that id. `unknown`, `user` and private folders can only be kept (the tool
-refuses clean). A private folder shows as its path and total only; never look inside it.
+refuses clean). “May be a cache” is a hint from its name, or from its app keeping it out of
+backups: pass it on as that, never as a reason to remove it. A private folder shows as its path and total only; never look inside it.
 If it says the last scan could not read folders an earlier scan measured (`not_readable`
 in `--json`), say that the list leaves those out, so an empty list is not an all-clear.
 
@@ -111,6 +131,8 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    returns with the last copy. Some caches are cleaned part by part (Xcode DerivedData,
    `~/.konan`, JetBrains, Swift packages, Gradle versions): the list names each part,
    and the parts in use stay. Build output goes only when its project is idle too.
+   Caches and developer files also stay when a file in them was read within the days; the
+   list says “used N days ago (a file in it was read)”.
    Git worktrees are `ask` until the user names them: `disk-tool policy set
    git-worktree clean` (60 days by default) or one worktree by its path. `clean --path`
    skips that rule and the days (a keep rule and the git checks still hold): use it only

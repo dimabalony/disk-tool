@@ -2,11 +2,13 @@
 """See what fills your home folder, and clean what rebuilds itself.
 
 One file, Python 3.9+ standard library only, made for macOS.
-It looks at sizes and dates only: it never opens your files and never uses the network.
+It looks at sizes and dates only: it never opens your files (`explain` names the few
+exceptions) and never uses the network.
 Run `explain` for the plain-words version.
 """
 
 import argparse
+import bisect
 import collections
 import contextlib
 import ctypes
@@ -107,7 +109,7 @@ def E(id, kind, pattern, returns, description, auto_clean=False, protected=False
 #   units       a container: `clean` judges and removes each folder inside it on its own.
 #               Each value is a folder under the row ("" = the row itself) whose direct
 #               subfolders are the units, such as one compiler version each. A unit goes when
-#               nothing in it changed for the rule's days; the rest stays. Files directly in
+#               nothing in it changed or was read for the rule's days; the rest stays. Files directly in
 #               the row or in a listed folder are never removed.
 #   opt_in      `clean` only when the policy names this row, never through its kind.
 CATALOG = [
@@ -344,13 +346,20 @@ TRASHED = E("moved-to-trash", "temp", "(moved to the Trash by this tool)", "no",
             "in the Trash, and nothing that changed or was replaced since.",
             opt_in=True, default_days=7)
 
+# A folder whose own program says that it is a cache, found by the file it left in it (see
+# bford.info/cachedir), in projects and in hidden folders of the home folder.
+CACHE_TAG = "CACHEDIR.TAG"
+CACHE_TAG_START = b"Signature: 8a477f597d28d172789f06886806bc55"
+MARKED = E("marked-cache", "cache", f"**/(folder with a {CACHE_TAG})", "auto",
+           "A folder its own program marked as a cache. The program makes again what it needs.")
+
 UNKNOWN = E("unknown", "unknown", "*", "no",
             "Not in the catalog. Look at it and decide yourself.")
 PRIVATE = E("private", "private", "*", "no",
             "Private folder: only its total size is measured; nothing inside is listed.")
 
 ENTRIES = {e.id: e for e in CATALOG + [p.entry for p in PROJECT_FOLDERS]
-           + [WORKTREE, DOCKER_VOLUMES, DOCKER_TESTCONTAINERS, TRASHED, UNKNOWN, PRIVATE]}
+           + [MARKED, WORKTREE, DOCKER_VOLUMES, DOCKER_TESTCONTAINERS, TRASHED, UNKNOWN, PRIVATE]}
 
 _BY_KEY = {}
 for _e in CATALOG:
@@ -479,6 +488,71 @@ def _attribute(path, common, volume, size):
     except (OSError, AttributeError):
         return None
     return None if failed else buf.raw[4:]
+
+
+def _notes_reads(home):
+    """Whether the disk `home` is on notes when a file is read."""
+    raw = _attribute(home, 0, 0x80004000, 4)  # ATTR_VOL_MOUNTFLAGS
+    return bool(raw) and not struct.unpack("=I", raw[:4])[0] & 0x10000000  # MNT_NOATIME
+
+
+def _leave_read_times():
+    """Reading a file moves its read time, which clean takes for a use of the file. Tell macOS
+    not to do that for this process and every one it starts (the walkers and git)."""
+    with contextlib.suppress(AttributeError):
+        _libc.setiopolicy_np(2, 0, 1)  # VFS_ATIME_UPDATES, for the process, off
+
+
+# git maps some files into memory, and that moves their read time all the same. So the tool
+# keeps when its own git ran and where (as a hash: the file names no folder). A read time from
+# then and there is no use.
+_git_ran = [[], set()]  # this run's: [start, end, start, end, ...], {mark of a repository}
+
+
+def git_times_path(home):
+    return os.path.join(state_dir(home), "git-times.json")
+
+
+def _own_git(home):
+    """[times, marks]. The times are sorted, so one in between is at an odd place."""
+    try:
+        with open(git_times_path(home)) as f:
+            times, marks = json.load(f)
+        if len(times) % 2 or times != sorted(map(float, times)):
+            times = []
+        marks = {str(m) for m in marks}
+    except (OSError, ValueError, TypeError):
+        times, marks = [], set()
+    times += _git_ran[0]
+    joined = []
+    for start, end in sorted(zip(times[::2], times[1::2])):
+        if joined and start - joined[-1] <= 1:
+            joined[-1] = max(joined[-1], end)
+        else:
+            joined += [start, end]
+    return [joined, sorted(marks | _git_ran[1])]
+
+
+def _save_own_git(home):
+    if _git_ran[0]:
+        times, marks = _own_git(home)
+        old = bisect.bisect(times, time.time() - HISTORY_DAYS * 86400) // 2 * 2
+        with contextlib.suppress(OSError):
+            _write_json(git_times_path(home), [times[old:], marks])
+        _git_ran[:] = [], set()
+
+
+def _repo_mark(path):
+    return hashlib.sha256(os.fsencode(path)).hexdigest()[:16]
+
+
+def _read_by_own_git(path, used, own_git):
+    """Whether our git read a file in the folder `path`: it ran at `used`, there or above."""
+    if not own_git or not bisect.bisect(own_git[0], used) % 2:
+        return False
+    while path != "/" and _repo_mark(path) not in own_git[1]:
+        path = os.path.dirname(path)
+    return path != "/"
 
 
 def _as_on_disk(home, rel):
@@ -622,7 +696,8 @@ def _check_record(name, data):
         for r in data["items"]:
             fields(r, rel=str, kind=str, id=str, description=str, bytes=number,
                    last_changed_epoch=type(None) if r["kind"] == "private" else number)
-            fields(r, optional=True, partial=bool, not_measured=number, whole_folder_bytes=number,
+            fields(r, optional=True, last_used_epoch=lambda n: n is None or number(n),
+                   partial=bool, not_measured=number, whole_folder_bytes=number,
                    whole_folder_on_disk=number, counted_elsewhere=dict, gap_mark=lambda n: type(n) is int)
             breakdown(r)
             if "counted_elsewhere" in r:
@@ -743,23 +818,25 @@ def _add_size(counts, key, size, disk):
 
 
 class Item:
-    __slots__ = ("rel", "entry", "bytes", "on_disk", "newest", "partial", "unreadable", "children",
+    __slots__ = ("rel", "entry", "bytes", "on_disk", "newest", "used", "partial", "unreadable", "children",
                  "grandchildren", "private_children", "not_measured", "gap_mark")
 
     def __init__(self, rel, entry):
         self.rel, self.entry = rel, entry
-        self.bytes, self.on_disk, self.newest = 0, 0, 0.0
+        self.bytes, self.on_disk, self.newest, self.used = 0, 0, 0.0, 0.0
         self.partial = self.unreadable = False
         self.not_measured = self.gap_mark = 0
         self.children = {}
         self.grandchildren = {} if entry is UNKNOWN else None
         self.private_children = []  # private folders inside: shown as one entry each
 
-    def add(self, rel, size, changed, disk):
+    def add(self, rel, size, changed, disk, used):
         self.bytes += size
         self.on_disk += disk
         if changed > self.newest:
             self.newest = changed
+        if used > self.used:
+            self.used = used
         depth = len(self.rel)
         if len(rel) > depth:
             key = rel[depth]
@@ -768,9 +845,9 @@ class Item:
                 key = "/".join(rel[depth:depth + 2])
                 _add_size(self.grandchildren, key, size, disk)
 
-    def add_files(self, folder, size, changed, disk):
+    def add_files(self, folder, size, changed, disk, used):
         """Plain files the walker summed for one folder."""
-        self.add(folder + ("(files)",), size, changed, disk)
+        self.add(folder + ("(files)",), size, changed, disk, used)
 
 
 def _refusal(exc):
@@ -818,7 +895,7 @@ _CONTAINS = {name: tuple(m for p in projects for m in p.contains)
              for name, projects in _PROJECT_BY_NAME.items()}
 _MARKER_FILES = {m for p in PROJECT_FOLDERS for m in p.next_to}  # always sent one by one
 
-# The one kind of file the tool reads: a Gradle version catalog, for the Kotlin version a
+# A file the tool reads: a Gradle version catalog, for the Kotlin version a
 # project pins (so `clean` keeps that Kotlin/Native compiler). Only small, local files in
 # a folder named gradle, outside ~/Library, ~/Applications and the Trash.
 VERSION_CATALOG = "libs.versions.toml"
@@ -899,6 +976,30 @@ def _read_version_catalog(path, st):
         return None
 
 
+def _is_cache_tag(path):
+    """Whether `path` is a plain file that starts with the line that marks a cache."""
+    try:
+        if os.lstat(path).st_flags & SF_DATALESS:
+            return False
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        return (stat.S_ISREG(os.fstat(fd).st_mode)
+                and os.read(fd, len(CACHE_TAG_START)) == CACHE_TAG_START)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _may_be_marked(rel):
+    """Where a marked cache is looked for: not the home folder or one directly in it, nor
+    ~/Library, ~/Applications, the Trash or an app bundle."""
+    return (len(rel) > 1 and rel[0] not in NO_READ_TOP
+            and not any(part.endswith(".app") for part in rel))
+
+
 def catalog_rel(project):
     return "/".join(x for x in (project, "gradle", VERSION_CATALOG) if x)
 
@@ -920,6 +1021,14 @@ def _slow_rank(rel):
 def _guarded(rel):
     """0 for ordinary folders, else the highest slow rank of the folder or one above it."""
     return max(_slow_rank(rel[:i]) for i in range(len(rel) + 1))
+
+
+_OWN_READS = {".git", CACHE_TAG, VERSION_CATALOG}
+
+
+def _own_read(folder, name):
+    """Whether this tool, or the git it starts, reads the file itself: no use of it."""
+    return name in (".git", CACHE_TAG) or (name == VERSION_CATALOG and folder[-1:] == ("gradle",))
 
 
 def _walks_into(sub, root, lim, skip_slow):
@@ -964,8 +1073,8 @@ class _Out:
 
 
 # Darwin sys/attr.h. The returned bitmap precedes the optional per-entry error,
-# then name, type, modification and change times, file id and type-specific fields.
-_COMMON = 0x80000000 | 1 | 8 | 0x400 | 0x800 | 0x2000000
+# then name, type, modification, change and read times, file id and type-specific fields.
+_COMMON = 0x80000000 | 1 | 8 | 0x400 | 0x800 | 0x1000 | 0x2000000
 _ERROR = 0x20000000
 _CLONES = 0x100 | 0x200 | 0x1000  # clone id, extended flags and reference count
 # Without asking for extended security, APFS can silently return attributes even
@@ -1026,16 +1135,17 @@ def _unpack_entries(buf, count):
         offset, n = struct.unpack_from("=iI", buf, pos)
         name = os.fsdecode(buf[pos + offset:pos + offset + n - 1])
         if error:
-            yield name, _refusal(OSError(error, "")), 0, 0, 0, 0, 0, 0, 0, 0, 0
+            yield name, _refusal(OSError(error, "")), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
             continue
         if common & _COMMON != _COMMON:
             raise OSError(errno.ENOTSUP, "incomplete attributes")
         if common & _SECURITY:
-            kind, m, mn, c, cn, ino = struct.unpack_from("=I4q8xQ", buf, pos + 8)
+            kind, m, mn, c, cn, a, an, ino = struct.unpack_from("=I6q8xQ", buf, pos + 8)
             pos += 8
         else:
-            kind, m, mn, c, cn, ino = struct.unpack_from("=I4qQ", buf, pos + 8)
-        pos += 52
+            kind, m, mn, c, cn, a, an, ino = struct.unpack_from("=I6qQ", buf, pos + 8)
+        pos += 68
+        used = a + an / 1e9 if kind == 1 else 0  # listing a folder moves its time
         if kind == 2 and dirs & 4:
             mount, = struct.unpack_from("=I", buf, pos)
             kind, links, size = (2 if mount & 1 else 1), 0, 0
@@ -1047,7 +1157,8 @@ def _unpack_entries(buf, count):
         else:
             raise OSError(errno.ENOTSUP, "missing mount or file attributes")
         clone, flags, refs = struct.unpack_from("=QQI", buf, pos) if ext == _CLONES else (0, 0, 0)
-        yield name, None, kind, size, m + mn / 1e9, c + cn / 1e9, links, ino, clone, refs, flags
+        yield (name, None, kind, size, m + mn / 1e9, c + cn / 1e9, links, ino, clone, refs, flags,
+               used)
 
 
 def _bulk_entries(path, out=None):
@@ -1072,11 +1183,12 @@ def _stat_entries(path, dev):
             try:
                 st = de.stat(follow_symlinks=False)
             except OSError as exc:
-                yield de.name, _refusal(exc), 0, 0, 0, 0, 0, 0, 0, 0, 0
+                yield de.name, _refusal(exc), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
                 continue
             kind = (1 if st.st_dev == dev else 2) if stat.S_ISDIR(st.st_mode) else 0
             yield (de.name, None, kind, st.st_blocks * 512, st.st_mtime, st.st_ctime,
-                   0 if kind else st.st_nlink, st.st_ino, 0, 0, 0)
+                   0 if kind else st.st_nlink, st.st_ino, 0, 0, 0,
+                   st.st_atime if stat.S_ISREG(st.st_mode) else 0)
 
 
 def _entries(path, dev, out=None):
@@ -1100,7 +1212,7 @@ def _private_total(path, dev, out, hang):
             while True:
                 time.sleep(3600)
         try:
-            for name, error, kind, size, _, _, links, ino, _, refs, flags in _entries(p, dev, out):
+            for name, error, kind, size, _, _, links, ino, _, refs, flags, _ in _entries(p, dev, out):
                 count += 1
                 if count % 1000 == 0:
                     out.send({"h": 1})
@@ -1137,7 +1249,7 @@ def walker_main(base):
     for line in sys.stdin:
         job = json.loads(line)
         lim, skip_slow, match = job.get("lim"), job.get("skip_slow", True), job.get("match")
-        prune, written = job.get("prune"), job.get("written")
+        prune, written, own_git = job.get("prune"), job.get("written"), job.get("own_git")
         describe = {tuple(r) for r in job.get("describe", ())}
         private = {_any_capitals(r) for r in job.get("private", ())}
         for root in (tuple(r) for r in job["roots"]):
@@ -1166,24 +1278,30 @@ def walker_main(base):
                     if kind == "dir" and st.st_dev != dev:
                         kind = "other-disk"
                     msg["self"] = [kind, st.st_blocks * 512,
-                                   st.st_mtime if written else max(st.st_mtime, st.st_ctime)]
+                                   st.st_mtime if written else max(st.st_mtime, st.st_ctime),
+                                   st.st_atime if kind == "file" and stat.S_ISREG(st.st_mode) else 0]
                     if kind != "dir":
                         if freeing and kind == "file":
                             msg["file"] = _file_share(path, st)
                         out.send(msg)
                         continue
-                rows, subdirs, files = [], [], [0, 0.0, 0, 0]
+                rows, subdirs, files = [], [], [0, 0.0, 0, 0, 0]
+                in_git = any(part.lower() == ".git" for part in rel)
                 try:
                     for count, entry in enumerate(_entries(path, dev, out), 1):
                         if count % 1000 == 0:
                             out.send({"h": 1})
-                        name, error, kind, size, mtime, ctime, links, ino, clone, refs, flags = entry
+                        (name, error, kind, size, mtime, ctime, links, ino, clone, refs, flags,
+                         used) = entry
                         if error:
                             if error != "gone":
                                 msg.setdefault("x", []).append([name, error])
                             continue
                         newest = mtime if written else max(mtime, ctime)
                         disk, own = _share(path, name, size, refs, flags)
+                        if used and (in_git or name in _OWN_READS and _own_read(rel, name)
+                                     or _read_by_own_git(path, used, own_git)):
+                            used = 0
                         if freeing and not kind and (links > 1 or refs > 1 or own < size):
                             msg.setdefault("shared", []).append(
                                 [name, ino, links, clone, refs, size, own])
@@ -1202,25 +1320,30 @@ def walker_main(base):
                                     msg["wt"] = 1
                             else:
                                 msg["kv"] = _read_version_catalog(file, st)
+                        if match and name == CACHE_TAG and not kind and _may_be_marked(rel):
+                            if _is_cache_tag(os.path.join(path, name)):
+                                msg["ct"] = 1
                         if kind:
                             markers = 0
                             if kind == 1 and name in _CONTAINS:
                                 markers = [m for m in _CONTAINS[name]
                                            if os.path.lexists(os.path.join(path, name, m))]
-                            rows.append([name, kind, size, newest, 0, markers, disk])
+                            rows.append([name, kind, size, newest, 0, markers, disk, 0])
                             if kind == 1:
                                 subdirs.append(rel + (name,))
                         elif (links > 1 or len(rel) < 3 or name in _MARKER_FILES
                               or name.lower() in (".git", "objects", "refs")
                               or (match and match_path(rel + (name,)))):
                             link = [dev, ino] if links > 1 else 0
-                            rows.append([name, 0, size, newest, link, 0, disk])
+                            rows.append([name, 0, size, newest, link, 0, disk, used])
                         else:
                             files[0] += size
                             files[2] += 1
                             files[3] += disk
                             if newest > files[1]:
                                 files[1] = newest
+                            if used > files[4]:
+                                files[4] = used
                 except OSError as exc:
                     msg["err"] = _refusal(exc)
                     out.send(msg)
@@ -1268,10 +1391,11 @@ class _Walker:
         sel.register(self.fd, selectors.EVENT_READ, self)
 
     def start(self, roots, lim, skip_slow, describe, match, private=(), prune=False,
-              written=False, freeing=False):
+              written=False, freeing=False, own_git=None):
         job = {"roots": [list(r) for r in roots], "lim": lim, "skip_slow": skip_slow,
                "describe": [list(r) for r in roots if r in describe], "match": match,
-               "private": [list(r) for r in private], "prune": prune, "written": written, "freeing": freeing}
+               "private": [list(r) for r in private], "prune": prune,
+               "written": written, "freeing": freeing, "own_git": own_git}
         data = (json.dumps(job) + "\n").encode()
         while data:
             data = data[os.write(self.proc.stdin.fileno(), data):]
@@ -1289,12 +1413,13 @@ class _Walker:
 
 def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_slow=True,
          match=False, first_lim=None, workers=None, on_no_answer=None, on_skipped=None,
-         on_progress=None, private=(), prune=False, written=False, freeing=False):
+         on_progress=None, private=(), prune=False, written=False, freeing=False, own_git=None):
     """Walk folders under `base` in child processes; never touch the file system here.
     prune: only subfolders on_listing returns are walked (children skip not_activity ones).
     written: "newest" is the last write only, not a new hard link or other permissions.
     Deleting another hard link of a file moves its change time too: a folder in the Trash
     with such files would wait there forever.
+    own_git: when the tool's own git read files (see _own_git).
 
     roots: {rel: ctx}. on_listing(rel, ctx, msg) returns {name: ctx} for subfolders.
     on_no_answer(rel, ctx, why, waited): a folder a child got stuck on ("no-answer") or
@@ -1345,12 +1470,12 @@ def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_
             batch = [rel]
             while normal and len(batch) < UNITS_PER_JOB and normal[0][1] == lim:
                 batch.append(normal.popleft()[0])
-            w.start(batch, lim, skip_slow, describe, match, private, prune, written, freeing)
+            w.start(batch, lim, skip_slow, describe, match, private, prune, written, freeing, own_git)
         if guarded and not any(w.busy for w in walkers):  # last, one at a time
             nxt = min(guarded, key=lambda unit: (_guarded(unit[0]), unit[0]))
             guarded.remove(nxt)
             idle_walker().start([nxt[0]], None, skip_slow, describe, match, private, prune,
-                                written, freeing)
+                                written, freeing, own_git)
 
     def skip(parent, why, test):
         dropped = []
@@ -1535,9 +1660,12 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
         if (msg.get("wt") and rel and rel not in items and _project_allowed(rel, owner)
                 and (owner is None or owner.rel != rel)):
             owner = items[rel] = Item(rel, WORKTREE)  # takes what is inside from the owner
+        if (msg.get("ct") and rel not in items
+                and (owner is None or owner.entry.kind == "user" or owner.entry is WORKTREE)):
+            owner = items[rel] = Item(rel, MARKED)
         in_output = owner is not None and owner.entry.id in _PROJECT_IDS
         own, every, is_project, hidden = 0.0, 0.0, bool(msg.get("g")), False
-        for name, kind, size, newest, link, markers, disk in rows:
+        for name, kind, size, newest, link, markers, disk, used in rows:
             crel = rel + (name,)
             if kind == 2:
                 not_measured.append({"rel": "/".join(crel), "reason": "other-disk"})
@@ -1575,13 +1703,13 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
                 else:
                     seen.add(key)
             target = child_owner if child_owner is not None else anchor(crel[0])
-            target.add(crel, size, newest, disk)
+            target.add(crel, size, newest, disk, used)
             stats["bytes"] += disk
             if kind == 1:
                 subs[name] = child_owner
         if "f" in msg:  # plain files summed by the child
-            size, newest, _count, disk = msg["f"]
-            (owner if owner is not None else anchor(rel[0])).add_files(rel, size, newest, disk)
+            size, newest, _count, disk, used = msg["f"]
+            (owner if owner is not None else anchor(rel[0])).add_files(rel, size, newest, disk, used)
             stats["bytes"] += disk
             every = max(every, newest)
             if not in_output:
@@ -1640,7 +1768,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
     cut, pending = walk(home, {(): None}, on_listing, time_limit - outside_budget, stall_limit,
                         match=True, first_lim=FIRST_DEPTH, private=private_rels,
                         on_no_answer=on_no_answer, on_skipped=on_skipped,
-                        on_progress=on_progress if progress else None)
+                        on_progress=on_progress if progress else None, own_git=_own_git(home))
 
     cut_why = (f"after the time limit ({_duration(time_limit)})" if cut == "time" else
                "because the tool's helper process did not start (is this Mac very busy?)")
@@ -1662,6 +1790,9 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
         if it.rel[0] in unknown and len(it.rel) > 1:
             nested.setdefault(it.rel[0], []).append(it)
     all_items = list(items.values()) + list(unknown.values())
+    if not _notes_reads(home):
+        for it in all_items:
+            it.used = 0.0
     records = [_record(it, home, started, nested.get(it.rel[0]) if it.entry is UNKNOWN else None)
                for it in all_items if not it.unreadable]
     records.sort(key=lambda r: -_disk(r))
@@ -1778,7 +1909,7 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
         if "x" in msg:
             blocked(m, rel, msg["x"])
         subs, depth = {}, len(loc)
-        for name, kind, size, _newest, link, _, disk in msg.get("e") or ():
+        for name, kind, size, _newest, link, _, disk, _used in msg.get("e") or ():
             if kind == 2:
                 continue
             if link:
@@ -1884,11 +2015,12 @@ def _base_record(it, home, now):
     if it.entry is PRIVATE:
         return {"rel": "/".join(it.rel), "path": os.path.join(home, *it.rel), "id": "private",
                 "kind": "private", "bytes": it.bytes, "on_disk": it.on_disk, "last_changed": None,
-                "last_changed_epoch": None, "days_unchanged": None,
+                "last_changed_epoch": None, "days_unchanged": None, "last_used": None,
                 "description": PRIVATE.description, "comes_back": RETURNS["no"],
                 "protected": True, "partial": it.partial, "not_measured": it.not_measured,
                 **({"gap_mark": it.gap_mark} if it.not_measured and it.gap_mark is not None else {}),
                 "biggest_inside": []}
+    used = min(it.used, now) or None  # a time in the future counts as now
     return {
         "rel": "/".join(it.rel),
         "path": os.path.join(home, *it.rel),
@@ -1898,6 +2030,8 @@ def _base_record(it, home, now):
         "last_changed": iso(it.newest) if it.newest else None,
         "last_changed_epoch": it.newest,
         "days_unchanged": days_since(it.newest, now) if it.newest else None,
+        "last_used": iso(used) if used else None,  # the last read macOS noted, None: not known
+        "last_used_epoch": used,
         "description": it.entry.description,
         "comes_back": RETURNS[it.entry.returns],
         "protected": it.entry.protected,
@@ -2787,30 +2921,53 @@ def _markedly_more(now, before):
     return now - before >= max(PRIVACY_JUMP_MIN, before)
 
 
-def append_change_log(home, entry):
-    path = change_log_path(home)
+def _append_line(path, entry):
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "a") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b"\n":  # a crash or a full disk cut the last one
+            f.write(b"\n")
+        f.write(json.dumps(entry, ensure_ascii=False).encode("utf-8", "surrogateescape") + b"\n")
 
 
-def read_change_log(home):
+def _read_lines(path):
     """All entries, oldest first. Lines that do not parse are skipped."""
     try:
-        with open(change_log_path(home)) as f:
+        with open(path, "rb") as f:
             lines = f.readlines()
     except FileNotFoundError:
         return None
     entries = []
     for line in lines:
         try:
-            entry = json.loads(line)
-        except ValueError:
+            entry = json.loads(line.decode("utf-8", "surrogateescape"))
+        except (ValueError, RecursionError):
             continue
         if isinstance(entry, dict):
             entries.append(entry)
     return entries
+
+
+def _write_lines(path, entries):
+    """Replace the file, all or nothing."""
+    _remove_temps(*os.path.split(path))
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        for e in entries:
+            f.write(json.dumps(e, ensure_ascii=False).encode("utf-8", "surrogateescape") + b"\n")
+        f.flush()
+        os.fsync(fd)
+    os.replace(tmp, path)
+
+
+def append_change_log(home, entry):
+    _append_line(change_log_path(home), entry)
+
+
+def read_change_log(home):
+    return _read_lines(change_log_path(home))
 
 
 def scrub_change_log(home, folder):
@@ -2833,13 +2990,7 @@ def scrub_change_log(home, folder):
             if _case(key.removeprefix("private:")).startswith(prefix):
                 del e["moves"][key]
         e["reasons"] = [t for t in e.get("reasons", []) if not _case(t).startswith(prefix)]
-    path = change_log_path(home)
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        for e in entries:
-            f.write(json.dumps(e, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    _write_lines(change_log_path(home), entries)
 
 
 def _free_text(e):
@@ -2940,7 +3091,13 @@ def _watch_notes(e):
     if e.get("fda_hint"):
         out.append(f"macOS kept {e['privacy_blocked']} folders closed to this run, many "
                    f"more than last time. {SCHEDULE_FDA_HINT}")
+    out.extend(_suggestion_lines(e))
     return out
+
+
+def _suggestion_lines(e):
+    return [f"Suggestion: a rule for {s['id']} would free {fmt_bytes(s['frees'])} within "
+            f"{SUGGEST_WITHIN} days; `{NAME} suggest` says more." for s in e.get("suggestions", ())]
 
 
 def notify(title, message):
@@ -3002,6 +3159,7 @@ def render_log(entries, n):
                            "size last time)")
         if e.get("fda_hint"):
             out.append(f"    {SCHEDULE_FDA_HINT}")
+        out.extend("    " + text for text in _suggestion_lines(e))
     return "\n".join(out)
 
 
@@ -3038,6 +3196,15 @@ def _chain(entries):
     return chain[::-1]
 
 
+def _named_by_history(home, entries):
+    """The same lines, each with every item the record names instead of the biggest few."""
+    record = {line["at_epoch"]: line["items"] for line in read_history(home)}
+    return [dict(e, items=[dict(path=r["path"], delta=r["change"],
+                                box=_box(dict(r, rel=r["path"][2:])))
+                           for r in record[e["at_epoch"]] if r.get("change")])
+            if "moves" in e and e["at_epoch"] in record else e for e in entries]
+
+
 def _movements(entries, private, all_items=False):
     """Add up the changes each line decided on; an older line has only its items."""
     daily = collections.defaultdict(collections.Counter)
@@ -3063,16 +3230,19 @@ def _movements(entries, private, all_items=False):
                 if "moves" not in e:
                     daily[key][day] += item["delta"]
     rows = []
-    for key, changes in daily.items():
+    # a line keeps no sum for a box that came out even
+    for key in list(names.keys() | daily.keys() if all_items else daily):
+        changes = daily[key]
         delta = round(sum(changes.values()))
-        if not delta:
+        if not delta and not (all_items and any(names[key].values())):
             continue
-        days = {d: round(n) for d, n in changes.items() if n * delta > 0}
+        days = {d: round(n) for d, n in changes.items() if n * delta > 0 or n and not delta}
         items = [dict(path=path, delta=round(n)) for path, n in names[key].items()
                  if n and (all_items or n * delta > 0)]
         items.sort(key=lambda r: -abs(r["delta"]))
         rows.append(dict(box=key, delta=delta, days=days,
-                         biggest_day=max(days, key=lambda d: abs(days[d])), items=items))
+                         biggest_day=max(days, key=lambda d: abs(days[d]), default=None),
+                         items=items))
     return sorted(rows, key=lambda r: (-abs(r["delta"]), r["box"]))
 
 
@@ -3094,7 +3264,8 @@ WHY_SMALL = "Small changes together"
 
 def _why(home, entries, full=False):
     first, last = entries[0], entries[-1]
-    rows = _movements(entries, load_private(home), all_items=full)
+    rows = _movements(_named_by_history(home, entries) if full else entries, load_private(home),
+                      all_items=full)
     small = [r for r in rows if abs(r["delta"]) < CHANGE_MIN_BYTES]
     if small and not full:
         rows = rows[:-len(small)]
@@ -3107,6 +3278,7 @@ def _why(home, entries, full=False):
                 free_now=last["free_now"], free_change=-used,
                 took=[r for r in rows if r["delta"] > 0],
                 gave_back=[r for r in rows if r["delta"] < 0],
+                balanced=[r for r in rows if not r["delta"]],
                 cleans=list(_recent_cleans(home, first["at_epoch"], last["at_epoch"])),
                 unexplained=used - sum(r["delta"] for r in rows),
                 snapshots=[e.get("boxes", {}).get("snapshots") for e in (first, last)],
@@ -3131,27 +3303,35 @@ def cmd_why(args, home):
     if len(entries) < 2:
         print(f"Need two watch entries in this period. `{NAME} watch` records one each run.")
         return 1
-    report = _why(home, entries, full=args.json)
+    report = _why(home, entries, full=args.json or args.all)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
     print(f"Free space: {fmt_bytes(report['free_before'])} on {report['since'][:10]} "
           f"-> {fmt_bytes(report['free_now'])} on {report['at'][:10]} "
           f"({fmt_bytes(report['free_change'], sign=True)}).")
-    for key, label in (("took", "What took space"), ("gave_back", "What gave space back")):
-        print(label + ":")
+    for key, label in (("took", "What took space"), ("gave_back", "What gave space back"),
+                       ("balanced", "What changed and came out even")):
         rows = report[key]
+        if key == "balanced" and not rows:
+            continue
+        print(label + ":")
         if not rows:
             print("  No recorded changes.")
-        shown = [r for r in rows if r["box"] != WHY_SMALL][:WHY_TEXT_TOP]
+        shown = [r for r in rows if r["box"] != WHY_SMALL][:None if args.all else WHY_TEXT_TOP]
         for row in shown:
             name = _box_name(row)
             print(f"  {fmt_bytes(abs(row['delta'])):>10}  {name}")
-            for item in row["items"][:3]:
+            for item in row["items"][:None if args.all else 3]:
                 if item["path"] != name:
-                    print(f"    {fmt_bytes(abs(item['delta'])):>10}  {item['path']}")
+                    # a change the other way than the whole row shows its sign
+                    against = item["delta"] * row["delta"] <= 0
+                    size = item["delta"] if against else abs(item["delta"])
+                    print(f"    {fmt_bytes(size, sign=against):>10}  {item['path']}")
             day = row["biggest_day"]
             n = len(row["days"])
+            if n == 0:
+                continue
             if n == 1:
                 print(f"    on {day}")
             else:
@@ -3206,6 +3386,20 @@ def cmd_watch(args, home):
     entry = watch_entry(base, result, ledger, steps, limits, earlier)
     if entry.get("baseline") and read_change_log(home):
         entry["note"] = NEW_BASELINE
+    lines = []
+    try:
+        lines = read_history(home)
+        line = history_line(home, lines, result, ledger, steps)
+        save_history(home, lines, line)
+        lines.append(line)
+    except Exception as exc:  # the next run compares with the last whole line
+        print(f"{NAME}: could not add this run to the record: {exc}", file=sys.stderr)
+    try:
+        new = new_suggestions(home, result, lines, args.stall_limit)
+        if new:
+            entry["suggestions"] = new
+    except Exception as exc:  # never worth a finished watch
+        print(f"{NAME}: could not look for suggestions: {exc}", file=sys.stderr)
     append_change_log(home, entry)
     _write_json(ledger_path(home), ledger)
     if not entry["alert"]:
@@ -3234,7 +3428,8 @@ def cmd_watch(args, home):
 ACTIONS = ("keep", "ask", "clean")
 POLICY_ABOUT = (
     "Cleaning rules. keep = never touch. ask = list it so you decide. clean = remove when "
-    "nothing in it changed for older_than_days (only when you run clean --apply). "
+    "nothing in it changed for older_than_days, and for caches and developer files nothing in "
+    "it was read either (only when you run clean --apply). "
     "'items' (catalog ids) override 'kinds'; 'paths' (one item, as a path under home) "
     "override both. 'user' and 'unknown' can never be clean.")
 
@@ -3348,7 +3543,7 @@ def _item_rel(home, arg):
     rel = _as_on_disk(home, rel)
     folder = _inside(rel, load_private(home))
     if folder and folder != rel:
-        raise PolicyError(f"{disp(folder)} is private: nothing inside it gets a rule")
+        raise PolicyError(f"{disp(folder)} is private: nothing inside it is named or gets a rule")
     return rel
 
 
@@ -3472,7 +3667,8 @@ def cmd_policy(args, home):
                   f" ({RETURNS[e.returns]}){flag}")
     print()
     print("keep = never touch. ask = list it so you decide. clean = remove when nothing in it "
-          "changed for N days, only when you run `clean --apply`.")
+          "changed for N days (caches and developer files: or was read, as far as macOS notes "
+          "it), only when you run `clean --apply`.")
     if not args.all:
         print(f"All item ids: `{NAME} policy show --all`.")
     return 0
@@ -3636,6 +3832,25 @@ def undecided_items(home, scan, policy):
     return rows
 
 
+MAYBE_CACHE_BYTES = 100 * MB
+
+
+def _maybe_cache(home, row):
+    """Why an undecided thing may be a cache, or None. A hint for the reader, never a reason
+    to clean it."""
+    if row["kind"] in ("cache", "private") or row.get("id") in _PROJECT_IDS:
+        return None
+    path = os.fsencode(os.path.join(home, *row["path"][2:].split("/")))
+    if _disk(row) < MAYBE_CACHE_BYTES:
+        return None
+    if _libc.getxattr(path, b"com.apple.metadata:com_apple_backup_excludeItem", None,
+                      ctypes.c_size_t(0), 0, 1) >= 0:  # XATTR_NOFOLLOW
+        return "its app keeps it out of backups"
+    if "cache" in row["path"].rsplit("/", 1)[-1].lower():
+        return "its name says so"
+    return None
+
+
 def undecided_summary(home, scan):
     """One line for the watch alert: how much is undecided."""
     try:
@@ -3671,6 +3886,8 @@ def cmd_undecided(args, home):
     if args.since is not None:
         rows = [r for r in rows if r["first_seen_epoch"] is not None
                 and r["first_seen_epoch"] >= args.since]
+    for r in rows:
+        r["may_be_a_cache"] = _maybe_cache(home, r)
     started = (load_first_seen(home) or {}).get("started_epoch")
     total = sum(_disk(r) for r in rows)
     unread = unread_since_earlier(home, scan)
@@ -3714,6 +3931,8 @@ def cmd_undecided(args, home):
             if r["grown_since_first_seen"]:
                 dates += f", {fmt_bytes(r['grown_since_first_seen'], sign=True)} since"
         print(f"  {fmt_bytes(_disk(r)):>10}  {r['path']}  ({what}{dates})")
+        if r["may_be_a_cache"]:
+            print(f"  {'':>10}  may be a cache: {r['may_be_a_cache']}")
     if n > UNDECIDED_TEXT_TOP:
         rest = rows[UNDECIDED_TEXT_TOP:]
         print(f"  ... and {len(rest)} more ({fmt_bytes(sum(_disk(r) for r in rest))})")
@@ -3721,6 +3940,504 @@ def cmd_undecided(args, home):
         print(note)
     print(f"Decide one: `{NAME} policy set <path> keep` (or ask, or clean --older-than-days N "
           "for what the tool may clean). An id instead of a path decides every item with it.")
+    return 0
+
+
+# ----------------------------------------------------------------------------- history
+# The record of every change: one line per watch, with what is new, gone or different since the
+# line before. The first line names everything, so the lines add up to how things are now.
+
+HISTORY_DAYS = 400
+CAME_BACK_DAYS = 30
+ENDED = ("gone", "merged")  # merged: still there, but counted with the folder around it
+
+
+def history_path(home):
+    return os.path.join(state_dir(home), "history.jsonl")
+
+
+def _hide_rows(rows, folders):
+    """A private folder is its path and total only, and nothing in it has a name."""
+    for r in rows:
+        folder = _inside(r["path"][2:], folders)
+        if folder is None:
+            yield r
+        elif folder == r["path"][2:] and r.get("what", "used") not in ("changed", "used"):
+            yield {**{k: r[k] for k in ("path", "size", "change", "what") if k in r},
+                   "id": "private", "kind": "private"}
+
+
+def _valid_line(line):
+    def number(n):
+        return type(n) in (int, float) and math.isfinite(n)
+
+    return (number(line.get("at_epoch")) and _shows(line["at_epoch"])
+            and all(isinstance(line.get(key, []), list) for key in ("items", "cleaned", "back"))
+            and all(isinstance(r, dict) and isinstance(r.get("path"), str)
+                    and isinstance(r.get("id"), str) and r["path"].startswith("~/")
+                    for key in ("items", "cleaned", "back") for r in line.get(key, ()))
+            and all(number(r.get("size")) and isinstance(r.get("what"), str)
+                    and isinstance(r.get("kind"), str) and number(r.get("change", 0))
+                    and all(r.get(k) is None or number(r[k]) for k in ("last_changed", "last_used"))
+                    for r in line.get("items", ()))
+            and all(number(r.get("removed")) for key in ("cleaned", "back")
+                    for r in line.get(key, ()))
+            and all(number(r.get("days")) for r in line.get("back", ())))
+
+
+def read_history(home, more_private=()):
+    """The lines of the record, oldest first, without what is private now."""
+    lines = [dict(line, items=line.get("items", [])) for line in _read_lines(history_path(home)) or ()
+             if _valid_line(line)]
+    private = [*load_private(home), *more_private]
+    if private:
+        for line in lines:
+            for key in ("items", "cleaned", "back"):
+                if key in line:
+                    line[key] = list(_hide_rows(line[key], private))
+    return lines
+
+
+def _history_state(lines):
+    """{path: its last row} of everything that was there at the last of `lines`."""
+    state = {}
+    for line in lines:
+        if line.get("all"):
+            state = {}
+        for r in line["items"]:
+            if r["what"] in ENDED:
+                state.pop(r["path"], None)
+            else:
+                state[r["path"]] = r
+    return state
+
+
+def _history_rows(home, state, scan, ledger, steps):
+    """What is different from `state`. next_ledger's steps say what really changed: a size that
+    is new only because it is read, or counted on its own, for the first time is "first"."""
+    unread, rows = _unread_now(scan), []
+    items = {r["rel"]: r for r in scan["items"] if r["rel"] in ledger["rows"]}
+    for rel, r in items.items():
+        old, step, size = state.get(disp(rel)), steps.get(rel), ledger["rows"][rel]["size"]
+        if max(size, old["size"] if old else 0) < LIST_MIN_BYTES:
+            continue
+        row = {"path": disp(rel), "id": r["id"], "kind": r["kind"], "size": size}
+        if r["kind"] != "private":
+            for key in ("last_changed", "last_used"):
+                t = r.get(key + "_epoch")
+                row[key] = int(t) if t else None
+                if old and r.get("partial"):  # what it could not read may be newer
+                    row[key] = max(row[key] or 0, old.get(key) or 0) or None
+        if old is None or size != old["size"]:
+            row["what"] = step.word if step else "first"
+            if step:
+                row["change"] = size - old["size"] if old else step.delta
+        elif row.get("last_changed") != old.get("last_changed"):
+            row["what"] = "changed"
+        elif row.get("last_used") != old.get("last_used"):
+            row["what"] = "used"
+        else:
+            continue
+        rows.append(row)
+    for path, old in state.items():
+        rel = path[2:]
+        if rel in items or unread(rel) or rel in ledger["rows"]:
+            continue
+        gone = rel in steps or _is_gone(os.path.join(home, *rel.split("/")))
+        rows.append(dict(old, size=0, change=-old["size"], what="gone") if gone else
+                    dict({k: v for k, v in old.items() if k != "change"}, what="merged"))
+    return rows
+
+
+def _rule_id(rel):
+    """The catalog id of a removed thing, for a clean log that does not name it."""
+    parts = tuple(rel.split("/"))
+    if parts[-1] in _PROJECT_BY_NAME:
+        return _PROJECT_BY_NAME[parts[-1]][0].entry.id
+    return next((e.id for n in range(len(parts), 0, -1) if (e := match_path(parts[:n]))), "unknown")
+
+
+def _cleaned_since(home, lines, now):
+    """What cleans removed that no line names yet, and what is there again (see `suggest`):
+    ([{"path", "id", "size", "removed"}], [{"path", "id", "removed", "days"}])."""
+    private = load_private(home)
+    known = {(r["path"], r["removed"]) for line in lines for r in line.get("cleaned", ())}
+    told = {(r["path"], r["removed"]) for line in lines for r in line.get("back", ())}
+    cleaned = []
+    for events in _clean_events(clean_log_path(home), []).values():
+        try:
+            at = int(datetime.datetime.fromisoformat(events[0]["started"]).timestamp())
+        except (ValueError, OverflowError, OSError):
+            continue
+        for r in (r for e in events[1:] for r in e["items"]):
+            path = r["name"]
+            if (r["kind"] == "path" and r.get("removed") and path.startswith("~/")
+                    and (path, at) not in known and 0 <= now - at <= HISTORY_DAYS * 86400
+                    and _inside(path[2:], private) is None):
+                cleaned.append({"path": path, "id": r.get("id") or _rule_id(path[2:]),
+                                "size": _disk(r) if r.get("bytes") is not None else None,
+                                "removed": at})
+    removals = {}
+    for r in [r for line in lines for r in line.get("cleaned", ())] + cleaned:
+        removals.setdefault(r["path"], []).append(r)
+    back = []
+    for path, rows in removals.items():
+        rows.sort(key=lambda r: r["removed"])
+        for r, later in zip(rows, rows[1:] + [None]):
+            if (path, r["removed"]) in told:
+                continue
+            there = later["removed"] if later else None  # removed again, so it had come back
+            if there is None:
+                try:
+                    born = os.lstat(os.path.join(home, *path[2:].split("/"))).st_birthtime
+                except OSError:
+                    continue
+                # made before the clean: somebody put it back
+                there = born if r["removed"] < born <= now else now
+            if there - r["removed"] <= CAME_BACK_DAYS * 86400:
+                back.append({"path": path, "id": r["id"], "removed": r["removed"],
+                             "days": days_since(r["removed"], there)})
+    return cleaned, back
+
+
+def history_line(home, lines, scan, ledger, steps):
+    """The line of one watch."""
+    line = {"at": scan["scanned_at"], "at_epoch": scan["scanned_at_epoch"],
+            "items": _history_rows(home, _history_state(lines), scan, ledger, steps)}
+    if not lines:
+        line["all"] = True
+    cleaned, back = _cleaned_since(home, lines, scan["scanned_at_epoch"])
+    return dict(line, **({"cleaned": cleaned} if cleaned else {}), **({"back": back} if back else {}))
+
+
+def save_history(home, lines, line):
+    """Add a line. When lines get too old, the first one that stays names everything instead."""
+    too_old = line["at_epoch"] - HISTORY_DAYS * 86400
+    first = next((n for n, old in enumerate(lines) if old["at_epoch"] >= too_old), len(lines))
+    if not first:
+        _append_line(history_path(home), line)
+        return
+    kept = lines[first:] + [line]
+    named = {r["path"] for r in kept[0]["items"]}
+    rest = [dict({k: v for k, v in r.items() if k != "change"}, what="first")
+            for path, r in _history_state(lines[:first]).items() if path not in named]
+    _write_lines(history_path(home), [dict(kept[0], all=True, items=kept[0]["items"] + rest)] + kept[1:])
+
+
+def _came_back_text(days):
+    return f"came back after {_days_text(days)}" if days else "came back the same day"
+
+
+def _path_history(lines, path):
+    """What happened to the thing at `path`, oldest first."""
+    def mine(rows):
+        return [r for r in rows if _case(r["path"]) == _case(path)]
+
+    out, last = [], None
+    for line in lines:
+        cleaned = mine(line.get("cleaned", ()))
+        back = [_came_back_text(r["days"]) for r in mine(line.get("back", ()))]
+        parts = [r for r in line.get("cleaned", ()) if _case(r["path"]).startswith(_case(path) + "/")]
+        out += [{"at_epoch": r["removed"], "size": 0, "what": ["cleaned by this tool"],
+                 **({"change": -r["size"]} if r.get("size") else {})} for r in cleaned]
+        for r in mine(line["items"]):
+            what = {"first": "measured anew" if last else "first measured", "new": "new", "gone": "gone",
+                    "merged": "counted with the folder around it"}.get(r["what"])
+            words = [what] if what else [word for key, word in (("last_changed", "changed"),
+                                                                ("last_used", "used"))
+                                         if r.get(key) != (last or {}).get(key) and (
+                                             # a new file has a read time too
+                                             word == "changed" or (r.get(key) or 0)
+                                             > (r.get("last_changed") or 0))] or ["changed"]
+            last = r
+            if r["what"] == "gone" and cleaned:
+                continue
+            out.append({"at_epoch": line["at_epoch"], "what": words + back,
+                        **{k: r[k] for k in ("size", "change", "last_changed", "last_used") if k in r}})
+            back = []
+        if back:
+            out.append({"at_epoch": line["at_epoch"], "what": back})
+        if parts:
+            out.append({"at_epoch": line["at_epoch"],
+                        "what": [f"{len(parts)} of its parts cleaned by this tool"]})
+    return sorted(out, key=lambda e: e["at_epoch"])
+
+
+def _kind_history(lines, ids, belongs):
+    """The same for all things of one id or kind: totals and counts per watch. ids: the last
+    known id of each path, which a new catalog may have changed."""
+    out, sizes = [], {}
+    for line in lines:
+        before, counts = sum(sizes.values()), collections.Counter()
+        if line.get("all"):
+            sizes = {}
+        for r in line["items"]:
+            if not belongs(ids.get(r["path"], r["id"])):
+                continue
+            if r["what"] in ENDED:
+                sizes.pop(r["path"], None)
+            else:
+                sizes[r["path"]] = r["size"]
+            counts[{"first": "first measured", "grown": "changed", "shrunk": "changed",
+                    "merged": "counted elsewhere"}.get(r["what"], r["what"])] += 1
+        counts["cleaned by this tool"] = sum(belongs(r["id"]) for r in line.get("cleaned", ()))
+        counts["came back"] = sum(belongs(r["id"]) for r in line.get("back", ()))
+        size = sum(sizes.values())
+        if +counts:
+            out.append({"at_epoch": line["at_epoch"], "size": size, "things": len(sizes),
+                        "change": size - before if out else 0, "what": dict(+counts)})
+    return out
+
+
+def cmd_history(args, home):
+    lines = read_history(home)
+    if not lines:
+        print(f"No record yet. `{NAME} watch` adds one line each run.")
+        return 1
+    whole = args.target in KINDS or args.target in ENTRIES
+    if whole:
+        name = args.target
+        ids = {path: r["id"] for path, r in _history_state(lines).items()}
+        ids.update((disp(r["rel"]), r["id"]) for r in (latest_scan(home) or {}).get("items", ()))
+        rows = _kind_history(lines, ids, lambda i: i == name or (
+            name in KINDS and ENTRIES.get(i, UNKNOWN).kind == name))
+    else:
+        name = disp(_item_rel(home, args.target))
+        rows = _path_history(lines, name)
+    rows = [r for r in rows if args.since is None or r["at_epoch"] >= args.since]
+    if args.json:
+        for r in rows:
+            for key in ("last_changed", "last_used"):
+                if r.get(key):
+                    r[key] = iso(r[key])
+            r["at"] = iso(r.pop("at_epoch"))
+        print(json.dumps({"target": name, "record_since": iso(lines[0]["at_epoch"]),
+                          "since": iso(args.since) if args.since is not None else None,
+                          "entries": rows}, indent=2, ensure_ascii=False))
+        return 0
+    if not rows:
+        print(f"The record has nothing about {name}"
+              + (f" since {when(args.since)[:10]}." if args.since is not None else
+                 f" (it starts on {when(lines[0]['at_epoch'])[:10]})."))
+        return 1
+    print(f"{name}, from the record since {when(lines[0]['at_epoch'])[:10]}:")
+    for r in rows:
+        size = fmt_bytes(r["size"]) if "size" in r else ""
+        change = fmt_bytes(r["change"], sign=True) if r.get("change") else ""
+        what = r["what"]
+        if whole:
+            what = [f"{n} {word}" for word, n in what.items()] + [f"{r['things']} in all"]
+        elif "first measured" in what:
+            what = what + [f"{word} {when(r[key])[:10]}" for key, word in (
+                ("last_changed", "last changed"), ("last_used", "last used")) if r.get(key)]
+        print(f"  {when(r['at_epoch'])}  {size:>10}  {change:>10}  {', '.join(what)}")
+    return 0
+
+
+# ----------------------------------------------------------------------------- suggest
+
+SUGGEST_MIN_BYTES = 500 * MB
+SUGGEST_WITHIN = 7  # days: what a rule frees until then decides whether it is worth it
+SUGGEST_DAYS = (7, 14, 30)
+SUGGEST_THINGS = 20  # so many must have been quiet for the days before that says anything
+SUGGEST_USED_AGAIN = 20  # and at most one in so many of them was used again
+SUGGEST_TIME_LIMIT = 60
+SHORT_THINGS, SHORT_DAYS, SHORT_BACK = 10, 60, 5  # see too_short
+
+
+def _quiet_periods(lines):
+    """{path: [its id, [(seconds nothing touched it, whether it was used after that)]]}. What
+    went away was not needed again, unless something is at its place again within 30 days."""
+    things = {}  # path -> [id, periods, last touched, when it went]
+    for line in lines:
+        at = line["at_epoch"]
+        for r in line["items"]:
+            touched = max(r.get("last_changed") or 0, r.get("last_used") or 0)
+            t = things.get(r["path"])
+            if r["what"] in ENDED:
+                if t and t[3] is None:
+                    t[3] = at
+                continue
+            if not touched:
+                continue
+            if t is None:
+                things[r["path"]] = [r["id"], [], touched, None]
+                continue
+            if t[3] is not None and at - t[3] > CAME_BACK_DAYS * 86400:
+                t[1].append((t[3] - t[2], False))
+                t[2] = touched
+            elif t[3] is not None or touched > t[2]:
+                touched = max(touched, t[3] or 0)
+                t[1].append((touched - t[2], True))
+                t[2] = touched
+            t[0], t[3] = r["id"], None
+    for t in things.values():
+        t[1].append(((lines[-1]["at_epoch"] if t[3] is None else t[3]) - t[2], False))
+    return {path: t[:2] for path, t in things.items()}
+
+
+def quiet_record(lines, ids):
+    """What the record says about waiting: (its days, {id: {days: [things that were quiet for
+    so long, how many of them were used again]}}). ids: what each path is called now."""
+    out = {}
+    for path, (item_id, periods) in _quiet_periods(lines).items():
+        item_id = ids.get(path, item_id)
+        for days in SUGGEST_DAYS:
+            after = [again for quiet, again in periods if quiet >= days * 86400]
+            row = out.setdefault(item_id, {d: [0, 0] for d in SUGGEST_DAYS})[days]
+            row[0] += bool(after)
+            row[1] += any(after)
+    return days_since(lines[0]["at_epoch"], lines[-1]["at_epoch"]) if lines else 0, out
+
+
+def propose_days(length, stats):
+    """(days, whether the record says so), or (None, True) when things are used again even after
+    the longest wait. A record shorter than the wait says nothing about it."""
+    known = False
+    for days in SUGGEST_DAYS:
+        things, again = stats.get(days, (0, 0))
+        known = length >= days and things >= SUGGEST_THINGS
+        if known and again * SUGGEST_USED_AGAIN <= things:
+            return days, True
+    return (None, True) if known else (SUGGEST_DAYS[-1], False)
+
+
+def _how_known(entry):
+    project = next((p for p in PROJECT_FOLDERS if p.entry is entry), None)
+    if project is None:
+        return (f"a file {CACHE_TAG} in the folder says so" if entry is MARKED else
+                f"its place, {_where(entry)}")
+    names = " or ".join(f"`{n}`" for n in project.names)
+    return f"a folder {names} " + (
+        "next to " + " or ".join(f"`{n}`" for n in project.next_to) if project.next_to else
+        "with " + " or ".join(f"`{n}`" for n in project.contains) + " in it")
+
+
+def suggestions(home, scan, policy, lines, time_limit, stall_limit, named=None):
+    """(rules worth switching on, ids there was no time to measure), biggest first. named: what
+    each id would have freed when it was last named; it counts again once that has doubled."""
+    named, end = named or {}, time.monotonic() + time_limit
+    now, week = _now(), SUGGEST_WITHIN * 86400
+    length, stats = quiet_record(lines, {disp(r["rel"]): r["id"] for r in scan["items"]})
+    found, unmeasured, todo = [], [], []
+    for entry in ENTRIES.values():
+        if (entry.kind != "cache" and entry.id not in _PROJECT_IDS or entry.protected
+                or entry.opt_in):
+            continue
+        rows = [r for r in scan["items"] if r["id"] == entry.id
+                and rule_for(policy, entry, r["rel"])["action"] == "ask"]
+        days, told = propose_days(length, stats.get(entry.id, {}))
+        if days is None:
+            continue
+        ripe = [r for r in rows if entry.units or days_since(
+            _quiet_since(entry, r["last_changed_epoch"], r.get("last_used_epoch")), now + week) >= days]
+        need = max(SUGGEST_MIN_BYTES, 2 * named.get(entry.id, 0))
+        size = sum(map(_disk, ripe))
+        if size >= need:  # else it cannot free that much, whatever a closer look says
+            todo.append((size, need, entry, rows, days, told))
+    for _size, need, entry, rows, days, told in sorted(todo, key=lambda t: -t[0]):
+        left = end - time.monotonic()
+        if left <= 0:
+            unmeasured.append(entry.id)
+            continue
+        rule = {"action": "clean", "older_than_days": days}
+        trial = dict(policy, items=dict(policy.get("items", {}), **{entry.id: rule}))
+        blocks, asked = {}, {r["rel"] for r in rows}
+        plan, _recent = build_plan(home, scan, trial, [], left, stall_limit, blocks=blocks,
+                                   now=now + week, ids={entry.id})
+        plan = [r for r in plan if r.get("part_of", r["rel"]) in asked]
+        then = [r for r in plan if r["remove"]]
+        today = [r for r in then if min(r["days_quiet"], r.get("project_idle_days", math.inf))
+                 - SUGGEST_WITHIN >= days]
+        cut = any(r["reason"] == OUT_OF_TIME for r in plan)
+        frees = _freed(then, blocks)
+        if frees < need:
+            if cut:
+                unmeasured.append(entry.id)
+            continue
+        title, _, rest = entry.description.partition(". ")
+        things, again = stats.get(entry.id, {}).get(days, (0, 0))
+        found.append({
+            "id": entry.id, "title": title.rstrip("."), "things": len(rows),
+            "how_it_knows": _how_known(entry), "after_that": rest or RETURNS[entry.returns] + ".",
+            "older_than_days": days, "days_from_record": told, "record_days": length,
+            "quiet_things": things, "used_again": again,
+            "frees": frees, "frees_today": _freed(today, blocks), "within_days": SUGGEST_WITHIN,
+            "on_paper": sum(r["bytes"] for r in then), "things_then": len(then),
+            "things_today": len(today), "at_least": cut or _minimum(then, blocks),
+            "command": f"{NAME} policy set {entry.id} clean --older-than-days {days}"})
+    return sorted(found, key=lambda s: -s["frees"]), unmeasured
+
+
+def too_short(policy, lines):
+    """Rules whose things keep coming back: [{"id", "removed", "came_back", "older_than_days"}]."""
+    since = (lines[-1]["at_epoch"] if lines else 0) - SHORT_DAYS * 86400
+    removed, back = (collections.Counter(r["id"] for line in lines for r in line.get(key, ())
+                                         if r["removed"] >= since) for key in ("cleaned", "back"))
+    out = []
+    for item_id, count in removed.items():
+        rule = rule_for(policy, ENTRIES.get(item_id, UNKNOWN))
+        if rule["action"] == "clean" and count >= SHORT_THINGS and SHORT_BACK * back[item_id] > count:
+            out.append({"id": item_id, "removed": count, "came_back": back[item_id],
+                        "older_than_days": rule["older_than_days"]})
+    return sorted(out, key=lambda r: -r["came_back"])
+
+
+def new_suggestions(home, scan, lines, stall_limit):
+    """For a watch: the suggestions it has not named yet, or that would free twice as much now."""
+    named = {}
+    for e in read_change_log(home) or ():
+        named.update((s["id"], s["frees"]) for s in e.get("suggestions", ()))
+    policy = load_policy(home, required=False) or default_policy()
+    found, _ = suggestions(home, scan, policy, lines, SUGGEST_TIME_LIMIT, stall_limit, named)
+    return [{k: s[k] for k in ("id", "older_than_days", "frees")} for s in found]
+
+
+def cmd_suggest(args, home):
+    scan = latest_scan(home)
+    if scan is None:
+        print(f"No scan yet. Run `{NAME} scan` first.")
+        return 1
+    policy = load_policy(home, required=False) or default_policy()
+    lines = read_history(home)
+    found, unmeasured = suggestions(home, scan, policy, lines, args.time_limit, args.stall_limit)
+    short = too_short(policy, lines)
+    if args.json:
+        print(json.dumps({"scanned_at": scan["scanned_at"], "suggestions": found,
+                          "not_enough_time_for": unmeasured, "rules_that_look_too_short": short},
+                         indent=2, ensure_ascii=False))
+        return 0
+    if not found:
+        print("Nothing to suggest: no rule for a cache or a project folder that you have not "
+              f"decided yet would free {fmt_bytes(SUGGEST_MIN_BYTES)} within {SUGGEST_WITHIN} days.")
+    for n, s in enumerate(found, 1):
+        days, more = s["older_than_days"], "at least " if s["at_least"] else ""
+        print(f"{n}. {s['title']}, {s['things']:,} folder{'s' if s['things'] != 1 else ''}")
+        print(f"   How it knows: {s['how_it_knows']}. {s['after_that']}")
+        print(f"   Frees {more if s['frees_today'] else ''}{fmt_bytes(s['frees_today'])} today and "
+              f"{more}{fmt_bytes(s['frees'])} within {s['within_days']} days if nobody uses them "
+              f"({fmt_bytes(s['on_paper'])} on paper).")
+        print(f"   After {days} quiet days {s['used_again']} of {s['quiet_things']} were used again "
+              f"(record of {_days_text(s['record_days'])})." if s["days_from_record"] else
+              f"   {days} quiet days is a default: the record ({_days_text(s['record_days'])}) is "
+              "too short to say when they are used again.")
+        print(f"   Switch it on: {s['command']}")
+        print()
+    if found:
+        print("What a clean removes goes to the Trash first; the space is free once that is empty. "
+              "macOS does not note every read, so something in use can look quiet: look at the dry "
+              f"run (`{NAME} clean`) before you apply it. `{NAME} policy set <id> keep` ends a "
+              "suggestion.")
+    if unmeasured:
+        print(f"Not enough time to measure: {', '.join(unmeasured)}.")
+    if short:
+        print("Rules that look too short:")
+    for r in short:
+        longer = next((d for d in (14, 30, 60, 90) if d > r["older_than_days"]), None)
+        rule = f"clean --older-than-days {longer}" if longer else "keep"
+        print(f"  {r['id']} (after {_days_text(r['older_than_days'])}): {r['came_back']} of "
+              f"{r['removed']} things removed in the last {SHORT_DAYS} days came back within "
+              f"{CAME_BACK_DAYS}. Longer: {NAME} policy set {r['id']} {rule}")
     return 0
 
 
@@ -3800,6 +4517,8 @@ def scrub_saved(home, folder):
                              and not _inside(catalog_rel(r["project"]), [folder])]
         _write_json(path, data)
     scrub_change_log(home, folder)
+    if os.path.exists(history_path(home)):  # what does not parse goes: it may name something
+        _write_lines(history_path(home), read_history(home, [folder]))
     ledger = saved(ledger_path(home))
     if ledger:
         ledger["rows"] = {k: r for k, r in ledger["rows"].items() if not hidden(k)}
@@ -3875,7 +4594,8 @@ def cmd_private(args, home):
 # ----------------------------------------------------------------------------- clean
 
 def _blank_measure():
-    return {"bytes": 0, "on_disk": 0, "shared": [], "newest": 0.0, "unreadable": False, "mount": False, "timeout": False,
+    return {"bytes": 0, "on_disk": 0, "shared": [], "newest": 0.0, "used": 0.0,
+            "unreadable": False, "mount": False, "timeout": False,
             "missing": False, "link": False, "no_answer": False, "private": False, "git": [],
             "bare": []}  # bare: maybe a bare git repository (see chat_git_check)
 
@@ -3895,6 +4615,9 @@ def unit_of(container, parents, rel):
     return None if unit in parents else container + unit
 
 
+MEASURE_AT_ONCE = 200
+
+
 def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), written=False):
     """Size, newest change and git folders of items, read by the child walker. For a
     container (units: {rel: unit parents}), also the same per unit, under "units".
@@ -3908,7 +4631,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
         res[r]["units"] = {}
     seen = {r: set() for r in rels}
     charged = {r: set() for r in rels}
-    todo = sorted(set(rels))
+    todo, own_git = list(dict.fromkeys(rels)), _own_git(home)
 
     def part(root, rel, is_dir=True):
         """Where a path's numbers go: its unit, or the item as a whole."""
@@ -3919,14 +4642,16 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
         return res[root]
 
     while todo:
-        # An item inside another item is measured in a later round, on its own.
-        batch = [r for r in todo if not any(o != r and r[:len(o)] == o for o in todo)]
+        # An item inside another item is measured in a later round, on its own. Not too many
+        # at once: when the time runs out, the rounds before are whole.
+        left = set(todo)
+        batch = [r for r in todo if not any(r[:n] in left for n in range(len(r)))][:MEASURE_AT_ONCE]
         todo = [r for r in todo if r not in batch]
 
         def on_listing(rel, root, msg):
             m = res[root]
             if "self" in msg:
-                kind, size, newest = msg["self"]
+                kind, size, newest, used = msg["self"]
                 m["bytes"] += size
                 if "file" in msg:
                     disk, info = msg["file"]
@@ -3935,7 +4660,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                         m["shared"].append(info + [size])
                 else:
                     m["on_disk"] += size
-                m["newest"] = max(m["newest"], newest)
+                m["newest"], m["used"] = max(m["newest"], newest), max(m["used"], used)
                 m["link"] = m["link"] or kind == "link"
                 m["mount"] = m["mount"] or kind == "other-disk"
             if "err" in msg:
@@ -3969,7 +4694,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                 p["shared"].append(info)
                 if p is not m:
                     m["shared"].append(info)
-            for name, kind, size, newest, link, _markers, disk in msg.get("e") or ():
+            for name, kind, size, newest, link, _markers, disk, used in msg.get("e") or ():
                 crel = rel + (name,)
                 p = part(root, crel, kind != 0)
                 if name.lower() == ".git":  # git finds .GIT too where the disk does
@@ -3985,7 +4710,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                 for t in ((m, p) if p is not m else (m,)):
                     t["bytes"] += size
                     t["on_disk"] += disk
-                    t["newest"] = max(t["newest"], newest)
+                    t["newest"], t["used"] = max(t["newest"], newest), max(t["used"], used)
                 if kind == 1:
                     subs[name] = root
             if "f" in msg:
@@ -3994,6 +4719,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                     t["bytes"] += msg["f"][0]
                     t["on_disk"] += msg["f"][3]
                     t["newest"] = max(t["newest"], msg["f"][1])
+                    t["used"] = max(t["used"], msg["f"][4])
             return subs
 
         def on_no_answer(rel, root, why, _waited):
@@ -4003,16 +4729,20 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
             for rel, root in rows:
                 part(root, rel)["no_answer"] = True
 
-        cut, _pending = walk(home, {r: r for r in batch}, on_listing,
+        cut, pending = walk(home, {r: r for r in batch}, on_listing,
                              max(0.0, deadline - time.monotonic()), stall_limit,
                              describe=True, skip_slow=False, on_no_answer=on_no_answer,
                              on_skipped=on_skipped,
                              private={tuple(f.split("/")) for f in private}, written=written,
-                             freeing=True)
+                             freeing=True, own_git=own_git)
         if cut:
-            for r in batch + todo:
+            for r in todo + list(pending.values()):
                 res[r]["timeout"] = cut
             break
+    if not _notes_reads(home):
+        for m in res.values():
+            for part in (m, *m.get("units", {}).values()):
+                part["used"] = 0.0
     return res
 
 
@@ -4061,13 +4791,18 @@ def _git_proc(repo, *argv, timeout=60):
                GIT_CEILING_DIRECTORIES=os.path.dirname(repo))
     hardening = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
                  "-c", "core.untrackedCache=false", "-c", "protocol.allow=never",
-                 "-c", "log.showSignature=false"]
+                 "-c", "log.showSignature=false",
+                 "-c", "core.bigFileThreshold=1"]  # reads most files instead of mapping them
+    started = time.time()
     try:
         return subprocess.run(["git"] + hardening + ["-C", repo] + list(argv),
                               capture_output=True, text=True, errors="surrogateescape",
                               env=env, timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
+    finally:
+        _git_ran[0].extend((started - 0.1, time.time() + 0.1))
+        _git_ran[1].add(_repo_mark(repo))
 
 
 def _git(repo, *argv):
@@ -4429,12 +5164,43 @@ def chat_git_check(home, path, git_dirs, bare):
     return reason
 
 
+def _quiet_since(entry, changed, used):
+    """The time the rule's days count from: the last change, and for caches and developer
+    files the last read macOS noted when that is later."""
+    by_use = entry.kind in ("cache", "dev") and entry is not WORKTREE
+    return max(changed, used or 0) if by_use else changed
+
+
+def _recent_text(changed, quiet, now):
+    days = days_since(quiet, now)
+    return (f"used {days} days ago (a file in it was read)" if quiet > changed
+            else f"changed {days} days ago")
+
+
+def _add_recent(recent, row, changed, quiet, days, now):
+    """Count what is too recent. What only its last use keeps is also named."""
+    recent["count"] += 1
+    recent["bytes"] += _disk(row)
+    if days_since(changed, now) >= days:
+        recent["only_used"].append({"rel": row["rel"], "bytes": row["bytes"], "on_disk": _disk(row),
+                                    "reason": _recent_text(changed, quiet, now)})
+
+
+def _dates(m, quiet, now):
+    return {"days_unchanged": days_since(m["newest"], now), "days_quiet": days_since(quiet, now),
+            "last_changed": iso(m["newest"]) if m["newest"] else None,
+            "last_used": iso(min(m["used"], now)) if m["used"] else None}
+
+
+OUT_OF_TIME = "ran out of time checking it"
+
+
 def _measure_reason(m):
     """Why a measured item (or unit) cannot be removed, before age, or None."""
     if m["no_answer"]:
         return "macOS did not answer while checking it (privacy prompt?)"
     if m["timeout"]:
-        return ("ran out of time checking it" if m["timeout"] == "time" else
+        return (OUT_OF_TIME if m["timeout"] == "time" else
                 "the tool's helper process did not start to check it")
     if m["missing"]:
         return "already gone"
@@ -4480,7 +5246,7 @@ def project_activity(home, rel, time_limit, stall_limit, private):
             state["ok"] = False
         rows = msg.get("e") or ()
         names, subs = {row[0] for row in rows}, {}
-        for name, kind, _size, newest, _link, markers, disk in rows:
+        for name, kind, _size, newest, _link, markers, _disk, _used in rows:
             if not_activity(r + (name,), names, kind, markers):
                 continue  # not walked either
             state["newest"] = max(state["newest"], newest)
@@ -4592,13 +5358,14 @@ def _freed(rows, blocks):
 
 
 def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=False,
-               in_use=None, blocks=None):
+               in_use=None, blocks=None, now=None, ids=None):
     """Rows of what `clean` would remove (remove=True) and what it leaves, with reasons.
     A container's row becomes one row per unit (see `units` in the catalog).
     fresh (for --apply): read again what the scan recorded and a removal depends on,
     the Kotlin pins and when projects were last used; what cannot be read stays.
-    in_use: this run's in_use_check."""
-    now = _now()
+    in_use: this run's in_use_check. now, ids: judge as of that time, and only these catalog
+    ids (for `suggest`)."""
+    now = now or _now()
     stall_limit = STALL_LIMIT if stall_limit is None else stall_limit
     private = sorted(set(load_private(home)) | set(scan.get("private", [])))
     records = {r["rel"]: r for r in scan["items"]
@@ -4627,7 +5394,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                     return f"it holds {disp(other['rel'])}, which is only cleaned part by part"
         return None
 
-    targets, recent, unread = [], {"count": 0, "bytes": 0}, []
+    targets, recent, unread = [], {"count": 0, "bytes": 0, "only_used": []}, []
     if only:
         for rel in only:
             folder = _inside(rel, private)
@@ -4645,12 +5412,12 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
     else:
         for rec in records.values():
             entry, r = rule(rec)
-            if r["action"] != "clean":
+            if r["action"] != "clean" or ids and entry.id not in ids:
                 continue
-            if (not entry.units and
-                    days_since(rec["last_changed_epoch"] or now, now) < r["older_than_days"]):
-                recent["count"] += 1
-                recent["bytes"] += _disk(rec)
+            changed = rec["last_changed_epoch"] or now
+            quiet = _quiet_since(entry, changed, rec.get("last_used_epoch"))
+            if not entry.units and days_since(quiet, now) < r["older_than_days"]:
+                _add_recent(recent, rec, changed, quiet, r["older_than_days"], now)
                 continue
             targets.append(rec)
         # catalog items the scan could not read at all: their rule may say clean, but
@@ -4740,11 +5507,14 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                 reason = "a container: its parts are judged one by one"
         elif reason is None:
             row["bytes"], row["on_disk"] = m["bytes"], m["on_disk"]
-            row["days_unchanged"] = days_since(m["newest"], now)
+            quiet = _quiet_since(ENTRIES[row["id"]], m["newest"], m["used"])
+            row.update(_dates(m, quiet, now))
             if m["unreadable"]:
                 reason = "could not look inside all of it"
             elif m["mount"]:
                 reason = "another disk is mounted inside it"
+            elif row["id"] == MARKED.id and not _is_cache_tag(os.path.join(row["path"], CACHE_TAG)):
+                reason = f"its {CACHE_TAG} is gone, so nothing says that it is a cache"
             elif row["id"] == WORKTREE.id:
                 reason, info = worktree_check(home, row["path"], private)
                 if reason is None:
@@ -4759,8 +5529,8 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                         reason = "it holds another git project"
                     else:
                         reason = git_check(home, row["path"], [])
-            elif not only and row["days_unchanged"] < r["older_than_days"]:
-                reason = f"changed {row['days_unchanged']} days ago"
+            elif not only and row["days_quiet"] < r["older_than_days"]:
+                reason = _recent_text(m["newest"], quiet, now)
             elif not only and row["id"] in _PROJECT_IDS:
                 idle, where = project_idle(home, scan, row["rel"], now, commits,
                                            activity if fresh else None)
@@ -4965,9 +5735,9 @@ def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, poli
         rel = "/".join(key)
         own = (policy.get("paths") or {}).get(rel)
         r = dict(own) if own else rule
+        quiet = _quiet_since(ENTRIES[row["id"]], m["newest"], m["used"])
         unit = dict(row, rel=rel, path=os.path.join(home, *key), bytes=m["bytes"], on_disk=_disk(m),
-                    days_unchanged=days_since(m["newest"], now), part_of=row["rel"],
-                    last_changed_epoch=m["newest"])
+                    part_of=row["rel"], last_changed_epoch=m["newest"], **_dates(m, quiet, now))
         if own:
             unit["rule"] = _rule_text(r)
         reason = _measure_reason(m) or check_path(home, unit["path"])
@@ -4984,10 +5754,10 @@ def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, poli
                 reason = "it is or holds a private folder"
             elif gap(rel):
                 reason = gap(rel)
-            elif not only and unit["days_unchanged"] < r.get("older_than_days",
-                                                             rule["older_than_days"]):
-                recent["count"] += 1
-                recent["bytes"] += _disk(m)
+            elif not only and unit["days_quiet"] < r.get("older_than_days",
+                                                         rule["older_than_days"]):
+                _add_recent(recent, unit, m["newest"], quiet, r.get(
+                    "older_than_days", rule["older_than_days"]), now)
                 continue
             else:  # each asked once: a second look at running programs may differ
                 reason = pinned(row["id"], key) or blocking(rel) or (
@@ -6254,7 +7024,7 @@ def cmd_clean(args, home):
         worktree = row["rel"] in approved or row.get("id") == WORKTREE.id
         item = dict(kind="worktree" if worktree else "path",
                     name=disp(row["rel"]), bytes=row["bytes"], on_disk=_disk(row), status=how or reason,
-                    removed=bool(how), **(extra or {}))
+                    removed=bool(how), id=row.get("id"), **(extra or {}))
         log.write("result", list(_hide_paths([item], private)))
 
     # The Trash first: on a full disk that makes room for the rest, and for the log.
@@ -6445,6 +7215,8 @@ def _why_text(r):
                 f"or file change for {r['days_unchanged']} days; removed with "
                 "`git worktree remove`, not moved to the Trash; the branch stays")
     text = f"unchanged {r['days_unchanged']} days"
+    if r["days_quiet"] < r["days_unchanged"]:
+        text += f", last read {r['days_quiet']} days ago"
     if r.get("project_idle_days") is not None:
         text += f"; project {disp(r['project'])} idle {r['project_idle_days']} days"
     return f"{text}; {r['comes_back']}"
@@ -6531,8 +7303,13 @@ def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, bl
     if recent["count"]:
         print()
         print(f"{recent['count']} more item{'s' if recent['count'] != 1 else ''} "
-              f"({fmt_bytes(recent['bytes'])}) have a clean rule but changed recently; "
-              "they stay.")
+              f"({fmt_bytes(recent['bytes'])}) have a clean rule but changed recently or "
+              "were used; they stay.")
+        for r in sorted(recent["only_used"], key=lambda r: -_disk(r))[:TEXT_TOP]:
+            print(f"  {fmt_bytes(_disk(r)):>9}  {disp(r['rel'])}: {r['reason']}")
+        more = len(recent["only_used"]) - TEXT_TOP
+        if more > 0:
+            print(f"  ... and {more} more that only a read keeps (--json lists them all)")
     if count:
         # the selectors as given: a container's parts are not items `--path` takes, and
         # --apply removes only what this list shows anyway
@@ -7669,17 +8446,31 @@ What it does
            and counts local Time Machine snapshots. Nothing outside your home folder
            is ever cleaned.
   policy   One small file with your rules, per kind, per catalog item or per path:
-           keep, ask, or clean when nothing in it changed for a number of days.
+           keep, ask, or clean when nothing in it changed for a number of days. For
+           caches and developer files nothing in it may have been read either, as far as
+           macOS notes that: always when a program or library is started, else often only
+           the first read after a change. So "not read" is a hint, never a proof.
+           A folder whose program marked it as a cache (a file CACHEDIR.TAG in it) is
+           `marked-cache`: "ask" until you set a rule.
   undecided  What your rules say "ask" for and nothing decided yet, biggest first,
            with the date each was first seen and how much it grew since
            (`--since 30d` for only the new ones). Decide one with
-           `{name} policy set ~/path keep`; it then leaves the list.
+           `{name} policy set ~/path keep`; it then leaves the list. It says
+           when something big may be a cache by its name or because its app keeps it out
+           of backups; that is only a hint.
+  suggest  Which caches and project folders without a rule are worth one: what a rule
+           would free today and within {within} days, and after how many quiet days they were
+           rarely used again. It only prints the command. It also names rules whose
+           things keep coming back.
+  history  One thing, or one kind of thing, over time: `{name} history ~/app/build` or
+           `{name} history gradle-build --since 30d`. Every watch adds what is new, gone,
+           changed or used to history.jsonl; {history_days} days are kept.
   clean    Lists what your rules would remove and estimates what that frees now
            and when the Trash is emptied. Shared space returns only with the last copy.
            Nothing is removed until you run it again with --apply.
            Some caches are cleaned part by part (Xcode DerivedData, ~/.konan, JetBrains,
            Swift packages, Gradle versions): each version or project folder inside goes
-           when nothing in it changed for the rule's days; the rest stays. A Kotlin/Native
+           when nothing in it changed or was read for the rule's days; the rest stays. A Kotlin/Native
            version a project's gradle/libs.versions.toml names is kept (every version,
            while a catalog cannot be read).
            Build output (node_modules, .venv, build ...) goes only when its project is
@@ -7732,6 +8523,7 @@ What it does
   why      Shows where the space went in the last seven days, using the watch log
            without scanning. Try `{name} why --since 30d` or use a date like 2026-01-31.
            It shows what grew, what gave space back, cleans and what is unexplained.
+           `{name} why --all` names every change.
   watch    Compares with the last watch, even after a manual scan. It keeps sizes
            and what it could read in watched.json. Changes in blocked folders can
            show up on the day they are read again. Alerts name what grew most
@@ -7771,10 +8563,11 @@ What it does
 
 What it never does
   - It never opens or reads your files: it looks at sizes and dates only. The
-    exceptions: a project's gradle/libs.versions.toml (for its Kotlin version), a
+    exceptions: a project's gradle/libs.versions.toml (for its Kotlin version), the
+    first {tag_length} bytes of a file named CACHEDIR.TAG (does it mark a cache?), a
     .git file (a git worktree or submodule has one, a pointer), the gitdir file a
-    worktree's repository keeps for it, and what git itself reads when `clean` checks a
-    git project.
+    worktree's repository keeps for it, and what git itself reads when `clean` or
+    `suggest` checks a git project. None of this changes when a file was last read.
   - It never uses the network and sends nothing anywhere. (With docker-volumes on,
     the docker command talks to the Docker it is set up for, normally this Mac's.)
   - It never removes your own files (user) or anything it does not recognise (unknown).
@@ -7795,6 +8588,7 @@ Where it keeps its files
   Private:     {private}
   Scans:       {state}
   Change log:  {changelog}
+  Record:      {history}
   The tool:    {tool}
 
 How cleaning works
@@ -7826,7 +8620,9 @@ def cmd_explain(args, home):
     print(EXPLAIN.format(name=NAME, policy=policy_path(home), private=private_path(home),
                          state=state_dir(home), changelog=change_log_path(home),
                          min_free=WATCH_MIN_FREE_GB, max_drop=WATCH_MAX_DROP_GB,
-                         max_item=WATCH_MAX_ITEM_GROWTH_GB,
+                         max_item=WATCH_MAX_ITEM_GROWTH_GB, within=SUGGEST_WITHIN,
+                         history=history_path(home), history_days=HISTORY_DAYS,
+                         tag_length=len(CACHE_TAG_START),
                          watch_at=SCHEDULE_WATCH_AT, clean_at=SCHEDULE_CLEAN_AT,
                          tag=SCHEDULE_TAG,
                          app=APP_NAME + ".app",
@@ -7907,7 +8703,23 @@ def main(argv=None):
 
     p = sub.add_parser("why", parents=[common], help="explain free space changes from the log")
     p.add_argument("--since", default="7d", help="a day (YYYY-MM-DD) or a period (default 7d)")
-    p.add_argument("--json", action="store_true", help="print JSON")
+    p.add_argument("--all", action="store_true", help="name every change, not only the biggest")
+    p.add_argument("--json", action="store_true", help="print JSON (every change)")
+
+    p = sub.add_parser("history", parents=[common],
+                       help="one thing, or one kind of thing, over time")
+    p.add_argument("target", help="a path (~/app/build), a catalog id (gradle-build) or a kind "
+                                  "(cache)")
+    p.add_argument("--since", type=since_arg, metavar="30d|YYYY-MM-DD", help="only since then")
+    p.add_argument("--json", action="store_true", help="print JSON (for agents)")
+
+    p = sub.add_parser("suggest", parents=[common],
+                       help="which caches and build folders a rule could clean, and what it frees")
+    p.add_argument("--json", action="store_true", help="print JSON (for agents)")
+    p.add_argument("--time-limit", type=float, default=SUGGEST_TIME_LIMIT, metavar="SECONDS",
+                   help=f"stop measuring after this long (default {SUGGEST_TIME_LIMIT})")
+    p.add_argument("--stall-limit", type=float, default=STALL_LIMIT, metavar="SECONDS",
+                   help=argparse.SUPPRESS)
 
     p = sub.add_parser("watch", parents=[common],
                        help="scan, log what changed, alert when space runs low (for a schedule)")
@@ -7972,10 +8784,12 @@ def main(argv=None):
     if getattr(args, "time_limit", 0) is None:
         args.time_limit = DEFAULT_TIME_LIMIT if run_by() == "terminal" else SCHEDULED_TIME_LIMIT
     _damaged.clear()
+    _leave_read_times()
     home = resolve_home(args.home)
     handler = {"scan": cmd_scan, "explain": cmd_explain, "policy": cmd_policy,
                "clean": cmd_clean, "private": cmd_private, "watch": cmd_watch, "why": cmd_why,
-               "undecided": cmd_undecided, "schedule": cmd_schedule}[args.cmd]
+               "history": cmd_history, "suggest": cmd_suggest, "undecided": cmd_undecided,
+               "schedule": cmd_schedule}[args.cmd]
     try:
         private = args.cmd == "private" and args.private_cmd != "list"
         clean = args.cmd == "clean" and args.log is None
@@ -8002,6 +8816,8 @@ def main(argv=None):
     except PolicyError as exc:
         print(f"{NAME}: {exc}", file=sys.stderr)
         return 2
+    finally:
+        _save_own_git(home)
 
 
 def _stop_on_sigterm(_signum, _frame):

@@ -52,16 +52,30 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
    free space.
 
    What *unused for N days* means:
+   - For caches, developer files and project folders the days count from the later of two
+     dates: when something in it last changed, and when a file in it was last read. The dry
+     run says which one keeps it: “changed 3 days ago” or “used 2 days ago (a file in it was
+     read)”. Listing a folder is no use of it, and neither is what this tool or its git checks
+     read. **macOS does not note every read.** It does when a program or library in the
+     folder is started or loaded. A plain read often moves the date only the first time after
+     a change, and some disks note none at all. So a noted read keeps a thing, but
+     no noted read is no proof that nobody uses it: look at the dry run. For
+     everything else (logs, the Trash, chat folders, worktrees, Docker) only changes count.
    - Some caches are cleaned part by part: Xcode DerivedData (per project), `~/.konan`
      (per Kotlin/Native version and dependency), JetBrains caches (per IDE version),
      Swift Package Manager (per package) and Gradle versions. Each part goes when nothing
-     in it changed for N days; the rest stays. A Kotlin/Native version that a project's
+     in it changed or was read for N days; the rest stays. A Kotlin/Native version that a project's
      `gradle/libs.versions.toml` names is kept, and so is every version while a catalog
      cannot be read.
    - Build output and dependencies (`node_modules`, `.venv`, `build` and the like) go
      only when their project is idle too: no commit and no change to the project's own
      files for N days. A `git status` is not use. `--apply` looks at the project again
      and leaves the output if it was used since, or if it cannot tell.
+   - Some programs mark their cache with a file `CACHEDIR.TAG` (the
+     [cache directory tagging](https://bford.info/cachedir/) rule). The tool finds such folders in your
+     projects and in hidden folders of your home folder and shows them as `marked-cache`.
+     They are *ask* until you set a rule. Your own top-level folders, app bundles and
+     private folders never count, whatever is in them.
    - A git worktree made with `git worktree add` is *ask* until you name it
      (`policy set git-worktree clean`, 60 days unless you give `--older-than-days`).
      Then it is offered only when it is not locked, nothing in it is uncommitted, staged
@@ -224,7 +238,8 @@ A date such as `--since 2026-01-31` works too. It compares the nearest recorded 
 with the latest one, without scanning. It shows when space went, what gave space back,
 cleans and the unexplained difference. It lists the ten biggest changes each way
 and adds up the rest. Use `--json` for the full list. Older log entries
-cover only big changes, so more may be unexplained.
+cover only big changes, so more may be unexplained. `disk-tool why --all` names every
+change instead of the biggest.
 
 Each `watch` compares with the last `watch`. A manual `scan` in between does not
 change that comparison. The file `~/.local/state/disk-tool/watched.json` keeps each
@@ -237,6 +252,52 @@ Changes it could not see count when it can read the folder again. A first readin
 cannot say when the files arrived. Changes during a catalog update or a change of
 privacy settings can also go unexplained. A manual `scan` compares with the latest
 scan and skips that comparison once if the catalog or private folders changed.
+
+### One thing over time
+
+Each `watch` also adds one line to `history.jsonl` in the same folder: everything of 1 MB or
+more that is new, gone, or whose size, last change or last use moved. The first line names
+all there is. Lines older than 400 days go. A manual `scan` adds nothing, and what a run
+could not read is neither gone nor changed. With hundreds of changes a day the file can reach
+some tens of MB in a year.
+
+```sh
+disk-tool history ~/app/build              # one thing
+disk-tool history gradle-build --since 30d # one kind: a catalog id, or cache, dev, ...
+```
+
+It prints the date, the size, the change and what happened: new, changed, used, gone, cleaned
+by this tool, or “came back after 5 days” when something a clean removed is there again
+within 30 days. `--json` gives the same for a program.
+
+## What is worth a rule
+
+`disk-tool suggest` lists the caches and project folders your policy says *ask* for, when a
+rule would free 500 MB or more within a week:
+
+```text
+1. Gradle build output, 24 folders
+   How it knows: a folder `build` next to `build.gradle` or `build.gradle.kts`. The next build makes it again.
+   Frees 0 B today and 1.9 GB within 7 days if nobody uses them (2.1 GB on paper).
+   After 7 quiet days 1 of 23 were used again (record of 34 days).
+   Switch it on: disk-tool policy set gradle-build clean --older-than-days 7
+```
+
+It counts space that copies share once, and says “at least” when a minute was not enough to
+measure. The days come from the record: the shortest of 7, 14 and 30 quiet days after which
+at most 1 in 20 things was used again, counted over at least 20 things and a record at least as
+long as those days. With less it proposes 30 and says that this is a default. When more are
+used again even after 30 days, it suggests nothing.
+
+It never writes the policy: the last line is the command that does. `disk-tool policy set
+gradle-build keep` ends a suggestion. Your own files, private and unknown folders, and rules
+that must be named (worktrees, Docker, chat folders, the Trash) are never suggested. `watch`
+names a suggestion once, and again when it would free twice as much.
+
+At the end it lists rules that look too short: of at least 10 things the tool removed in the
+last 60 days, more than 1 in 5 came back within 30 days.
+
+## Alerts and undecided things
 
 A watch alerts when free space is below 40 GB, dropped by more than 5 GB since
 the last watch, or one item grew by more than 3 GB
@@ -255,7 +316,9 @@ biggest first, with the date each was first seen and how much it grew since
 `policy set ~/path keep` (or `clean --older-than-days N` where the tool may clean it):
 the decision is saved under `paths` in the policy file and the item leaves the list. An
 item you keep still shows in a watch alert when it grows past the limit. The alert's
-last line says how many items are undecided. When the last scan could not read folders an
+last line says how many items are undecided. For things of 100 MB or more it also says “may be a
+cache” when the app keeps them out of backups or the name says so. That is a hint for you:
+*unknown* and *user* things can never be cleaned. When the last scan could not read folders an
 earlier scan measured, `undecided` says how many, since what is in them is not listed.
 
 ## The second step deletes for good
@@ -308,7 +371,8 @@ For `docker rm -v`, “gone with the container” means an attached volume was a
 when checked afterwards on the same Docker socket. Another program could have
 removed it. “Not known” means the tool could not confirm what happened.
 
-The state folder holds the watch history in `changes.jsonl` and the clean log in
+The state folder holds the watch history in `changes.jsonl`, the record of every change in
+`history.jsonl` and the clean log in
 `~/.local/state/disk-tool/cleans.jsonl` (owner only, up to 200 runs or 5 MB).
 The newest run is always kept whole, even if it alone exceeds 5 MB. Of older runs it
 keeps what still waits in the Trash, so `moved-to-trash` can find it.
@@ -327,15 +391,18 @@ checkout or client files, mark it private (Claude asks on the first run):
 
 The report then shows that folder as one line, its path and total size. Nothing inside it
 is listed, matched, saved with the scan, shown while scanning, or ever cleaned, and
-marking it also removes details inside it from earlier scans and both logs. `private list` shows
+marking it also removes details inside it from earlier scans, both logs and the record. `private list` shows
 them and `private remove` undoes one. They live in `~/.config/disk-tool/private.json`.
 
 ## What it never does
 
 - Open or read your files. It looks at sizes and dates only, except a project's
-  `gradle/libs.versions.toml` (for the Kotlin version), a `.git` file (the pointer
+  `gradle/libs.versions.toml` (for the Kotlin version), the first 43 bytes of a file named
+  `CACHEDIR.TAG` (does it mark a cache?), a `.git` file (the pointer
   a git worktree or submodule has), the `gitdir` file a worktree's repository keeps for
-  it, and what `git` itself reads when `clean` checks a git project.
+  it, and what `git` itself reads when `clean` or `suggest` checks a git project. None of
+  that counts as a use of the file: the tool asks macOS not to move the read dates, and keeps in
+  `git-times.json` when its own `git` ran, because `git` moves a few all the same.
 - Use the network or send anything anywhere. No telemetry.
 - Remove your own files (*user*) or anything it does not recognise (*unknown*).
 - Look inside another account's folder, or remove anything outside your home folder.
@@ -369,6 +436,8 @@ $T watch            # for a schedule: scan, log what changed, alert when space r
 $T schedule on      # the plan for a daily watch (--clean daily adds a clean); --yes installs
 $T schedule check   # did the last scheduled run see everything?
 $T why              # where the space went in seven days (--since 30d for a month)
+$T history ~/app/build   # one thing, or one kind such as gradle-build, over time
+$T suggest          # which caches and project folders are worth a rule
 $T watch --log      # what changed on the disk, and when
 $T undecided        # what nothing decided yet, biggest first (--since 30d: only new)
 $T policy set ~/Movies/old keep   # decide one item; it leaves the undecided list
@@ -382,7 +451,7 @@ Requirements: macOS and `python3` 3.9 or newer (it comes with the Xcode Command 
 ~/.local/share/disk-tool/install.sh --uninstall
 ```
 
-It removes the Claude skill link, your policy, the saved scans, both logs and the tool itself. If the
+It removes the Claude skill link, your policy, the saved scans, both logs, the record and the tool itself. If the
 tool runs on a schedule, first run `~/.local/share/disk-tool/bin/disk-tool schedule off
 --yes`; the uninstaller stops and says so while its crontab lines, the app or its launchd
 agents are there, or when it cannot read your crontab.

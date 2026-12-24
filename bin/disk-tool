@@ -1105,7 +1105,8 @@ def _private_total(path, dev, out, hang):
                 if count % 1000 == 0:
                     out.send({"h": 1})
                 if error or kind == 2:
-                    hidden = hidden or bool(error and error != "gone")
+                    if error and error != "gone":
+                        hidden, mark = True, None  # the folder inode cannot identify a failed entry
                     continue
                 if kind == 1:
                     stack.append((os.path.join(p, name), ino))
@@ -1119,7 +1120,8 @@ def _private_total(path, dev, out, hang):
             hidden = True
         if hidden:
             unread += 1
-            mark ^= int(hashlib.sha256(str(folder_ino).encode()).hexdigest()[:16], 16)
+            if mark is not None:
+                mark ^= int(hashlib.sha256(str(folder_ino).encode()).hexdigest()[:16], 16)
     return total, unread, disk, mark
 
 
@@ -1521,7 +1523,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
             owner.bytes += total
             owner.on_disk += disk
             owner.not_measured += unread
-            owner.gap_mark ^= gap_mark
+            owner.gap_mark = None if None in (owner.gap_mark, gap_mark) else owner.gap_mark ^ gap_mark
             owner.partial = owner.partial or unread > 0
             stats["bytes"] += disk
             return {}
@@ -1885,7 +1887,7 @@ def _base_record(it, home, now):
                 "last_changed_epoch": None, "days_unchanged": None,
                 "description": PRIVATE.description, "comes_back": RETURNS["no"],
                 "protected": True, "partial": it.partial, "not_measured": it.not_measured,
-                **({"gap_mark": it.gap_mark} if it.not_measured else {}),
+                **({"gap_mark": it.gap_mark} if it.not_measured and it.gap_mark is not None else {}),
                 "biggest_inside": []}
     return {
         "rel": "/".join(it.rel),
@@ -3745,14 +3747,10 @@ def _private_rel(home, arg):
     return _as_on_disk(home, rel.replace(os.sep, "/"))
 
 
-def scrub_saved(home, folder, already=False):
+def scrub_saved(home, folder):
     """Remove what earlier scans recorded inside a folder that has just become private."""
     state = state_dir(home)
     _remove_temps(state)
-    if not already:
-        for by in RUN_BY_TEXT:
-            if os.path.exists(_plan_file(home, by)):
-                os.unlink(_plan_file(home, by))
 
     def saved(path):
         data = _read_json(path)
@@ -3848,9 +3846,18 @@ def cmd_private(args, home):
         return 0
     already = same == {rel}
     if not already:  # new, or saved with other capitals, which an older version did not hide
+        for by in RUN_BY_TEXT:
+            plan = _plan_file(home, by)
+            try:
+                os.unlink(plan)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise PolicyError(f"{disp(rel)} is not private yet. Could not remove the clean plan "
+                                  f"{plan} ({exc.strerror}). Try `private add` again.")
         _write_json(path, {"about": PRIVATE_ABOUT, "folders": sorted({*folders} - same | {rel})})
     # Retry a failed rewrite without invalidating later dry runs.
-    scrub_saved(home, rel, already)
+    scrub_saved(home, rel)
     try:
         trim_clean_log(home, rel)
     except OSError as exc:

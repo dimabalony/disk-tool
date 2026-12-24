@@ -462,15 +462,46 @@ class Watched(HomeTestCase):
             with open(os.path.join(t.state_dir(self.home), name)) as f:
                 self.assertNotIn("hidden-", f.read(), name)
 
-    def test_private_readings_for_one_item_combine_counts_and_marks(self):
+    def private_readings(self, *messages):
         def walk(root, roots, on_listing, *args, **kwargs):
             owner = on_listing((), None, {"e": [["work", 1, 0, 0, None, [], 0]]})["work"]
-            for message in ([10, 1, 8, 17], [20, 2, 18, 23]):
+            for message in messages:
                 on_listing(("work",), owner, {"p": message})
             return None, {}
 
         with patch.object(self.tool, "walk", walk):
-            scan = self.tool.scan_home(self.home, 60, private=["work"])
+            return self.tool.scan_home(self.home, 60, private=["work"])
+
+    def test_different_unreadable_entries_in_one_private_folder_are_not_a_loss(self):
+        t = self.tool
+        self.run_tool("private", "add", "work")
+        self.run_day(item("work", 10000, "private"))
+        for failed in ("small", "large"):
+            entries = [(name, "permission" if name == failed else None, 0, size, 0, 0, 1, 0, 0, 1, 0)
+                       for name, size in (("small", t.GB), ("large", 9 * t.GB))]
+            with patch.object(t, "_entries", return_value=entries):
+                message = t._private_total(self.home, 0, None, None)
+            row, = self.private_readings(message)["items"]
+            line = self.run_day(row)
+            self.assertEqual(line["moves"], {})
+            self.assertEqual(line["boxes"]["private:~/work"], 10 * t.GB)
+            self.assertEqual(row["not_measured"], 1)
+        self.assertNotIn("gap_mark", row)
+
+    def test_a_vanished_private_entry_does_not_make_the_reading_partial(self):
+        gone = ("vanished", "gone", 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        with patch.object(self.tool, "_entries", return_value=[gone]):
+            self.assertEqual(self.tool._private_total(self.home, 0, None, None), (0, 0, 0, 0))
+
+    def test_missing_private_mark_stays_missing_in_either_order(self):
+        marks = ([10, 1, 8, None], [20, 2, 18, 23])
+        for messages in (marks, marks[::-1]):
+            row, = self.private_readings(*messages)["items"]
+            self.assertNotIn("gap_mark", row)
+            self.assertEqual(row["not_measured"], 3)
+
+    def test_private_readings_for_one_item_combine_counts_and_marks(self):
+        scan = self.private_readings([10, 1, 8, 17], [20, 2, 18, 23])
         row = next(r for r in scan["items"] if r["kind"] == "private")
         self.assertEqual((row["on_disk"], row["not_measured"], row["gap_mark"]), (26, 3, 17 ^ 23))
         row["gap_mark"] = True

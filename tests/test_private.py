@@ -190,6 +190,30 @@ class PrivateTest(HomeTestCase):
         self.assertFalse(path.exists())
         self.assertFalse(plan.exists())
 
+    def test_private_add_waits_until_it_can_remove_the_plan(self):
+        plan = Path(self.write(".local/state/disk-tool/clean-plan-cron.json"))
+        plan.write_text("work/secret")
+        unlink = os.unlink
+
+        def refuse_plan(file):
+            if Path(file) == plan:
+                raise PermissionError(errno.EACCES, "denied")
+            unlink(file)
+
+        with patch.object(os, "unlink", refuse_plan):
+            rc, out = self.run_tool("private", "add", "work")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("~/work is not private yet", out)
+        self.assertIn(plan.name, out)
+        self.assertIn("denied", out)
+        self.assertEqual(self.tool.load_private(self.home), [])
+        self.private_add("work")
+        self.assertFalse(plan.exists())
+        self.assertEqual(self.saved(), ["work"])
+        plan.write_text("later plan")
+        self.private_add("work")
+        self.assertEqual(plan.read_text(), "later plan")
+
     def test_private_add_removes_only_regular_state_temp_files(self):
         state = Path(self.mkdir(".local/state/disk-tool"))
         other = Path(self.write("outside.tmp"))

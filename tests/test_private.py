@@ -151,6 +151,52 @@ class PrivateTest(HomeTestCase):
             self.assertEqual(rc, 0, out)
         self.assertEqual(self.saved(), [])
 
+    def test_private_after_rename_scrubs_both_spellings(self):
+        self.spelled()
+        self.tool.CHANGE_MIN_BYTES = 1
+        self.run_tool("watch", "--no-notify")
+        self.write("Developer/Acme/secret-project-zebra/node_modules/extra")
+        self.run_tool("watch", "--no-notify")
+        os.rename(self.home + "/Developer/Acme", self.home + "/Developer/ACME")
+        self.private_add("Developer/ACME")
+        self.check_records()
+        self.assert_no_secrets(self.run_tool("why", "--json")[1], "history")
+
+    def check_records(self, child_only=False):
+        folder = self.tool.state_dir(self.home)
+        for name in os.listdir(folder):
+            with open(os.path.join(folder, name)) as f:
+                if child_only:
+                    self.assertNotIn("quokka", f.read(), name)
+                else:
+                    self.assert_no_secrets(f.read(), name)
+
+    def test_private_parent_after_rename_hides_nested_setting(self):
+        self.spelled()
+        self.private_add("Developer/Acme/ClientDocs")
+        self.run_tool("watch", "--no-notify")
+        os.rename(self.home + "/Developer/Acme", self.home + "/Developer/ACME")
+        self.private_add("Developer/ACME")
+        self.check_records()
+        self.assert_no_secrets(self.run_tool("scan", "--json")[1], "scan")
+        self.run_tool("private", "remove", "Developer/ACME")
+        self.assertEqual(self.saved(), ["Developer/Acme/ClientDocs"])
+        self.assertNotIn("quokka", self.run_tool("watch", "--no-notify")[1])
+        output = self.run_tool("scan", "--json")[1]
+        self.assertNotIn("quokka", output)
+        items = json.loads(output)["kinds"]["private"]["items"]
+        self.assertEqual([r["rel"] for r in items], ["Developer/ACME/ClientDocs"])
+        self.check_records(child_only=True)
+
+    def test_case_sensitive_volume_keeps_different_folders(self):
+        self.build()
+        with patch.object(os, "pathconf", return_value=1):
+            self.run_tool("scan")
+            self.private_add("Developer/Acme")
+            self.assertIsNone(self.tool._inside("Developer/acme/other", self.saved()))
+            self.assertEqual(self.tool._outer_private(["A", "a/b"]), ["A", "a/b"])
+            self.assertNotEqual(self.tool._any_capitals(("A",)), self.tool._any_capitals(("a",)))
+
     def test_an_entry_saved_with_other_capitals_works(self):
         self.spelled()
         self.run_tool("scan")

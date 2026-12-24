@@ -414,11 +414,23 @@ def not_activity(crel, names, kind, markers):
 
 # ----------------------------------------------------------------------------- places
 
+_case = str.casefold
+
+
+def _volume_case(home):
+    global _case
+    _case = str.casefold
+    with contextlib.suppress(OSError):
+        if os.pathconf(home, 11) == 1:  # macOS _PC_CASE_SENSITIVE
+            _case = str
+
+
 def resolve_home(arg):
     home = arg or os.environ.get(ENV_HOME) or os.path.expanduser("~")
     home = os.path.realpath(os.path.expanduser(home))
     if not os.path.isdir(home):
         raise SystemExit(f"{NAME}: {home} is not a folder")
+    _volume_case(home)
     return home
 
 
@@ -453,7 +465,7 @@ def load_private(home):
 
 def _outer_private(folders):
     """A private parent hides even the names of its private children."""
-    return sorted(p for p in folders if not any(p.startswith(q + "/") for q in folders))
+    return sorted(p for p in folders if not any(_case(p).startswith(_case(q) + "/") for q in folders))
 
 
 def _attribute(path, common, volume, size):
@@ -491,14 +503,16 @@ def _as_on_disk(home, rel):
 def _inside(rel, folders):
     """The private folder `rel` is in (or is), else None. rel and folders: "a/b" strings."""
     for f in folders:
-        if rel == f or rel.startswith(f + "/"):
+        if _case(rel) == _case(f):
+            return rel
+        if _case(rel).startswith(_case(f) + "/"):
             return f
     return None
 
 
 def _any_capitals(rel):
     """`rel` (a tuple of names) for comparing: macOS finds a folder by other capitals too."""
-    return tuple(name.casefold() for name in rel)
+    return tuple(map(_case, rel))
 
 
 def state_dir(home):
@@ -974,6 +988,7 @@ def walker_main(base):
     shallow files, hard links and files a catalog row could match one by one."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # the parent decides when to stop
     hang = set(filter(None, os.environ.get(ENV_TEST_HANG, "").split(",")))
+    _volume_case(base)
     dev = os.lstat(base).st_dev
     out = _Out()
     for line in sys.stdin:
@@ -2606,21 +2621,21 @@ def scrub_change_log(home, folder):
     entries = read_change_log(home)
     if not entries:
         return
-    prefix = disp(folder) + "/"
+    prefix = _case(disp(folder)) + "/"
     for e in entries:
         for key in ("items", "not_readable_items", "newly_measured_items",
                     "newly_measured", "not_readable"):
             if isinstance(e.get(key), list):
                 e[key] = [r for r in e[key]
-                          if not r.get("path", disp(r.get("rel", ""))).startswith(prefix)]
+                          if not _case(r.get("path", disp(r.get("rel", "")))).startswith(prefix)]
         boxes = e.get("boxes", {})
         for key in list(boxes):
-            if key.removeprefix("private:").startswith(prefix):
+            if _case(key.removeprefix("private:")).startswith(prefix):
                 boxes["rest"] = boxes.get("rest", 0) + boxes.pop(key)
         for key in list(e.get("moves", {})):
-            if key.removeprefix("private:").startswith(prefix):
+            if _case(key.removeprefix("private:")).startswith(prefix):
                 del e["moves"][key]
-        e["reasons"] = [t for t in e.get("reasons", []) if not t.startswith(prefix)]
+        e["reasons"] = [t for t in e.get("reasons", []) if not _case(t).startswith(prefix)]
     path = change_log_path(home)
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -3537,6 +3552,8 @@ def _private_rel(home, arg):
 def scrub_saved(home, folder):
     """Remove what earlier scans recorded inside a folder that has just become private."""
     state = state_dir(home)
+    def hidden(rel):
+        return _case(rel).startswith(_case(folder) + "/")
     for name in ("latest.json", "previous.json"):
         path = os.path.join(state, name)
         data = _read_json(path)
@@ -3544,27 +3561,26 @@ def scrub_saved(home, folder):
             continue
         kept = []
         for r in data.get("items", []):
-            if r["rel"].startswith(folder + "/"):
+            if hidden(r["rel"]):
                 continue
-            if r["rel"] == folder or folder.startswith(r["rel"] + "/"):
+            if _inside(folder, [r["rel"]]):
                 base = r["rel"]
                 r["biggest_inside"] = [c for c in r.get("biggest_inside", [])
-                                       if not _inside(base + "/" + c["name"], [folder])
-                                       or base + "/" + c["name"] == folder]
-                if r["rel"] == folder:
+                                       if not hidden(base + "/" + c["name"])]
+                if _case(r["rel"]) == _case(folder):
                     r["biggest_inside"] = []
                 if r.get("counted_elsewhere"):
                     r["counted_elsewhere"]["names"] = []
             kept.append(r)
         data["items"] = kept
-        data["private"] = [p for p in data.get("private", ()) if not p.startswith(folder + "/")]
+        data["private"] = [p for p in data.get("private", ()) if not hidden(p)]
         data["not_measured"] = [r for r in data.get("not_measured", [])
-                                if not r["rel"].startswith(folder + "/")]
+                                if not hidden(r["rel"])]
         for r in data["not_measured"]:
-            if r["rel"] == folder:
+            if _case(r["rel"]) == _case(folder):
                 r.pop("names", None)  # names inside it; without them the whole is unknown
         data["not_reached"] = [r for r in data.get("not_reached", [])
-                               if not r["rel"].startswith(folder + "/")]
+                               if not hidden(r["rel"])]
         if "projects" in data:
             data["projects"] = {rel: d for rel, d in data["projects"].items()
                                 if not _inside(rel, [folder])}
@@ -3576,20 +3592,19 @@ def scrub_saved(home, folder):
     scrub_change_log(home, folder)
     ledger = _read_json(ledger_path(home))
     if ledger:
-        inside = folder + "/"
-        ledger["rows"] = {k: r for k, r in ledger["rows"].items() if not k.startswith(inside)}
+        ledger["rows"] = {k: r for k, r in ledger["rows"].items() if not hidden(k)}
         for r in ledger["rows"].values():
             r["read"] = [x for x in r["read"] if not isinstance(x[0], list)
-                         or not any(isinstance(g, str) and g.startswith(inside) for g in x[0])]
+                         or not any(isinstance(g, str) and hidden(g) for g in x[0])]
         for key in ("private", "anew"):
-            ledger[key] = [p for p in ledger[key] if not p.startswith(inside)]
-        ledger["gaps"] = [g for g in ledger["gaps"] if not g[0].startswith(inside)]
+            ledger[key] = [p for p in ledger[key] if not hidden(p)]
+        ledger["gaps"] = [g for g in ledger["gaps"] if not hidden(g[0])]
         if not _inside(folder, ledger["private"]):
             ledger["anew"] = _outer_private({*ledger["anew"], folder})
         _write_json(ledger_path(home), ledger)
     policy = _read_json(policy_path(home))
     if isinstance(policy, dict) and isinstance(policy.get("paths"), dict):
-        inside = [rel for rel in policy["paths"] if rel.startswith(folder + "/")]
+        inside = [rel for rel in policy["paths"] if hidden(rel)]
         if inside:  # rules naming paths inside it would name what is inside
             for rel in inside:
                 del policy["paths"][rel]
@@ -3597,7 +3612,7 @@ def scrub_saved(home, folder):
     seen = load_first_seen(home)
     if seen:
         seen["items"] = {rel: e for rel, e in seen["items"].items()
-                         if not rel.startswith(folder + "/")}
+                         if not hidden(rel)}
         _write_json(first_seen_path(home), seen)
     for by in RUN_BY_TEXT:
         if os.path.exists(_plan_file(home, by)):
@@ -5454,7 +5469,7 @@ def _hide_paths(items, folders):
             del r["trash"]
             r.pop("identity", None)
             r.pop("looked", None)
-        if any(disp(f) + "/" in r.get("status", "") for f in folders):
+        if any(_case(disp(f)) + "/" in _case(r.get("status", "")) for f in folders):
             r["status"] = "skipped (private folder)"
         yield r
 

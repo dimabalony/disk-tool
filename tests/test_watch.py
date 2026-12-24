@@ -46,6 +46,29 @@ class ProjectMoves(HomeTestCase):
         app.rename(app.with_name("shop"))
         self.assert_moves({})
 
+    def test_rename_top_folder_by_capitals_only(self):
+        self.write("work/video", 1200 * KB)
+        renamed = Path(self.home) / "Work"
+        if not renamed.is_dir():
+            self.skipTest("the disk tells capitals apart")
+        self.node_project().parent.rename(renamed)
+        self.assert_moves({"~/work": -1200 * KB, "~/Work": 1200 * KB})
+
+    def test_rename_project_and_delete_a_large_video(self):
+        video = self.write("work/video", 1200 * KB)
+        app = self.node_project()
+        app.rename(app.with_name("shop"))
+        os.unlink(video)
+        self.assert_moves({"~/work": -1200 * KB})
+
+    def test_marker_returns_with_an_unreadable_folder_inside_the_build(self):
+        os.chmod(self.mkdir("work/app/node_modules/closed"), 0)
+        app = self.node_project()
+        (app / "package.json").unlink()
+        self.assert_moves({})
+        self.write("work/app/package.json", 0)
+        self.assert_moves({})
+
     def test_rename_project_and_delete_a_small_note(self):
         self.tool.CHANGE_MIN_BYTES = 1
         note = self.write("work/note", 8 * KB)

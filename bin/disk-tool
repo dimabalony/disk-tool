@@ -2437,6 +2437,10 @@ def _new_baselines(base, scan, rows, seen, unread):
     # Put folders back into their parents before splitting out any new ones.
     removed = sorted(rows.keys() - seen.keys())
     added = sorted(seen.keys() - rows.keys(), key=lambda k: (-seen[k].size, k))
+    # An old folder of the same kind and size at a new path may have moved.
+    left = {(rows[k]["box"], rows[k]["size"]) for k in removed
+            if scan.get("home") and rows[k]["box"].startswith("catalog:")
+            and not os.path.lexists(os.path.join(scan["home"], k))}
     for key in removed + added:
         box = rows[key]["box"] if key in rows else seen[key].box
         pattern = box.removeprefix("catalog:") in moved
@@ -2452,7 +2456,7 @@ def _new_baselines(base, scan, rows, seen, unread):
                 continue
         parent = _above(key, seen if key in rows else rows) if pattern else _above(key, common)
         if not parent:
-            if not pattern and key in rows:
+            if not pattern and key in rows and _case(key) not in map(_case, seen):
                 reset.add(key)
                 reset.update(p for side in (rows, seen) if (p := _above(key, side)))
             continue
@@ -2460,9 +2464,13 @@ def _new_baselines(base, scan, rows, seen, unread):
             # Copies and moves can keep the birth time. Only infer a returning
             # marker if the same visible part of the parent lost at least half
             # the size of the folder.
+            if (box, seen[key].size) in left:
+                continue
             old, current = rows[parent], seen[parent]
+            # Gaps inside the new item no longer belong to its parent.
             before = old["size"] if old["whole"] and current.gaps == [] else next(
-                (n for view, n in old["read"] if _same_view(view, current.gaps)), None)
+                (n for view, n in old["read"] if view and current.gaps is not None
+                 and [g for g in view if not _inside(g, [key])] == current.gaps), None)
             if before is None or 2 * (before - current.size) < seen[key].size:
                 continue
         if (parent in reset or key in reset or

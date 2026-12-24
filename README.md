@@ -302,6 +302,7 @@ rule would free 500 MB or more within a week:
 
 It asks the same questions as the next clean would (last use, git, running programs), counts
 space that copies share once, and says “at least” when a minute was not enough to measure.
+When it cannot see which files programs use, it names the kinds it had to leave out for that.
 The days come from the record: the shortest of 7, 14 and 30 quiet days after which
 at most 1 in 20 things was used again, counted over at least 20 things and a record at least as
 long as those days. With less it proposes 30 and says that this is a default. When more are

@@ -70,6 +70,20 @@ class Days(HomeTestCase):
             self.assertEqual(self.propose(*sorted(lines + [back], key=lambda e: e["at_epoch"]))[0],
                              days, day)
 
+    def test_counted_with_the_folder_around_it_is_not_gone(self):
+        names = [f"a{n}/build" for n in range(20)]
+        first, merged = (line(day, *((n, what, 0) for n in names))
+                         for day, what in ((0, "first"), (8, "merged")))
+        # back with the same dates: nothing used it
+        self.assertEqual(self.propose(first, merged, line(10, *((n, "first", 0) for n in names)),
+                                      line(60)), (7, True))
+        # two of them were used meanwhile
+        back = line(10, *((n, "first", 9 * (n in names[:2])) for n in names))
+        self.assertEqual(self.tool.quiet_record([first, merged, back, line(60)], {})[1]["gradle-build"][7],
+                         [20, 2])
+        # never back: nobody knows more than what the last run before saw
+        self.assertEqual(self.propose(first, line(1), merged, line(60)), (30, False))
+
     def test_what_no_run_saw_is_no_proof_of_quiet(self):
         names = [f"a{n}/build" for n in range(20)]
         first = line(0, *((n, "first", 0) for n in names), all=True)
@@ -258,11 +272,50 @@ class Suggest(Projects):
         # a server runs in c
         self.lsof(os.path.join(self.home, "work/c"))
         self.assertEqual(self.found(scan=False), {})
-        # nobody can say what runs: a clean would remove nothing
+
+    def test_when_nobody_can_say_what_runs_only_what_a_clean_leaves_is_left_out(self):
+        self.project("a", 6 * MB)
+        self.store(size=5500000)
+        self.write(".npm/_cacache/blob", 7 * MB)
+        self.run_tool("policy", "set", "npm-cache", "ask")
+        self.write("work/web/package.json", 10)
+        self.write("work/web/node_modules/m/file", 8 * MB)
+        self.shift_clock(40)
+        self.read_on("work/web/node_modules/m/file", 39)
         self.lsof(own=False)
-        rc, out = self.run_tool("suggest")
-        self.assertEqual(rc, 2, out)
-        self.assertIn("could not see which files running programs use", out)
+        said = self.suggest()
+        self.assertEqual([s["id"] for s in said["suggestions"]], ["npm-cache"])
+        self.assertEqual(said["left_out"], [
+            {"id": item_id, "reason": "could not see which files running programs use"}
+            for item_id in ("gradle-build", "marked-cache")])
+        self.assertEqual({s["id"] for s in said["without_a_rule"]},
+                         {"gradle-build", "marked-cache", "node-modules"})
+        with patch.object(self.tool, "too_short", return_value=[
+                {"id": "x", "removed": 10, "came_back": 5, "older_than_days": 7}]):
+            rc, out = self.run_tool("suggest")
+        self.assertEqual(rc, 0, out)
+        for text in ("npm-cache clean", "Known, without a rule", "Rules that look too short",
+                     "Left out: gradle-build, marked-cache (could not see which files running "
+                     "programs use)."):
+            self.assertIn(text, out)
+        self.run_tool("policy", "set", "npm-cache", "keep")
+        self.assertIn("Nothing to suggest among the kinds it could check", self.run_tool("suggest")[1])
+        self.lsof()
+        self.assertEqual(self.suggest()["left_out"], [])
+        self.assertNotIn("Left out", self.run_tool("suggest")[1])
+
+    def test_a_default_says_why(self):
+        self.project("a0", 6 * MB)
+        self.shift_clock(40)
+        self.run_tool("scan")
+        for days, why in ((3, "is too short to say that fewer are enough. From 7 days on it can."),
+                          (200, "does not say yet that fewer are enough.")):
+            with self.subTest(days=days):
+                shutil.rmtree(os.path.dirname(self.tool.history_path(self.home)))
+                self.run_tool("scan")
+                self.record((0, [(f"work/a{n}/build", "first", 0) for n in range(5)]), days=days)
+                self.assertIn(f"   30 quiet days is a default: the record ({days} days) {why}\n",
+                              self.run_tool("suggest")[1])
 
     def test_out_of_time_says_at_least(self):
         self.project("a", 6 * MB)
@@ -413,6 +466,23 @@ class Watched(Projects):
         self.project("c", 2 * MB)
         self.assertTrue(self.watch())
         self.assertFalse(self.watch())
+
+    def test_when_nobody_can_say_what_runs(self):
+        self.project("a", 6 * MB)
+        self.write(".npm/_cacache/blob", 7 * MB)
+        self.run_tool("policy", "set", "npm-cache", "ask")
+        self.shift_clock(40)
+        self.lsof(own=False)
+        rc, out = self.run_tool("watch", "--no-notify", "--min-free-gb", "0", "--max-drop-gb", "9999")
+        self.assertEqual(rc, 0, out)
+        log = self.run_tool("watch", "--log")[1]
+        for text in (out, log):
+            self.assertIn("a rule for npm-cache would free", text)
+            self.assertIn("No suggestion for gradle-build: could not see which files", text)
+        logged = self.tool.read_change_log(self.home)[-1]["suggestions_left_out"]
+        self.assertEqual([r["id"] for r in logged], ["gradle-build"])
+        self.lsof()
+        self.assertTrue(self.watch())
 
     def test_not_named_with_a_rule(self):
         self.project("a", 6 * MB)

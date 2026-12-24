@@ -3154,7 +3154,15 @@ def _watch_notes(e):
 
 def _suggestion_lines(e):
     return [f"Suggestion: a rule for {s['id']} would free {fmt_bytes(s['frees'])} within "
-            f"{SUGGEST_WITHIN} days; `{NAME} suggest` says more." for s in e.get("suggestions", ())]
+            f"{SUGGEST_WITHIN} days; `{NAME} suggest` says more." for s in e.get("suggestions", ())
+            ] + [f"No suggestion for {ids}: {reason}."
+                 for ids, reason in _left_out(e.get("suggestions_left_out", ()))]
+
+
+def _left_out(rows):
+    """[(the ids with one reason, that reason)]"""
+    return [(", ".join(r["id"] for r in rows if r["reason"] == reason), reason)
+            for reason in dict.fromkeys(r["reason"] for r in rows)]
 
 
 def notify(title, message):
@@ -3459,9 +3467,11 @@ def cmd_watch(args, home):
     except Exception as exc:  # the next run compares with the last whole line
         print(f"{NAME}: could not add this run to the record: {exc}", file=sys.stderr)
     try:
-        new = new_suggestions(home, result, lines, args.stall_limit)
+        new, left_out = new_suggestions(home, result, lines, args.stall_limit)
         if new:
             entry["suggestions"] = new
+        if left_out:
+            entry["suggestions_left_out"] = left_out
     except Exception as exc:  # never worth a finished watch
         print(f"{NAME}: could not look for suggestions: {exc}", file=sys.stderr)
     append_change_log(home, entry)
@@ -4369,7 +4379,8 @@ def _in_or_around(folders):
 def _quiet_periods(lines):
     """{path: [its id, [(seconds nothing touched it, whether it was used after that)]]}. What
     went away was not needed again only when the lines saw its place empty for 30 days. What no
-    line saw is not known: it never makes a thing quieter."""
+    line saw is not known: it never makes a thing quieter. Nor does the time in which a thing
+    was "merged": there, but counted with the folder around it, so its dates are not seen."""
     things = {}
     for line in lines:
         at, rows = line["at_epoch"], {r["path"]: r for r in line["items"]}
@@ -4381,7 +4392,11 @@ def _quiet_periods(lines):
             if t is None:
                 if touched:
                     things[path] = {"id": r["id"], "periods": [], "touched": touched,
-                                    "seen": at, "gone": None}
+                                    "seen": at, "gone": None, "merged": False}
+                continue
+            if r is not None:
+                t["merged"] = r["what"] == "merged"
+            if t["merged"]:
                 continue
             if ended and t["gone"] is None:
                 t.update(gone=at, quiet=t["seen"] - t["touched"])
@@ -4479,7 +4494,7 @@ def without_a_rule(home, scan, policy, lines, found):
                 "id": entry.id, "title": _title(entry)[0], "things": len(rows), "size": size,
                 "on_paper": sum(r["bytes"] for r in rows), "older_than_days": days,
                 "days_from_record": told, "record_days": length, "quiet_then": quiet,
-                # so much would be a suggestion: a closer look found less, or had no time
+                # so much would be a suggestion: a closer look found less, or was not possible
                 "at_most": quiet >= SUGGEST_MIN_BYTES, "within_days": SUGGEST_WITHIN})
     return sorted(out, key=lambda s: -s["size"])[:SUGGEST_KNOWN]
 
@@ -4497,14 +4512,15 @@ def _known_lines(known):
                    f"{'at most ' if s['at_most'] else ''}{fmt_bytes(s['quiet_then'])} within "
                    f"{s['within_days']} days.")
     default = next((s for s in known if not s["days_from_record"]), None)
-    if default:
-        length, first = default["record_days"], SUGGEST_DAYS[0]
-        out.append(f"{default['older_than_days']} quiet days is a default: the record "
-                   f"({_days_text(length)}) " + (
-                       "is too short to say that fewer are enough. "
-                       f"From {first} days on it can." if length < first else
-                       "does not say yet that fewer are enough."))
-    return out
+    return out + ([_default_text(default)] if default else [])
+
+
+def _default_text(s):
+    """Why the days of a suggestion, or of a kind in without_a_rule, are only a default."""
+    length, first = s["record_days"], SUGGEST_DAYS[0]
+    return (f"{s['older_than_days']} quiet days is a default: the record ({_days_text(length)}) " + (
+        f"is too short to say that fewer are enough. From {first} days on it can."
+        if length < first else "does not say yet that fewer are enough."))
 
 
 def _folders(count):
@@ -4512,12 +4528,13 @@ def _folders(count):
 
 
 def suggestions(home, scan, policy, lines, time_limit, stall_limit, named=None):
-    """(rules worth switching on, ids there was no time to measure), biggest first. named: what
-    each id would have freed when it was last named; it counts again once that has doubled."""
+    """(rules worth switching on, ids there was no time to measure, [{"id", "reason"}] of those
+    left out because nobody can say whether a program uses them), biggest first. named: what each
+    id would have freed when it was last named; it counts again once that has doubled."""
     named, end = named or {}, time.monotonic() + time_limit
     now, week = _now(), SUGGEST_WITHIN * 86400
     length, stats = _scan_record(scan, lines)
-    found, unmeasured, todo, in_use = [], [], [], in_use_check()
+    found, unmeasured, left_out, todo, in_use = [], [], [], [], in_use_check()
     for entry, rows, days, told, ripe in undecided_kinds(home, scan, policy, length, stats):
         need = max(SUGGEST_MIN_BYTES, 2 * named.get(entry.id, 0))
         size = sum(map(_disk, ripe))
@@ -4533,9 +4550,10 @@ def suggestions(home, scan, policy, lines, time_limit, stall_limit, named=None):
         blocks, asked = {}, {r["rel"] for r in rows}
         plan, _recent = build_plan(home, scan, trial, [], left, stall_limit, fresh=True,
                                    in_use=in_use, blocks=blocks, now=now + week, ids={entry.id})
-        if any(r["reason"] == LOOK_FAILED for r in plan):
-            raise PolicyError(LOOK_FAILED)  # a clean would remove nothing
         plan = [r for r in plan if r.get("part_of", r["rel"]) in asked]
+        if any(r["reason"] == LOOK_FAILED for r in plan):
+            left_out.append({"id": entry.id, "reason": LOOK_FAILED})
+            continue
         then = [r for r in plan if r["remove"]]
         today = [r for r in then if min(r["days_quiet"], r.get("project_idle_days", math.inf))
                  - SUGGEST_WITHIN >= days]
@@ -4556,7 +4574,7 @@ def suggestions(home, scan, policy, lines, time_limit, stall_limit, named=None):
             "on_paper": sum(r["bytes"] for r in then), "things_then": len(then),
             "things_today": len(today), "at_least": cut or _minimum(then, blocks),
             "command": f"{NAME} policy set {entry.id} clean --older-than-days {days}"})
-    return sorted(found, key=lambda s: -s["frees"]), unmeasured
+    return sorted(found, key=lambda s: -s["frees"]), unmeasured, left_out
 
 
 def too_short(policy, lines):
@@ -4579,13 +4597,14 @@ def too_short(policy, lines):
 
 
 def new_suggestions(home, scan, lines, stall_limit):
-    """For a watch: the suggestions it has not named yet, or that would free twice as much now."""
+    """For a watch: the suggestions it has not named yet, or that would free twice as much now,
+    and what it had to leave out (see suggestions)."""
     named = {}
     for e in read_change_log(home) or ():
         named.update((s["id"], s["frees"]) for s in e.get("suggestions", ()))
     policy = load_policy(home, required=False) or default_policy()
-    found, _ = suggestions(home, scan, policy, lines, SUGGEST_TIME_LIMIT, stall_limit, named)
-    return [{k: s[k] for k in ("id", "older_than_days", "frees")} for s in found]
+    found, _, left_out = suggestions(home, scan, policy, lines, SUGGEST_TIME_LIMIT, stall_limit, named)
+    return [{k: s[k] for k in ("id", "older_than_days", "frees")} for s in found], left_out
 
 
 def cmd_suggest(args, home):
@@ -4595,17 +4614,19 @@ def cmd_suggest(args, home):
         return 1
     policy = load_policy(home, required=False) or default_policy()
     lines = read_history(home)
-    found, unmeasured = suggestions(home, scan, policy, lines, args.time_limit, args.stall_limit)
+    found, unmeasured, left_out = suggestions(home, scan, policy, lines, args.time_limit,
+                                              args.stall_limit)
     known, short = without_a_rule(home, scan, policy, lines, found), too_short(policy, lines)
     if args.json:
         print(json.dumps({"scanned_at": scan["scanned_at"], "suggestions": found,
-                          "without_a_rule": known,
+                          "without_a_rule": known, "left_out": left_out,
                           "not_enough_time_for": unmeasured, "rules_that_look_too_short": short},
                          indent=2, ensure_ascii=False))
         return 0
     if not found:
-        print("Nothing to suggest: no rule for a cache or a project folder that you have not "
-              f"decided yet would free {fmt_bytes(SUGGEST_MIN_BYTES)} within {SUGGEST_WITHIN} days.")
+        print(f"Nothing to suggest{' among the kinds it could check' if left_out else ''}: no rule "
+              "for a cache or a project folder that you have not decided yet would free "
+              f"{fmt_bytes(SUGGEST_MIN_BYTES)} within {SUGGEST_WITHIN} days.")
     for n, s in enumerate(found, 1):
         days, more = s["older_than_days"], "at least " if s["at_least"] else ""
         print(f"{n}. {s['title']}, {_folders(s['things'])}")
@@ -4615,8 +4636,7 @@ def cmd_suggest(args, home):
               f"({fmt_bytes(s['on_paper'])} on paper).")
         print(f"   After {days} quiet days {s['used_again']} of {s['quiet_things']} were used again "
               f"(record of {_days_text(s['record_days'])})." if s["days_from_record"] else
-              f"   {days} quiet days is a default: the record ({_days_text(s['record_days'])}) is "
-              "too short to say when they are used again.")
+              f"   {_default_text(s)}")
         print(f"   Switch it on: {s['command']}")
         print()
     if found:
@@ -4627,6 +4647,8 @@ def cmd_suggest(args, home):
               "suggestion.")
     if unmeasured:
         print(f"Not enough time to measure: {', '.join(unmeasured)}.")
+    for ids, reason in _left_out(left_out):
+        print(f"Left out: {ids} ({reason}).")
     print("".join(text + "\n" for text in _known_lines(known)), end="")
     if short:
         print("Rules that look too short:")

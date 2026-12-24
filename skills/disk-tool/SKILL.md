@@ -99,7 +99,7 @@ When a scan is done, or the user asks for space, run `disk-tool suggest` (it can
 to a minute). It lists caches and project folders the policy says `ask` for, where a rule
 would free 500 MB or more within a week. Offer **one**, the biggest: what it is, how the tool
 knows, what it frees today and within 7 days, and what the days rest on. Say it plainly when
-the days are only a default because the record is too short. Say that macOS does not note
+the days are only a default, and why. Say that macOS does not note
 every read (such as a script that another program runs), so a thing in use can look quiet, and
 that the dry run comes first.
 Only after a yes to that one suggestion run the command it prints; then show the dry run

@@ -100,6 +100,13 @@ class Watched(HomeTestCase):
             self.run_day(item("stuff", 460, name))
             self.assertEqual(self.changes(), {})
 
+    def test_nested_private_setting_does_not_restart_the_parent_every_day(self):
+        self.run_tool("private", "add", "stuff")
+        self.run_tool("private", "add", "stuff/inside")
+        self.run_day()
+        self.run_day(item("stuff", 600, "private"))
+        self.assertEqual(self.changes(), {"private:~/stuff": 600})
+
     def test_first_watch_after_manual_scan_has_no_whole_outside_size(self):
         self.run_day(outside=place(800, 1), manual=True)
         first = self.run_day(outside=place(800, 1))

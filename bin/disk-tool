@@ -2348,7 +2348,7 @@ def _above(rel, rows):
 def _new_baselines(base, scan, rows, seen, unread):
     """Settle changes in ownership before comparing sizes. Return paths for
     which neither side of a transfer could be compared reliably."""
-    private = set(base["anew"]) | (set(base["private"]) ^ set(scan.get("private", ())))
+    private = set(base["anew"]) | (set(base["private"]) ^ set(_outer_private(scan.get("private", ()))))
     reset = {k for k in rows.keys() | seen.keys() if not k.startswith("/") and _inside(k, private)}
     reset.update(parent for p in private for r in (rows, seen) if (parent := _above(p, r)))
     then, now = base["catalog"], _catalog_of(scan)

@@ -173,6 +173,35 @@ class Watched(HomeTestCase):
         self.run_day(outside=place(50, 2))
         self.assertEqual(self.changes(), {})
 
+    def outside_listing(self, size, *failed):
+        os.makedirs(os.path.join(self.outside, "Library"), exist_ok=True)
+
+        def walk(root, roots, on_listing, *args, **kwargs):
+            rel = ("Library",)
+            on_listing(rel, roots[rel], {"x": [[name, "permission"] for name in failed],
+                                         "f": [size, 0, 1, size]})
+            return None, {}
+
+        with patch.object(self.tool, "walk", walk):
+            location, = self.tool.scan_outside(self.outside, self.home, 60, 20)["locations"]
+        self.assertEqual(location["not_measured"], 1)
+        for name in failed:
+            self.assertNotIn(name, json.dumps(location))
+        return location
+
+    def test_different_unreadable_entries_in_one_folder_are_not_growth(self):
+        self.run_day(outside=self.outside_listing(self.tool.GB, "large.bin"))
+        self.run_day(outside=self.outside_listing(10 * self.tool.GB, "small.bin"))
+        self.assertEqual(self.changes(), {})
+
+    def test_unreadable_entry_order_does_not_change_the_mark(self):
+        first = self.outside_listing(MB, "one.bin", "two.bin")
+        second = self.outside_listing(2 * MB, "two.bin", "one.bin")
+        self.assertEqual(first["gap_mark"], second["gap_mark"])
+        self.run_day(outside=first)
+        self.run_day(outside=second)
+        self.assertEqual(self.changes(), {"/Library": 1})
+
     def test_home_name_cannot_overwrite_a_volume(self):
         self.run_day(item("volume:VM", 50), volumes={"VM": 90 * MB})
         self.run_day(item("volume:VM", 80), volumes={"VM": 70 * MB})

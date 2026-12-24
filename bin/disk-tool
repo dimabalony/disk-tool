@@ -1666,11 +1666,13 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
                           "partial": False, "not_measured": 0, "children": {}}
     seen = set()
 
-    def blocked(m, rel):
+    def blocked(m, rel, failed=()):
         m["not_measured"] += 1
         m["partial"] = True
         # Independent of directory order. Keep no names from inside these places.
-        m["gap_mark"] = m.get("gap_mark", 0) ^ zlib.crc32(os.fsencode("/".join(rel)))
+        names = sorted(name for name, _ in failed)
+        key = "\0".join(["/".join(rel), *names])
+        m["gap_mark"] = m.get("gap_mark", 0) ^ zlib.crc32(os.fsencode(key))
 
     def on_listing(rel, loc, msg):
         m = found[loc]
@@ -1682,7 +1684,7 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
                 blocked(m, rel)
             return {}
         if "x" in msg:
-            blocked(m, rel)
+            blocked(m, rel, msg["x"])
         subs, depth = {}, len(loc)
         for name, kind, size, _newest, link, _, disk in msg.get("e") or ():
             if kind == 2:
@@ -2338,6 +2340,7 @@ def _readings(scan, paper=False):
                     or any(a.startswith(rel + "/") for a in areas)):
                 gaps = None
             elif r["kind"] == "private":
+                # Only counts leave private folders, never names or their fingerprints.
                 gaps = [r["not_measured"]] if r.get("not_measured") else None
             elif names:
                 gaps = sorted(names - too_long)

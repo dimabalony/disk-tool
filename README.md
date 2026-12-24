@@ -66,9 +66,11 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
    - **What a running program uses stays**: it works in the folder, or has a file in it open. For
      build output and dependencies that is the whole project, so a development server that has run
      for days keeps its `node_modules`, and so does a terminal that is open in the project. If
-     the tool cannot see which files programs use, it leaves the output of every project and says so.
+     the tool cannot see all files that programs use, only caches it knows by their place
+     still go; the rest stays, and it says so.
    - `--apply` asks everything again for each thing right before it moves it: its size and dates,
-     that it is the same folder, the git checks, the running programs, your policy.
+     that it is the very folder the dry run listed, the git checks, the running programs, your
+     policy.
    - Some caches are cleaned part by part: Xcode DerivedData (per project), `~/.konan`
      (per Kotlin/Native version and dependency), JetBrains caches (per IDE version),
      Swift Package Manager (per package) and Gradle versions. Each part goes when nothing
@@ -85,8 +87,9 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      They are *ask* until you set a rule for `marked-cache` or for one of them by its path; a rule
      for all of `cache` does not reach them. The mark never counts in Documents, Desktop,
      Downloads, Movies, Music, Pictures, Public or a cloud folder, in git's own files, in or around
-     an app or a git repository, or in a private folder. A marked folder that holds something
-     your policy says *keep* or *ask* for stays whole.
+     an app or a git repository, or in a private folder. A marked folder that holds something with
+     a rule of its own (a known cache, the output of a project, a path in your policy) stays whole,
+     whatever that rule says.
    - A git worktree made with `git worktree add` is *ask* until you name it
      (`policy set git-worktree clean`, 60 days unless you give `--older-than-days`).
      Then it is offered only when it is not locked, nothing in it is uncommitted, staged

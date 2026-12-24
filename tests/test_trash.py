@@ -923,7 +923,7 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
 
                 def once():
                     looks.append(None)
-                    return None if len(looks) == failing else look()
+                    return ([], False) if len(looks) == failing else look()
                 with patch.object(self.tool, "files_in_use", once), \
                         patch.object(self.tool, "LOOK_MAX_AGE", 600):
                     self.assertIn("could not see which files", self.ok("clean", "--apply"))
@@ -983,7 +983,7 @@ for name, shown, same in (
         ("\u00fcab\u00fcb", "xabxab", True), ("\u00fcab\u00fcb", "xabab", True),
         ("\u00fcab\u00fcb", "xab", False), ("\u00fcab\u00fcb", "xab/xb", False),
         ("\u00fcab\u00fcb", "xabxb.txt", False)):
-    t.files_in_use = lambda: ["/home/.Trash/" + shown + "/sub/file"]
+    t.files_in_use = lambda: (["/home/.Trash/" + shown + "/sub/file"], True)
     assert bool(t.in_use_check()("", (".Trash", name))) == same, ascii((name, shown))
 """
         subprocess.run([sys.executable, "-c", code], check=True, timeout=10,

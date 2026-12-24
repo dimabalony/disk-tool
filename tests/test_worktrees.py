@@ -52,6 +52,16 @@ class WorktreeTest(HomeTestCase):
         return ([r["rel"] for r in data["remove"]],
                 {r["rel"]: r["reason"] for r in data["left_alone"]})
 
+    def test_another_worktree_at_the_same_place_stays(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        path = self.worktree("one")
+        self.assertEqual(self.plan()[0], ["Developer/one"])
+        self.run_tool("clean")
+        git(self.app, "worktree", "remove", path)
+        git(self.app, "worktree", "add", "-q", path, "one")  # the same commit and branch
+        self.assertIn("it was replaced since the dry run", self.run_tool("clean", "--apply")[1])
+        self.assertTrue(os.path.isdir(path))
+
     def test_only_a_clean_pushed_old_worktree_is_a_candidate(self):
         self.run_tool("policy", "set", "git-worktree", "clean")  # 60 days by default
         done = self.worktree("done")

@@ -397,7 +397,7 @@ def _project_allowed(rel, owner):
     if (owner is not None and owner.entry.kind != "user"
             and owner.entry not in (WORKTREE, MARKED)):
         return False
-    if rel[0] in ("Library", "Applications") or rel[0].startswith("."):
+    if _closed_top(rel[0]) or rel[0].startswith("."):
         return False
     return not any(part.lower().endswith(".app") for part in rel[:-1])
 
@@ -916,10 +916,15 @@ _MARKER_FILES = {m for p in PROJECT_FOLDERS for m in p.next_to}  # always sent o
 # a folder named gradle, outside ~/Library, ~/Applications and the Trash.
 VERSION_CATALOG = "libs.versions.toml"
 VERSION_CATALOG_MAX = 256 * 1024
-NO_READ_TOP = ("Library", "Applications", ".Trash")
+NO_READ_TOP = ("library", "applications", ".trash")
 SF_DATALESS = 0x40000000  # a cloud file whose contents are not on this Mac
 _KOTLIN_ID = re.compile(r"""["']org\.jetbrains\.kotlin[.:]""")
 _QUOTED = r"""\s*=\s*["']([^"']+)["']"""
+
+
+def _closed_top(name):
+    """Whether a folder of the home folder is one of NO_READ_TOP, however it is spelled."""
+    return name.casefold() in NO_READ_TOP
 
 
 def kotlin_versions(text):
@@ -1016,19 +1021,24 @@ _OWN_TOP = re.compile(r"(documents|desktop|downloads|movies|music|pictures|publi
 
 
 def _marked_place(home, rel):
-    """Whether a marked cache counts at `rel` (a tuple): in a project or in a hidden folder of
-    the home folder, and no part of git's own files, of an app or of a person's own folders."""
-    if (len(rel) < 2 or rel[0] in NO_READ_TOP or _OWN_TOP.match(rel[0])
+    """The project a marked cache at `rel` (a tuple) belongs to: the nearest git checkout around
+    it, else the nearest folder with a project's file. "" in a hidden folder of the home folder
+    without one. None where the mark does not count: elsewhere, and in git's own files, an app
+    or a person's own folders."""
+    if (len(rel) < 2 or _closed_top(rel[0]) or _OWN_TOP.match(rel[0])
             or any(part.lower() == ".git" or part.lower().endswith(".app") for part in rel)):
-        return False
-    project = rel[0].startswith(".")
+        return None
+    checkout = project = None
     for n in range(1, len(rel) + 1):
         def here(name):
             return os.path.lexists(os.path.join(home, *rel[:n], name))
         if all(map(here, ("HEAD", "objects", "refs"))):  # a bare repository
-            return False
-        project = project or here(".git") or n < len(rel) and any(map(here, _MARKER_FILES))
-    return project
+            return None
+        if n < len(rel) and here(".git"):
+            checkout = rel[:n]
+        elif n < len(rel) and any(map(here, _MARKER_FILES)):
+            project = rel[:n]
+    return "/".join(checkout or project or ()) or ("" if rel[0].startswith(".") else None)
 
 
 def catalog_rel(project):
@@ -1335,7 +1345,7 @@ def walker_main(base):
                             msg.setdefault("shared", []).append(
                                 [name, ino, links, clone, refs, size, own])
                         if match and (name == ".git" or (name == VERSION_CATALOG and rel
-                                      and rel[-1] == "gradle" and rel[0] not in NO_READ_TOP)):
+                                      and rel[-1] == "gradle" and not _closed_top(rel[0]))):
                             file = os.path.join(path, name)
                             try:
                                 st = os.lstat(file)
@@ -1349,8 +1359,9 @@ def walker_main(base):
                                     msg["wt"] = 1
                             else:
                                 msg["kv"] = _read_version_catalog(file, st)
-                        if match and name == CACHE_TAG and not kind and _marked_place(base, rel):
-                            if _is_cache_tag(os.path.join(path, name)):
+                        if match and name == CACHE_TAG and not kind:
+                            if (_marked_place(base, rel) is not None
+                                    and _is_cache_tag(os.path.join(path, name))):
                                 msg["ct"] = 1
                         if kind:
                             markers = 0
@@ -4717,7 +4728,7 @@ def _blank_measure():
             "unreadable": False, "mount": False, "timeout": False,
             "missing": False, "link": False, "no_answer": False, "private": False, "git": [],
             "bare": [],  # maybe a bare git repository (see chat_git_check)
-            "holds": [], "app": False}  # of a marked cache: catalog items; a bare repository or an app
+            "holds": [], "app": False}  # of a marked cache: see marked_problem
 
 
 def unit_of(container, parents, rel):
@@ -4812,10 +4823,9 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                 for name, kind, _size, _newest, _link, markers, *_ in rows:
                     crel = rel + (name,)
                     entry = match_path(crel) or (
-                        match_project(crel, names, markers or ())
-                        if kind == 1 and _project_allowed(crel, None) else None)
+                        kind == 1 and match_project(crel, names, markers or ()))
                     if entry:
-                        m["holds"].append(("/".join(crel), entry))
+                        m["holds"].append("/".join(crel))
             subs = {}
             for name, *info in msg.get("shared", ()):
                 p = part(root, rel + (name,), False)
@@ -5308,13 +5318,10 @@ def marked_problem(home, rel, m, policy):
         return f"its {CACHE_TAG} is gone, so nothing says that it is a cache"
     if m["git"] or m["app"]:
         return "it holds a git repository or an app"
-    if not _marked_place(home, tuple(rel.split("/"))):
+    if _marked_place(home, tuple(rel.split("/"))) is None:
         return f"a {CACHE_TAG} counts only in a project or a hidden folder, and not in git's files"
-    held = [(r, rule_for(policy, entry, r)["action"]) for r, entry in m["holds"]] + [
-        (p, r["action"]) for p, r in (policy.get("paths") or {}).items()
-        if p != rel and _inside(p, [rel])]
-    return next((f"it holds {disp(r)}, for which your policy says {action}"
-                 for r, action in held if action != "clean"), None)
+    held = m["holds"] + [p for p in policy.get("paths") or () if p != rel and _inside(p, [rel])]
+    return f"it holds {disp(held[0])}, which has a rule of its own" if held else None
 
 
 def _quiet_since(entry, changed, used):
@@ -5657,15 +5664,19 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
 
     def used(row):
         """Whether a running program uses it, or anything in the project it was made for. When
-        nobody can say, the output of a project and the folder of a chat stay."""
-        project = row["id"] in _PROJECT_IDS | {MARKED.id} and project_of(scan, row["rel"])
-        if not project and row["id"] in _PROJECT_IDS:
-            project = os.path.dirname(row["rel"])
-        if not project:
-            reason = in_use(row["id"], tuple(row["rel"].split("/")))
-            return None if reason == LOOK_FAILED and row["id"] != CHAT_SCRATCH else reason
-        reason = in_use(row["id"], (os.path.basename(home), *project.split("/")))
-        return f"a running program uses its project {disp(project)}" if reason == IN_USE else reason
+        nobody can say, only what the catalog itself calls a cache goes."""
+        key, project = tuple(row["rel"].split("/")), None
+        if row["id"] == MARKED.id:
+            project = _marked_place(home, key)
+        elif row["id"] in _PROJECT_IDS:
+            project = project_of(scan, row["rel"]) or os.path.dirname(row["rel"])
+        if project:
+            key = (os.path.basename(home), *project.split("/"))
+        reason = in_use(row["id"], key)
+        if reason == LOOK_FAILED and row["kind"] == "cache" and row["id"] != MARKED.id:
+            return None
+        return (f"a running program uses its project {disp(project)}" if project and reason == IN_USE
+                else reason)
 
     def pinned():
         if not pins:
@@ -5698,12 +5709,13 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
             row["bytes"], row["on_disk"] = m["bytes"], m["on_disk"]
             quiet = _quiet_since(ENTRIES[row["id"]], m["newest"], m["used"])
             row.update(_dates(m, quiet, now))
+            problem = row["id"] == MARKED.id and marked_problem(home, row["rel"], m, policy)
             if m["unreadable"]:
                 reason = "could not look inside all of it"
             elif m["mount"]:
                 reason = "another disk is mounted inside it"
-            elif row["id"] == MARKED.id and marked_problem(home, row["rel"], m, policy):
-                reason = marked_problem(home, row["rel"], m, policy)
+            elif problem:
+                reason = problem
             elif row["id"] == WORKTREE.id:
                 reason, info = worktree_check(home, row["path"], private)
                 if reason is None:
@@ -5747,7 +5759,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
             what = "the git worktree " if going[around] == WORKTREE.id else ""
             row["reason"] = f"goes with {what}{disp(around)} around it"
         row["remove"] = row["reason"] is None
-        if fresh and row["remove"]:
+        if row["remove"]:
             row["identity"] = thing_identity(row["path"])
     return rows, recent
 
@@ -5792,7 +5804,7 @@ def read_catalogs_again(home, scan, private, time_limit, stall_limit):
             res[c["project"]] = "private"
             continue
         res[c["project"]] = None
-        if (gradle[0] not in NO_READ_TOP
+        if (not _closed_top(gradle[0])
                 and os.path.realpath(os.path.join(home, *gradle)) == gradle_path):
             roots[gradle] = c["project"]
     if not roots:
@@ -5836,7 +5848,7 @@ def pin_check(scan, fresh=None):
     # "complete" scan can still have these: macOS privacy protection is not a failure)
     closed = [r["rel"] for r in scan.get("not_measured") or ()
               if r.get("reason") != "other-disk"
-              and r["rel"].split("/")[0] not in NO_READ_TOP]
+              and not _closed_top(r["rel"].split("/")[0])]
     for project, versions in sorted((fresh or {}).items()):
         if versions is None or versions == "private":
             unread.append(project if versions is None else None)
@@ -5879,43 +5891,47 @@ LSOF_FAILED = re.compile(r"(?!FD info error: Invalid argument)[^/\s]+ info error
                          r"no more information|"
                          r"vnode: (?!FD unavailable|process unavailable)")
 LOOK_MAX_AGE = 5  # seconds a look at the files in use counts
+LOOK_TRIES = 3  # failed looks in one run: each can take a minute
 IN_USE, LOOK_FAILED = "a running program uses it", "could not see which files running programs use"
 
 
 def files_in_use():
     """The working folder and every open file of the running programs macOS lets this account
-    see, or None when the look failed: an answer without a name for this very process, or with
-    an error in place of a name, is not a whole one."""
+    see, and whether that is all of it: an answer without a name for this very process, or with
+    an error in place of a name, is not."""
     try:
         done = subprocess.run([LSOF, "-w", "-n", "-P", "-F", "pn"],
                               capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
                               env=dict(os.environ, LC_ALL="en_US.UTF-8"))
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+        out, whole = done.stdout, not done.returncode
+    except subprocess.TimeoutExpired as exc:
+        out, whole = exc.stdout or b"", False
+    except OSError:
+        return [], False
     names, program, seen = [], None, set()
-    for line in done.stdout.decode("utf-8", "replace").split("\n"):
+    for line in out.decode("utf-8", "replace").split("\n"):
         if line.startswith("p"):
             program = line[1:]
         elif line.startswith("n"):
             names.append(line[1:])
             seen.add(program)
-    if done.returncode or str(os.getpid()) not in seen or any(map(LSOF_FAILED.match, names)):
-        return None
-    return names
+    return names, whole and str(os.getpid()) in seen and not any(map(LSOF_FAILED.match, names))
 
 
 def in_use_check():
     """A test for one unit, like pin_check: whether a running program uses something in it.
     Looks at all programs at the first question, and again once that is LOOK_MAX_AGE old, or
-    when the answer must be `fresh`."""
-    look = {}
+    when the answer must be `fresh`. A look that was not whole can say that a thing is in use,
+    never that it is not."""
+    look = {"names": [], "whole": False, "at": None, "failed": 0}
 
     def test(_entry_id, key, fresh=False):
-        if not look or (look["names"] is not None  # one that failed is not tried again
-                        and (fresh or time.monotonic() - look["at"] > LOOK_MAX_AGE)):
-            look.update(names=files_in_use(), at=time.monotonic())
-        if look["names"] is None:
-            return LOOK_FAILED
+        if look["at"] is None or look["failed"] < LOOK_TRIES and (
+                fresh or time.monotonic() - look["at"] > LOOK_MAX_AGE):
+            names, whole = files_in_use()
+            look.update(names=names if whole else names + look["names"], whole=whole,
+                        at=time.monotonic(), failed=look["failed"] + (not whole))
+        unseen = None if look["whole"] else LOOK_FAILED
         # by its path under home: macOS may write what is before that in another way
         inside = "/" + "/".join(key) + "/"
         # lsof writes a line break, a backslash or a new emoji in its own way (\n, \\, \xf0):
@@ -5924,10 +5940,10 @@ def in_use_check():
         # the lookahead is for: a long name has practically endless combinations.
         first, *rest = map(re.escape, re.split(r"[^ -\[\]-~]+", inside))
         if not rest:
-            return IN_USE if any(inside in f + "/" for f in look["names"]) else None
+            return IN_USE if any(inside in f + "/" for f in look["names"]) else unseen
         inside = re.compile(first + "".join(f"(?=(?P<g{n}>[^/]*?{piece}))(?P=g{n})"
                                             for n, piece in enumerate(rest)))
-        return IN_USE if any(inside.search(f + "/") for f in look["names"]) else None
+        return IN_USE if any(inside.search(f + "/") for f in look["names"]) else unseen
     return test
 
 
@@ -7120,6 +7136,13 @@ def _lock_state(fd):
         fcntl.flock(fd, fcntl.LOCK_EX)
 
 
+def _names_in(folder):
+    try:
+        return set(os.listdir(folder))
+    except OSError:
+        return None
+
+
 def cmd_clean(args, home):
     if args.log is not None:
         return show_clean_log(args, home)
@@ -7163,6 +7186,7 @@ def cmd_clean(args, home):
         # A worktree goes only with the commit and upstream this dry run approved.
         plan = {"home": home, "created_epoch": _now(),
                 "remove": [r["rel"] for r in rows if r["remove"]],
+                "identities": {r["rel"]: r["identity"] for r in rows if r["remove"]},
                 "worktrees": {r["rel"]: {"head": r["head"], "upstream": r["upstream"]}
                               for r in rows if r["remove"] and r["id"] == WORKTREE.id}}
         if docker and docker["remove"]:
@@ -7193,6 +7217,8 @@ def cmd_clean(args, home):
               "within a day.")
         return 1
     shown = set(saved.get("remove", []))
+    listed = saved.get("identities")
+    listed = listed if isinstance(listed, dict) else {}
     approved = saved.get("worktrees")
     approved = approved if isinstance(approved, dict) else {}
     free_before = shutil.disk_usage(home).free
@@ -7253,6 +7279,12 @@ def cmd_clean(args, home):
             record(row, reason=row["reason"])
             skipped.append(row)
             continue
+        known = listed.get(row["rel"])
+        if not (row["identity"] and _valid_identity(known) and _same_thing(row["identity"], known)):
+            row["reason"] = "it was replaced since the dry run; run the dry run again"
+            record(row, reason=row["reason"])
+            skipped.append(row)
+            continue
         part = False
         extra = {}
         if row["id"] == WORKTREE.id:
@@ -7265,6 +7297,8 @@ def cmd_clean(args, home):
                 record(row, reason=row["reason"])
                 skipped.append(row)
                 continue
+        around = os.path.dirname(row["path"])
+        names = _names_in(around)  # before the last look: one of the two sees every change
         how, reason = None, check_again(home, scan, row, only, in_use=in_use, ours=ours,
                                         time_limit=args.time_limit, stall_limit=args.stall_limit)
         if reason is None and row["id"] == WORKTREE.id:
@@ -7276,8 +7310,9 @@ def cmd_clean(args, home):
                 extra["looked"] = looked
         if how:
             with contextlib.suppress(OSError):
-                st = os.stat(os.path.dirname(row["path"]))
-                ours[os.path.dirname(row["rel"])] = _seconds(max(st.st_mtime_ns, st.st_ctime_ns))
+                st = os.stat(around)  # its time is ours when nothing else in it came or went
+                if names and _names_in(around) == names - {os.path.basename(row["path"])}:
+                    ours[os.path.dirname(row["rel"])] = _seconds(max(st.st_mtime_ns, st.st_ctime_ns))
         record(row, how, reason, extra)
         if how:
             row["done"] = how

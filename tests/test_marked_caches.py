@@ -80,8 +80,9 @@ class Marked(HomeTestCase):
         self.write("a/build.gradle", 10)
         self.mkdir("plain/b")
         for rel in ("", "top", "Library/a/b", ".Trash/a", "Applications/a", "a/B.app/c", "plain/b"):
-            self.assertFalse(self.tool._marked_place(self.home, tuple(filter(None, rel.split("/")))), rel)
-        self.assertTrue(self.tool._marked_place(self.home, ("a", "b")))
+            self.assertIsNone(self.tool._marked_place(self.home, tuple(filter(None, rel.split("/")))), rel)
+        self.assertEqual(self.tool._marked_place(self.home, ("a", "b", "c")), "a")
+        self.assertEqual(self.tool._marked_place(self.home, (".hidden", "b")), "")
 
     def test_one_in_another_is_one(self):
         self.mark("work/outer")
@@ -172,7 +173,7 @@ class Marked(HomeTestCase):
             out = self.applied()
         self.assertEqual(self.there(*(f"work/{n}" for n in "abcde")),
                          [f"work/{n}" for n in "bcde"], out)
-        self.assertIn("it holds ~/work/d/app/node_modules, for which your policy says ask", out)
+        self.assertIn("it holds ~/work/d/app/node_modules, which has a rule of its own", out)
         self.assertEqual(out.count("it holds a git repository or an app"), 3, out)
 
     @unittest.skipUnless(HAS_GIT, "needs git")
@@ -193,8 +194,66 @@ class Marked(HomeTestCase):
                                                             "modules/app/node_modules", "nothing"))),
                          ["work/kept/child", "work/asked", "work/worktree/w",
                           "work/modules/app/node_modules"], out)
-        self.assertIn("it holds ~/work/kept/child, for which your policy says keep", out)
-        self.assertIn("it holds ~/work/asked/not/in/any/scan, for which your policy says ask", out)
+        self.assertIn("it holds ~/work/kept/child, which has a rule of its own", out)
+        self.assertIn("it holds ~/work/asked/not/in/any/scan, which has a rule of its own", out)
+
+    def test_what_holds_a_thing_with_any_rule_of_its_own_stays_whole(self):
+        for rel in (".tool/store", "work/output", "work/path", "work/idle"):
+            self.mark(rel)
+        # a project in a hidden folder, which is no item of its own
+        self.write(".tool/store/package.json", 10)
+        self.write(".tool/store/node_modules/x/index.js")
+        # output that waits longer than the marked folder around it
+        self.write("work/output/build.gradle", 10)
+        self.write("work/output/build/o")
+        self.rule(**{"work/path/deep/er": "clean"})
+        self.run_tool("policy", "set", "node-modules", "keep")
+        self.run_tool("policy", "set", "gradle-build", "clean", "--older-than-days", "90")
+        out = self.applied() + self.run_tool("clean")[1]
+        self.assertEqual(self.there(".tool/store/node_modules", "work/output/build", "work/path",
+                                    "work/idle"),
+                         [".tool/store/node_modules", "work/output/build", "work/path"], out)
+        for held in (".tool/store/node_modules", "work/output/build", "work/path/deep/er"):
+            self.assertIn(f"it holds ~/{held}, which has a rule of its own", out)
+
+    def test_a_problem_that_is_gone_when_asked_again(self):
+        self.mark(SPOT)
+        self.rule()
+        self.shift_clock(40)
+        self.run_tool("scan")
+        answers = iter(["a problem"])
+        with patch.object(self.tool, "marked_problem", lambda *args: next(answers, None)):
+            rows = json.loads(self.run_tool("clean", "--json")[1])
+        self.assertEqual([r["reason"] for r in rows["left_alone"]], ["a problem"])
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_a_program_in_its_project_keeps_it(self):
+        """Also when the scan has no output of that project and so does not know it."""
+        self.write("work/package.json", 10)
+        self.repository("code")
+        for rel in ("work/store", "code/part/store", ".tool/store", "idle/store"):
+            self.write(rel + "/blob", 2 * MB)
+            with open(self.write(rel + "/CACHEDIR.TAG", 0), "wb") as f:
+                f.write(LINE)
+        self.write("code/part/package.json", 10)
+        self.write("idle/package.json", 10)
+        # in a checkout the whole of it counts; a hidden folder without a project only itself
+        self.lsof(os.path.join(self.home, "work"), os.path.join(self.home, "code/elsewhere"),
+                  os.path.join(self.home, ".tool"))
+        self.rule()
+        out = self.applied() + self.run_tool("clean")[1]
+        self.assertEqual(self.there("work/store", "code/part/store", ".tool/store", "idle/store"),
+                         ["work/store", "code/part/store"], out)
+        for project in ("work", "code"):
+            self.assertIn(f"a running program uses its project ~/{project}\n", out)
+
+    def test_not_in_a_library_with_other_capitals(self):
+        for top in ("library", "APPLICATIONS"):
+            self.mark(f"{top}/tool/store")
+            self.write(f"{top}/web/package.json", 10)
+            self.write(f"{top}/web/node_modules/m/index.js")
+        items = self.scan()[1]
+        self.assertEqual({r["id"] for r in items.values()} & {"marked-cache", "node-modules"}, set())
 
     def test_a_rule_for_all_caches_does_not_reach_it(self):
         self.mark(SPOT, size=6 * MB)

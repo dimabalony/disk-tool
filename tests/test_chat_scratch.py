@@ -125,7 +125,7 @@ class ChatScratchTest(HomeTestCase):
         self.tool.LOOK_MAX_AGE = 0
         self.assertEqual(self.plan()[0], {"com.example.old"})
         with open(self.tool.LSOF + ".calls") as f:
-            self.assertEqual(len(f.readlines()), 1 + 1)  # a failed look is not tried again
+            self.assertEqual(len(f.readlines()), 1 + 3)  # a failed look is tried again twice
 
     def test_one_look_per_run_and_none_without_the_rule(self):
         for n in range(5):
@@ -235,16 +235,16 @@ class ChatScratchTest(HomeTestCase):
     def test_a_slow_look_is_not_old_when_it_arrives(self):
         self.tool.LOOK_MAX_AGE, looks, now = 5, [], [0]
         with patch.object(self.tool, "files_in_use", lambda: (looks.append(None), now.append(
-                now[-1] + 20), [])[2]), patch.object(self.tool.time, "monotonic", lambda: now[-1]):
+                now[-1] + 20), ([], True))[2]), patch.object(self.tool.time, "monotonic", lambda: now[-1]):
             in_use = self.tool.in_use_check()
             for _ in range(3):
                 self.assertIsNone(in_use("", ("a",)))
         self.assertEqual(len(looks), 1)
 
     def test_a_look_that_says_in_use_is_not_asked_again(self):
-        looks = iter([["/somewhere" + self.chat()[len(self.home):] + "/notes"]])
+        looks = iter([(["/somewhere" + self.chat()[len(self.home):] + "/notes"], True)])
         self.tool.LOOK_MAX_AGE = -1
-        with patch.object(self.tool, "files_in_use", lambda: next(looks, [])):
+        with patch.object(self.tool, "files_in_use", lambda: next(looks, ([], True))):
             self.assertIn("a running program uses it", self.plan()[1].get(IDLE, "goes"))
 
     def test_other_capitals_name_the_same_chat(self):

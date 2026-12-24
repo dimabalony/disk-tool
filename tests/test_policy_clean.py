@@ -1,6 +1,8 @@
 import json
 import os
 import shutil
+import subprocess
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -305,12 +307,102 @@ class LastLookTest(HomeTestCase):
 
         def on_day_40(*args, **kwargs):
             moved = remove_item(*args, **kwargs)
+            if changes and os.path.dirname(changes[0]) == os.path.dirname(args[1]):
+                os.unlink(changes.pop())  # somebody works in the project at that very moment
             os.utime(os.path.dirname(args[1]), (time.time() + 40 * 86400,) * 2)
             return moved
 
+        changes = []
         with patch.object(self.tool, "remove_item", on_day_40):
             out = self.applied()
-        self.assertEqual(self.there(*both), [], out)
+            self.assertEqual(self.there(*both), [], out)
+            for rel in both:
+                self.write(rel + "/m/file")
+            changes.append(self.write("work/whole/app/src.js", 10))
+            out = self.applied()
+        self.assertEqual(len(self.there(*both)), 1, out)
+        self.assertIn("its project ~/work/whole was in use 0 days ago", out)
+
+    def test_another_thing_at_the_place_the_dry_run_showed_stays(self):
+        part, output = self.DERIVED + "/one", self.project("app")
+        cache = "Library/Caches/example"
+        for rel in (part, cache):
+            self.write(rel + "/file")
+        for rel, argv in ((part, ["--path", self.DERIVED]), (cache, ["--path", cache]), (output, [])):
+            with self.subTest(rel=rel):
+                self.run_tool("scan")
+                self.run_tool("clean", *argv)
+                os.rename(os.path.join(self.home, rel), tempfile.mkdtemp(dir=self.outside))
+                self.write(rel + "/another")
+                out = self.run_tool("clean", "--apply", *argv)[1]
+                self.assertEqual(self.there(rel), [rel], out)
+                self.assertIn("it was replaced since the dry run; run the dry run again", out)
+                self.run_tool("clean", *argv)
+                self.run_tool("clean", "--apply", *argv)
+                self.assertEqual(self.there(rel), [])
+
+    def test_a_dry_run_of_an_older_version_removes_nothing(self):
+        self.run_tool("scan")
+        for spoil in (lambda plan: plan.pop("identities"), lambda plan: plan.update(identities=[]),
+                      lambda plan: plan["identities"].update({"Library/Caches/first": {"inode": 1}})):
+            self.run_tool("clean")
+            path = self.tool._plan_file(self.home)
+            with open(path) as f:
+                plan = json.load(f)
+            spoil(plan)
+            self.tool._write_json(path, plan)
+            self.assertIn("run the dry run again", self.run_tool("clean", "--apply")[1])
+            self.assertEqual(self.there("Library/Caches/first"), ["Library/Caches/first"])
+
+    def test_what_a_look_saw_counts_also_when_it_was_not_whole(self):
+        cache, part, log = "Library/Caches/open", self.DERIVED + "/open", "Library/Logs/app"
+        output, idle = self.project("app"), self.DERIVED + "/idle"
+        for rel in (cache, part, idle, log, ".tool/store"):
+            self.write(rel + "/file")
+        with open(self.write(".tool/store/CACHEDIR.TAG", 0), "wb") as f:
+            f.write(self.tool.CACHE_TAG_START)
+        for item_id in ("marked-cache", "logs"):
+            self.run_tool("policy", "set", item_id, "clean")
+        self.lsof(*(os.path.join(self.home, rel) for rel in (cache, part)), code=1)
+        out = self.applied()
+        # not seen in use: only a cache of the catalog goes, a marked one is none
+        self.assertEqual(self.there(cache, part, idle, log, output, ".tool/store", "Library/Caches/first"),
+                         [cache, part, log, output, ".tool/store"], out)
+        self.assertIn("a running program uses it", self.run_tool("clean")[1])
+
+    def test_a_look_that_failed_is_made_again_three_times(self):
+        looks = []
+
+        def look(answers):
+            def one():
+                looks.append(None)
+                return answers.pop(0)
+            return one
+
+        self.tool.LOOK_MAX_AGE = -1  # each one is old at once
+        failed, whole = ([], False), (["/x/home/a/file"], True)
+        with patch.object(self.tool, "files_in_use", look([failed, whole, failed, failed, whole])):
+            in_use = self.tool.in_use_check()
+            told = [in_use("", ("home", name)) for name in ("a", "a", "a", "b", "a", "b")]
+        used, unseen = self.tool.IN_USE, self.tool.LOOK_FAILED
+        # what the last whole look saw still counts when the ones after it fail
+        self.assertEqual(told, [unseen, used, used, unseen, used, unseen])
+        self.assertEqual(len(looks), 4)
+        slow = subprocess.TimeoutExpired("lsof", 60, output=b"p1\nfcwd\nn/some/where\n")
+        with patch.object(self.tool.subprocess, "run", side_effect=slow):
+            self.assertEqual(self.tool.files_in_use(), (["/some/where"], False))
+
+    def test_the_normal_way_still_works(self):
+        idle = ["Library/Caches/example", self.DERIVED + "/one", self.project("web"),
+                self.project("app", "build.gradle", "build"), "work/app/store", ".tool/store"]
+        for rel in idle:
+            self.write(rel + "/file")
+        for rel in idle[-2:]:
+            with open(self.write(rel + "/CACHEDIR.TAG", 0), "wb") as f:
+                f.write(self.tool.CACHE_TAG_START)
+        self.run_tool("policy", "set", "marked-cache", "clean")
+        out = self.applied()
+        self.assertEqual(self.there(*idle), [], out)
 
 
 @unittest.skipUnless(HAS_GIT, "needs git")

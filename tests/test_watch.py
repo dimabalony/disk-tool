@@ -255,7 +255,7 @@ class WatchTest(HomeTestCase):
         with patch.object(t, "_now", return_value=now):
             self.assertEqual(self.watch()[0], 0)
         self.assertEqual(len(self.log()), 2)
-        self.assertEqual(self.log()[-1]["moves"]["~/work"], 200 * KB)
+        self.assertEqual((self.log()[-1]["baseline"], self.log()[-1]["moves"]), (True, {}))
         self.assertEqual(t.load_ledger(self.home)["at_epoch"], now)
         self.assertEqual(t.latest_scan(self.home)["scanned_at_epoch"], now)
 

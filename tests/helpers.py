@@ -52,6 +52,7 @@ class HomeTestCase(unittest.TestCase):
             else:
                 os.environ[key] = value
         self.tool = load_tool()
+        self.lsof()  # answers, and nothing uses the home folder
         self.tool._volume_used = lambda home: (None, {})  # keep live swap changes out of test scans
 
     @staticmethod

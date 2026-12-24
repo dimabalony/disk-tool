@@ -4,8 +4,9 @@ import json
 import os
 import subprocess
 import unittest
+from unittest.mock import patch
 
-from helpers import HomeTestCase, load_tool
+from helpers import HAS_GIT, HomeTestCase, git, load_tool
 
 LINE = b"Signature: 8a477f597d28d172789f06886806bc55"
 MB = 10 ** 6
@@ -14,7 +15,9 @@ SPOT = "work/tool/store"
 
 class Marked(HomeTestCase):
     def mark(self, folder, text=LINE + b"\n# made by a test\n", size=2 * MB):
+        """A marked folder in a project."""
         self.write(folder + "/blob", size)
+        self.write(os.path.join(os.path.dirname(folder), "build.gradle"), 10)
         path = os.path.join(self.home, folder, "CACHEDIR.TAG")
         if text is not None:
             with open(path, "wb") as f:
@@ -30,8 +33,7 @@ class Marked(HomeTestCase):
         self.mark(".cached/deep/store")
         self.mark("Documents/tool/store")
         items = self.scan()[1]
-        self.assertEqual(self.marked(), {SPOT, "work/exact", ".cached/deep/store",
-                                         "Documents/tool/store"})
+        self.assertEqual(self.marked(), {SPOT, "work/exact", ".cached/deep/store"})
         self.assertEqual((items[SPOT]["kind"], items["work"]["kind"]), ("cache", "unknown"))
         self.assertGreater(items[SPOT]["bytes"], 2 * MB)
         self.assertLess(items["work"]["bytes"], MB)  # its bytes count once
@@ -75,14 +77,151 @@ class Marked(HomeTestCase):
             self.assertNotIn("client/deep", f.read())
 
     def test_where_no_marker_is_even_read(self):
-        for rel in ("", "top", "Library/a/b", ".Trash/a", "Applications/a", "a/B.app/c"):
-            self.assertFalse(self.tool._may_be_marked(tuple(filter(None, rel.split("/")))), rel)
-        self.assertTrue(self.tool._may_be_marked(("a", "b")))
+        self.write("a/build.gradle", 10)
+        self.mkdir("plain/b")
+        for rel in ("", "top", "Library/a/b", ".Trash/a", "Applications/a", "a/B.app/c", "plain/b"):
+            self.assertFalse(self.tool._marked_place(self.home, tuple(filter(None, rel.split("/")))), rel)
+        self.assertTrue(self.tool._marked_place(self.home, ("a", "b")))
 
     def test_one_in_another_is_one(self):
         self.mark("work/outer")
         self.mark("work/outer/in/ner")
         self.assertEqual(self.marked(), {"work/outer"})
+
+    def rule(self, **paths):
+        """The policy with a rule for marked caches, and one for each of `paths`."""
+        self.run_tool("policy", "init")
+        with open(self.tool.policy_path(self.home), "w") as f:
+            clean = {"action": "clean", "older_than_days": 30}
+            json.dump(dict(self.tool.default_policy(), items={"marked-cache": clean},
+                           paths={p: clean if rule == "clean" else {"action": rule}
+                                  for p, rule in paths.items()}), f)
+
+    def applied(self):
+        """What a clean 40 days from now says, after a scan and a dry run."""
+        self.shift_clock(40)
+        for command in (["scan"], ["clean"], ["clean", "--apply"]):
+            rc, out = self.run_tool(*command)
+            self.assertEqual(rc, 0, out)
+        return out
+
+    def there(self, *rels):
+        return [rel for rel in rels if os.path.isdir(os.path.join(self.home, rel))]
+
+    def repository(self, rel):
+        """One whose work is all saved elsewhere, as far as git can tell."""
+        path = self.mkdir(rel)
+        self.write(rel + "/src.txt", 10)
+        git(path, "init")
+        git(path, "add", "src.txt")
+        git(path, "commit", "-m", "x")
+        git(path, "update-ref", "refs/remotes/origin/main", "HEAD")
+        return path
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_no_repository_and_none_of_gits_own_files_is_a_cache(self):
+        for rel in ("work/app", "work/caps", "work/itself", "work/outer/deep/inner"):
+            self.repository(rel)
+        os.rename(os.path.join(self.home, "work/caps/.git"), os.path.join(self.home, "work/caps/.GIT"))
+        git(self.mkdir("work/bare"), "init", "--bare")
+        git(self.mkdir("work/around/x"), "init", "--bare")
+        git(os.path.join(self.home, "work/app"), "worktree", "add", "--detach",
+            os.path.join(self.home, "work/linked"))
+        git(os.path.join(self.home, "work/app"), "worktree", "add", "--detach",
+            os.path.join(self.home, "work/holds/w"))
+        git(self.mkdir("work/bare2"), "init", "--bare")
+        marked = ["work/app/.git/objects", "work/caps/.GIT/objects", "work/itself", "work/outer",
+                  "work/bare", "work/around", "work/linked", "work/holds", "work/bare2/objects",
+                  "work/odd/.GIT/part"]
+        for rel in marked:
+            with open(self.write(rel + "/CACHEDIR.TAG", 0), "wb") as f:
+                f.write(LINE)
+        self.write("work/build.gradle", 10)  # all of it is in a project
+        self.repository("code/app")
+        self.mark("code/app/deep/store")
+        os.unlink(os.path.join(self.home, "code/app/deep/build.gradle"))  # one by its .git alone
+        self.mark("work/modules")
+        self.write("work/modules/x/package.json", 10)
+        self.repository("work/modules/x/node_modules/deep")
+        self.mark(SPOT)
+        self.assertEqual(self.marked(), {SPOT, "code/app/deep/store"})
+        self.rule(**{rel: "clean" for rel in marked})
+        self.applied()
+        self.assertEqual(self.there(SPOT, *marked), marked)
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_what_comes_into_it_right_before_the_move(self):
+        self.mark("work/a", size=3 * MB)
+        self.mark("work/b")
+        self.mark("work/c")
+        self.mark("work/d")
+        self.mark("work/e")
+        self.rule()
+        remove_item = self.tool.remove_item
+
+        def meanwhile(*args, **kwargs):
+            if self.there("work/a"):
+                self.repository("work/b/deep")
+                git(self.mkdir("work/c/x"), "init", "--bare")
+                self.write("work/e/w/.git", 10)  # as a worktree or a submodule has it
+                self.write("work/d/app/package.json", 10)
+                self.write("work/d/app/node_modules/m/index.js", 10)
+            return remove_item(*args, **kwargs)
+
+        with patch.object(self.tool, "remove_item", meanwhile):
+            out = self.applied()
+        self.assertEqual(self.there(*(f"work/{n}" for n in "abcde")),
+                         [f"work/{n}" for n in "bcde"], out)
+        self.assertIn("it holds ~/work/d/app/node_modules, for which your policy says ask", out)
+        self.assertEqual(out.count("it holds a git repository or an app"), 3, out)
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_what_holds_a_thing_with_another_rule_stays_whole(self):
+        for name in ("kept", "asked", "modules", "worktree", "nothing"):
+            self.mark(f"work/{name}")
+        self.write("work/modules/app/package.json", 10)
+        self.write("work/modules/app/node_modules/m/index.js")
+        self.mark("work/kept/child")
+        self.run_tool("scan")
+        self.rule(**{"work/kept/child": "keep", "work/asked/not/in/any/scan": "ask"})
+        git(self.repository("other"), "worktree", "add", "--detach",
+            os.path.join(self.home, "work/worktree/w"))
+        git(os.path.join(self.home, "other"), "worktree", "lock",
+            os.path.join(self.home, "work/worktree/w"))
+        out = self.applied() + self.run_tool("clean")[1]
+        self.assertEqual(self.there(*(f"work/{n}" for n in ("kept/child", "asked", "worktree/w",
+                                                            "modules/app/node_modules", "nothing"))),
+                         ["work/kept/child", "work/asked", "work/worktree/w",
+                          "work/modules/app/node_modules"], out)
+        self.assertIn("it holds ~/work/kept/child, for which your policy says keep", out)
+        self.assertIn("it holds ~/work/asked/not/in/any/scan, for which your policy says ask", out)
+
+    def test_a_rule_for_all_caches_does_not_reach_it(self):
+        self.mark(SPOT, size=6 * MB)
+        self.run_tool("policy", "init")
+        self.run_tool("policy", "set", "cache", "clean", "--older-than-days", "30")
+        self.applied()
+        self.assertEqual(self.there(SPOT), [SPOT])
+        self.tool.SUGGEST_MIN_BYTES = 5 * MB
+        self.assertIn("policy set marked-cache clean", self.run_tool("suggest")[1])
+
+    def test_only_in_projects_and_hidden_folders_and_never_with_an_app(self):
+        apps = ["work/Foo.APP/Contents", "work/outer"]
+        self.write("work/outer/bin/Test.App/Contents/blob")
+        own = [f"{top}/tax" for top in (
+            "Documents", "Desktop", "Downloads", "Movies", "Music", "Pictures", "Public", "Dropbox",
+            "OneDrive - Example", "Google Drive", "Library/Mobile Documents")]
+        for rel in own + apps:
+            self.mark(rel)
+        self.mark("plain/no/project")
+        os.unlink(os.path.join(self.home, "plain/no/build.gradle"))
+        self.mark(SPOT)
+        self.mark(".hidden/tool")
+        self.assertEqual(self.marked(), {SPOT, ".hidden/tool"})
+        self.rule()
+        self.applied()
+        self.assertEqual(self.there(SPOT, ".hidden/tool", "plain/no/project", *own, *apps),
+                         ["plain/no/project", *own, *apps])
 
     def test_ask_until_there_is_a_rule(self):
         self.mark(SPOT)

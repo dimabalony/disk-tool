@@ -58,13 +58,32 @@ class Days(HomeTestCase):
 
     def test_gone_after_its_quiet_days_was_not_needed(self):
         lines = self.things(20, 8)
-        lines.insert(2, line(10, *((f"a{n}/build", "gone", 0) for n in range(20))))
+        lines[2:2] = [line(10, *((f"a{n}/build", "gone", 0) for n in range(20))), line(41)]
         self.assertEqual(self.propose(*lines), (7, True))
         # another one at its place within 30 days: it was needed
         for day, days in ((20, 30), (45, 7)):
             back = line(day, *((f"a{n}/build", "new", day) for n in range(2)))
             self.assertEqual(self.propose(*sorted(lines + [back], key=lambda e: e["at_epoch"]))[0],
                              days, day)
+
+    def test_what_no_run_saw_is_no_proof_of_quiet(self):
+        names = [f"a{n}/build" for n in range(20)]
+        first = line(0, *((n, "first", 0) for n in names), all=True)
+        # two went by day 8 and were there again on day 10, which only the run on day 45 saw
+        gone = line(8, *((n, "gone", 0) for n in names[:2]))
+        back = line(45, *((n, "new", 10) for n in names[:2]))
+        self.assertEqual(self.tool.quiet_record([first, gone, back, line(60)], {})[1]["gradle-build"][7],
+                         [20, 2])
+        self.assertEqual(self.propose(first, gone, back, line(60)), (14, True))
+        # gone on day 40, last seen on day 0: nobody knows how long it was quiet
+        gone = line(40, *((n, "gone", 0) for n in names))
+        self.assertEqual(self.propose(first, gone, line(60)), (30, False))
+        # and what no run could read since day 1, itself or a folder in or around it
+        for place in ("", "/a{}", "/a{}/build", "/a{}/build/deep"):
+            unread = sorted({"~" + place.format(n) for n in range(20)})
+            self.assertEqual(self.propose(first, line(1), line(40, unread=unread),
+                                          line(60, unread=unread)), (30, False), place)
+        self.assertEqual(self.propose(first, line(1), line(60, unread=["~/a1/build2"])), (7, True))
 
 
 class Projects(HomeTestCase):
@@ -80,6 +99,7 @@ class Projects(HomeTestCase):
 
 class Suggest(Projects):
     def store(self, rel=CACHE, size=6 * MB):
+        self.write(os.path.dirname(rel) + "/build.gradle", 10)
         with open(self.write(rel + "/CACHEDIR.TAG", 0), "wb") as f:
             f.write(b"Signature: 8a477f597d28d172789f06886806bc55\n")
         return self.write(rel + "/blob", size)
@@ -214,7 +234,31 @@ class Suggest(Projects):
         for item_id in found:
             entry = t.ENTRIES[item_id]
             self.assertTrue(entry.kind == "cache" or item_id in t._PROJECT_IDS, item_id)
-            self.assertFalse(entry.protected or entry.opt_in, item_id)
+            self.assertFalse(entry.protected or entry.opt_in and entry is not t.MARKED, item_id)
+
+    def test_it_promises_no_more_than_the_next_clean_frees(self):
+        self.tool.SUGGEST_MIN_BYTES = 3 * MB
+        self.project("a", 4 * MB)
+        self.write("work/b/build.gradle", 10)
+        os.makedirs(os.path.join(self.home, "work/b/build"))
+        subprocess.run(["/bin/cp", "-c", os.path.join(self.home, "work/a/build/out"),
+                        os.path.join(self.home, "work/b/build/out")], check=True)
+        self.project("c", 4 * MB)
+        self.shift_clock(40)
+        self.assertAlmostEqual(self.found()["gradle-build"]["frees_today"], 8 * MB, delta=50000)
+        # since the scan: somebody works in b, so the space it shares with a does not come back
+        self.write("work/b/src/new.kt", 10)
+        self.touch_future("work/b/src", 39)
+        s = self.found(scan=False)["gradle-build"]
+        self.assertAlmostEqual(s["frees_today"], 4 * MB, delta=50000)
+        # a server runs in c
+        self.lsof(os.path.join(self.home, "work/c"))
+        self.assertEqual(self.found(scan=False), {})
+        # nobody can say what runs: a clean would remove nothing
+        self.lsof(own=False)
+        rc, out = self.run_tool("suggest")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("could not see which files running programs use", out)
 
     def test_out_of_time_says_at_least(self):
         self.project("a", 6 * MB)
@@ -281,12 +325,14 @@ class Watched(Projects):
 
 
 class TooShort(HomeTestCase):
-    def rules(self, removed, back, ago=5, days=7):
+    def rules(self, removed, back, ago=5, days=7, rule=None):
         self.run_tool("policy", "init")
         self.run_tool("policy", "set", "gradle-build", "clean", "--older-than-days", str(days))
         shutil.rmtree(self.tool.state_dir(self.home), ignore_errors=True)
         rows = [{"path": f"~/work/a{n}/build", "id": "gradle-build", "size": 5, "days": 3,
-                 "removed": START - ago * DAY} for n in range(removed)]
+                 "removed": START - ago * DAY,
+                 "rule": rule or {"from": "id", "name": "gradle-build", "days": days}}
+                for n in range(removed)]
         self.tool._append_line(self.tool.history_path(self.home),
                                line(0, all=True, cleaned=rows, back=rows[:back]))
         self.run_tool("scan")
@@ -306,6 +352,55 @@ class TooShort(HomeTestCase):
     def test_only_the_last_60_days(self):
         self.assertEqual(len(self.rules(10, 5, ago=60)), 1)
         self.assertEqual(self.rules(10, 5, ago=61), [])
+
+    def test_the_rule_that_removed_it_is_the_one_that_is_too_short(self):
+        def rule(place, name, days=7):
+            return {"from": place, "name": name, "days": days}
+
+        # other rules removed them: one of their own each, or this one with other days
+        self.assertEqual(self.rules(10, 5, rule=rule("path", "work/a1/build", 1)), [])
+        self.assertEqual(self.rules(10, 5, rule=rule("id", "gradle-build", 1)), [])
+        self.assertEqual(self.rules(10, 5, rule=rule("kind", "dev")), [])
+        self.run_tool("policy", "set", "dev", "clean", "--older-than-days", "7")
+        shown = json.loads(self.run_tool("suggest", "--json")[1])["rules_that_look_too_short"]
+        self.assertEqual([r["id"] for r in shown], ["dev"])
+        # one thing that a rule of its own removes again and again
+        self.write("work/a 1/build.gradle", 10)
+        self.write("work/a 1/build/out", 2 * MB)
+        self.run_tool("scan")
+        rc, out = self.run_tool("policy", "set", "~/work/a 1/build", "clean", "--older-than-days", "7")
+        self.assertEqual(rc, 0, out)
+        shown = self.rules(10, 5, rule=rule("path", "work/a 1/build"))
+        self.assertEqual([r["id"] for r in shown], ["~/work/a 1/build"])
+        self.assertIn("policy set '~/work/a 1/build' clean --older-than-days 14",
+                      self.run_tool("suggest")[1])
+
+    def test_a_clean_notes_which_rule_removed_a_thing(self):
+        self.run_tool("policy", "init")
+        for name in "abcd":
+            self.write(f"work/{name}/build.gradle", 10)
+            self.write(f"work/{name}/build/out", 2 * MB)
+        self.write("Library/Caches/example/blob", 2 * MB)
+        self.write("Library/Developer/Xcode/DerivedData/x/blob", 2 * MB)
+        self.run_tool("scan")
+        self.run_tool("watch", "--no-notify", "--min-free-gb", "0", "--max-drop-gb", "9999")
+        self.run_tool("policy", "set", "gradle-build", "clean", "--older-than-days", "7")
+        self.run_tool("policy", "set", "~/work/b/build", "clean", "--older-than-days", "3")
+        self.run_tool("policy", "set", "cache", "clean", "--older-than-days", "9")
+        self.shift_clock(40)
+        self.run_tool("scan")
+        for more in (["--path", "work/c/build"], []):
+            self.run_tool("clean", *more)
+            rc, out = self.run_tool("clean", "--apply", *more)
+            self.assertEqual(rc, 0, out)
+        self.run_tool("watch", "--no-notify", "--min-free-gb", "0", "--max-drop-gb", "9999")
+        cleaned = {r["path"][2:]: r["rule"] and tuple(r["rule"].values())
+                   for r in self.tool.read_history(self.home)[-1]["cleaned"]}
+        self.assertEqual(cleaned, {
+            "work/a/build": ("id", "gradle-build", 7), "work/d/build": ("id", "gradle-build", 7),
+            "work/b/build": ("path", "work/b/build", 3), "work/c/build": None,
+            "Library/Caches/example": ("id", "library-caches", 30),
+            "Library/Developer/Xcode/DerivedData/x": ("id", "xcode-derived-data", 30)})
 
     def test_only_rules_that_clean(self):
         self.rules(10, 5)

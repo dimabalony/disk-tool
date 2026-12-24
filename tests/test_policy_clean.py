@@ -1,6 +1,9 @@
 import json
 import os
+import shutil
+import time
 import unittest
+from unittest.mock import patch
 
 from helpers import HAS_GIT, HomeTestCase, git
 
@@ -197,6 +200,117 @@ class CleanTest(HomeTestCase):
                          "a link, not the folder itself")
         self.assertEqual(check(self.home, os.path.join(self.home, "lnk/real")),
                          "reached through a link")
+
+
+class LastLookTest(HomeTestCase):
+    """Each thing is looked at again right before its own move, whatever took long before it."""
+
+    DERIVED = "Library/Developer/Xcode/DerivedData"
+
+    def setUp(self):
+        super().setUp()
+        self.shift_clock(40)  # everything written now looks 40 days old
+        self.run_tool("policy", "init")
+        self.run_tool("policy", "set", "node-modules", "clean")
+        self.run_tool("policy", "set", "gradle-build", "clean")
+        self.write("Library/Caches/first/blob", 900 * 1024)  # the biggest goes first
+
+    def project(self, name, marker="package.json", output="node_modules"):
+        self.write(f"work/{name}/{marker}", 10)
+        self.write(f"work/{name}/{output}/m/file")
+        return f"work/{name}/{output}"
+
+    def there(self, *rels):
+        return [rel for rel in rels if os.path.isdir(os.path.join(self.home, rel))]
+
+    def applied(self, meanwhile=lambda: None, *argv):
+        """What a clean says; `meanwhile` happens right before the first move."""
+        self.run_tool("scan")
+        self.run_tool("clean", *argv)
+        remove_item, first = self.tool.remove_item, []
+
+        def remove(*args, **kwargs):
+            if not first:
+                first.append(args)
+                meanwhile()
+            return remove_item(*args, **kwargs)
+
+        with patch.object(self.tool, "remove_item", remove):
+            rc, out = self.run_tool("clean", "--apply", *argv)
+        self.assertEqual(rc, 0, out)
+        return out
+
+    def test_what_happens_after_the_first_move_counts_for_the_rest(self):
+        caches = [f"Library/Caches/{n}" for n in ("read", "changed", "replaced", "kept", "open", "idle")]
+        parts = [f"{self.DERIVED}/{n}" for n in ("read-part", "open-part", "idle-part")]
+        for rel in caches + parts:
+            self.write(rel + "/file")
+        used, edited, idle = self.project("used"), self.project("edited"), self.project("idle")
+        self.run_tool("scan")
+
+        def meanwhile():
+            self.read_on("Library/Caches/read/file", 39)
+            self.read_on(f"{self.DERIVED}/read-part/file", 39)
+            self.read_on(used + "/m/file", 39)
+            self.write("work/edited/src/index.js", 10)
+            self.touch_future("work/edited/src", 39)
+            self.touch_future("Library/Caches/changed", 39)
+            old = os.path.join(self.home, "Library/Caches/replaced")
+            times = os.lstat(old)
+            os.rename(old, os.path.join(self.outside, "replaced"))
+            shutil.copytree(os.path.join(self.outside, "replaced"), old)
+            os.utime(old, ns=(times.st_atime_ns, times.st_mtime_ns))
+            self.run_tool("policy", "set", "~/Library/Caches/kept", "keep")
+            self.tool.LOOK_MAX_AGE = 0
+            self.lsof(os.path.join(self.home, "Library/Caches/open"),
+                      os.path.join(self.home, self.DERIVED, "open-part"))
+
+        out = self.applied(meanwhile)
+        self.assertEqual(self.there("Library/Caches/first", *caches, *parts, used, edited, idle),
+                         [*caches[:-1], *parts[:-1], used, edited], out)
+        for why in ("used 1 days ago (a file in it was read)", "changed 1 days ago",
+                    "or your policy changed, while the clean ran", "a running program uses it",
+                    "another thing with this name is there now",
+                    "its project ~/work/edited was in use 1 days ago"):
+            self.assertIn(why, out)
+
+    def test_a_program_that_runs_in_a_project_keeps_its_output(self):
+        """A development server reads nothing new for days and has only its folder open."""
+        self.write("work/served/src/index.js", 10)
+        served, other = self.project("served"), self.project("other")
+        self.lsof(os.path.join(self.home, "work/served"))
+        out = self.applied()
+        self.assertEqual(self.there(served, other), [served], out)
+        self.assertIn("a running program uses its project ~/work/served", self.run_tool("clean")[1])
+        self.applied(lambda: None, "--path", served)
+        self.assertEqual(self.there(served), [served])
+
+    def test_nothing_of_a_project_goes_when_nobody_can_say_what_runs(self):
+        output = self.project("app")
+        self.lsof(own=False)
+        self.applied()
+        self.assertEqual(self.there(output, "Library/Caches/first"), [output])
+        self.assertIn("could not see which files running programs use", self.run_tool("clean")[1])
+        self.lsof()
+        self.applied()
+        self.assertEqual(self.there(output), [])
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_all_output_of_one_project_goes_in_one_clean(self):
+        """Moving one changes the date of the folder around it: that is no use of the project."""
+        git(self.mkdir("work/whole"), "init")
+        git(os.path.join(self.home, "work/whole"), "commit", "--allow-empty", "-m", "x")
+        both = [self.project("whole/app", "build.gradle", "build"), self.project("whole/app")]
+        remove_item = self.tool.remove_item
+
+        def on_day_40(*args, **kwargs):
+            moved = remove_item(*args, **kwargs)
+            os.utime(os.path.dirname(args[1]), (time.time() + 40 * 86400,) * 2)
+            return moved
+
+        with patch.object(self.tool, "remove_item", on_day_40):
+            out = self.applied()
+        self.assertEqual(self.there(*both), [], out)
 
 
 @unittest.skipUnless(HAS_GIT, "needs git")

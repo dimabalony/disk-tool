@@ -100,7 +100,8 @@ to a minute). It lists caches and project folders the policy says `ask` for, whe
 would free 500 MB or more within a week. Offer **one**, the biggest: what it is, how the tool
 knows, what it frees today and within 7 days, and what the days rest on. Say it plainly when
 the days are only a default because the record is too short. Say that macOS does not note
-every read, so a thing in use can look quiet, and that the dry run comes first.
+every read (such as a script that another program runs), so a thing in use can look quiet, and
+that the dry run comes first.
 Only after a yes to that one suggestion run the command it prints; then show the dry run
 (`disk-tool clean`). A yes to one suggestion is not a yes to the next. If the user does not want
 it, `disk-tool policy set <id> keep` ends it; if they only want to wait, change nothing.
@@ -132,7 +133,9 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    `~/.konan`, JetBrains, Swift packages, Gradle versions): the list names each part,
    and the parts in use stay. Build output goes only when its project is idle too.
    Caches and developer files also stay when a file in them was read within the days; the
-   list says “used N days ago (a file in it was read)”.
+   list says “used N days ago (a file in it was read)”. What a running program uses stays, and
+   for build output that is the whole project: a terminal open in it is enough. `--apply` checks
+   each thing again right before it moves it, so it may leave some of the list: say which and why.
    Git worktrees are `ask` until the user names them: `disk-tool policy set
    git-worktree clean` (60 days by default) or one worktree by its path. `clean --path`
    skips that rule and the days (a keep rule and the git checks still hold): use it only

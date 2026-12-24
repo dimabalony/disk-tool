@@ -249,6 +249,124 @@ class Private(Record):
                          ["~/work/other/build"] * 2)
 
 
+    def as_an_older_version(self, folder):
+        """What `private add` of a version without this record left: only the list is new."""
+        path = self.tool.private_path(self.home)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"folders": [folder]}, f)
+
+    def test_a_private_folder_loses_its_names_in_every_older_line(self):
+        self.put("work/client/build.gradle", 10)
+        self.put("work/client/build/blob", 2 * MB)
+        self.put(BUILD + "/blob", 2 * MB)
+
+        def named():
+            with open(self.tool.history_path(self.home)) as f:
+                return "client/build" in f.read()
+
+        self.watch()
+        self.assertTrue(named())
+        self.as_an_older_version("work/client")
+        self.later(1)
+        self.watch()
+        self.assertFalse(named())
+        self.assertEqual(self.run_tool("private", "remove", "work/client")[0], 0)
+        self.assertFalse(named())
+        self.assertEqual(self.run_tool("history", "~/work/client/build")[0], 1)
+        self.later(1)
+        self.watch()  # not private any more: named again from here on
+        self.assertEqual([e["what"] for e in self.history("work/client/build")], [["first measured"]])
+        # and when no watch ran in between
+        self.as_an_older_version("work/client")
+        self.run_tool("private", "remove", "work/client")
+        self.assertFalse(named())
+
+    def test_places_that_could_not_be_read_lose_their_names_too(self):
+        self.put("work/client/closed/blob", 2 * MB)
+        closed = os.path.join(self.home, "work/client/closed")
+        os.chmod(closed, 0)
+        self.watch()
+        self.assertEqual(self.lines()[0]["unread"], ["~/work/client/closed"])
+        self.run_tool("private", "add", "work/client")
+        self.assertEqual(self.lines()[0]["unread"], [])
+
+
+class Mixed(Record):
+    """Runs of an older version in between, and a clock that jumps."""
+
+    def why(self, *argv):
+        rc, out = self.run_tool("why", "--json", *argv)
+        self.assertEqual(rc, 0, out)
+        report = json.loads(out)
+        return {i["path"]: round(i["delta"] / MB) for key in ("took", "gave_back", "balanced")
+                for r in report[key] for i in r["items"]}, report
+
+    def older_watch(self):
+        """One that writes the watch log and no record."""
+        with patch.object(self.tool, "save_history", side_effect=OSError("an older version")):
+            self.watch()
+
+    def test_an_older_version_in_between(self):
+        self.tool.CHANGE_MIN_BYTES = MB  # what the watch log names
+        self.put("work/a/build.gradle", 10)
+        self.put("work/a/build/blob", 2 * MB)
+        self.put("notes/big", 2 * MB)
+        self.watch()
+        self.later(1)
+        self.put("work/a/build/blob", 4 * MB)
+        self.put("notes/big", 4 * MB)
+        self.put(CACHE + "/blob", 3 * MB)
+        self.older_watch()
+        self.later(1)
+        self.put("work/a/build/blob", 7 * MB)
+        self.put("notes/big", 2 * MB)
+        shutil.rmtree(os.path.join(self.home, CACHE))
+        self.watch()
+        changes = {"~/work/a/build": 3, "~/notes": -2, "~/" + CACHE: -3}
+        self.assertEqual(self.why("--since", "1d")[0], changes)
+        self.assertEqual(self.why()[0], {"~/work/a/build": 5})  # the rest came out even
+        # the record itself has what changed since its own last line
+        last = self.history("work/a/build")[-1]
+        self.assertEqual(round(last["change"] / MB), 5)
+
+    def test_a_clock_that_jumps_back_starts_anew(self):
+        self.put("notes/big", 2 * MB)
+        self.watch()
+        self.later(10)
+        self.put("notes/big", 4 * MB)
+        self.watch()
+        self.later(-9)
+        self.put("notes/big", 3 * MB)
+        self.assertIn("the clock went back", self.watch())
+        self.assertEqual(self.why()[0], {})
+        entry = self.tool.read_change_log(self.home)[-1]
+        self.assertEqual((entry["baseline"], entry["moves"]), (True, {}))
+        self.later(1)
+        self.put("notes/big", 5 * MB)
+        self.watch()
+        self.assertEqual(self.why()[0], {"~/notes": 2})
+        self.later(9)  # the wrong run is dated before this one
+        self.watch()
+        found, report = self.why("--since", "30d")
+        self.assertEqual(found, {"~/notes": 2})
+        self.assertEqual([round(r["delta"] / MB) for r in report["took"] if r["box"] == "~/notes"], [2])
+        self.assertEqual([round(r["at_epoch"] - self.lines()[0]["at_epoch"]) // DAY
+                          for r in self.lines()], [0, 1, 2, 11])
+        self.assertEqual([round(e["size"] / MB) for e in self.history("notes")], [2, 3, 5])
+
+    def test_the_record_stays_sorted_and_within_its_days(self):
+        self.put("notes/big", 2 * MB)
+        now = self.tool._now
+        for day in (0, 500, 1, 450):
+            with patch.object(self.tool, "_now", lambda day=day: now() + day * DAY):
+                self.watch()
+        lines = self.lines()
+        self.assertEqual([round((r["at_epoch"] - now()) / DAY) for r in lines], [450])
+        self.assertTrue(lines[0]["all"])
+        self.assertEqual([r["path"] for r in lines[0]["items"]], ["~/notes"])
+
+
 class Keeping(Record):
     def test_a_cut_last_line_spoils_nothing(self):
         self.put(CACHE + "/blob", 2 * MB)

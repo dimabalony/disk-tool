@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from helpers import HAS_GIT, HomeTestCase, git, load_tool
+from helpers import HAS_GIT, ROOT, HomeTestCase, git, load_tool
 
 CACHE = "Library/Caches/example"
 TAG = b"Signature: 8a477f597d28d172789f06886806bc55\n"
@@ -175,25 +175,28 @@ class LastUse(HomeTestCase):
             f.read(1)
         self.assertAlmostEqual(self.scan()[1][CACHE]["last_used_epoch"], time.time(), delta=60)
 
-    def test_files_the_tool_reads_itself_do_not_count(self):
+    def test_the_texts_name_the_use_that_stays_unseen(self):
+        with open(os.path.join(ROOT, "README.md")) as f:
+            readme = f.read()
+        for text in (readme, self.run_tool("explain")[1]):
+            text = " ".join(text.split())
+            self.assertNotIn("always when a program", text)
+            self.assertRegex(text, r"script (started by another program|that another program runs)")
+            self.assertIn("waiting days are there for that", text)
+
+    def test_what_others_read_counts_whatever_its_name(self):
         self.shift_clock(40)
-        own = ["repo/.git/objects/ab/cdef", "sub/.git", "kept/CACHEDIR.TAG",
-               "app/gradle/libs.versions.toml", "kept/deep/er/.GIT/index"]
-        for rel in own + ["blob"]:
+        for day, rel in enumerate(("repo/.git/objects/ab/cdef", "sub/.git", "kept/CACHEDIR.TAG",
+                                   "app/gradle/libs.versions.toml", "deep/er/.GIT/index"), 1):
             self.write(f".hidden/{rel}")
-        for rel in own:
-            self.read_on(f".hidden/{rel}", 9)
-        self.read_on(".hidden/blob", 2)
-        items = self.scan()[1]
-        self.assertAlmostEqual(items[".hidden"]["last_used_epoch"], time.time() + 2 * DAY, delta=60)
-        self.write(".hidden/other/libs.versions.toml")
-        self.read_on(".hidden/other/libs.versions.toml", 3)
-        self.assertAlmostEqual(self.scan()[1][".hidden"]["last_used_epoch"],
-                               time.time() + 3 * DAY, delta=60)
+            self.read_on(f".hidden/{rel}", day)
+            self.assertAlmostEqual(self.scan()[1][".hidden"]["last_used_epoch"],
+                                   time.time() + day * DAY, delta=60, msg=rel)
 
     @unittest.skipUnless(HAS_GIT, "needs git")
     def test_two_daily_runs_of_the_tool_move_no_read_time(self):
         self.tool = load_tool()
+        self.lsof()
         self.tool._libc.setiopolicy_np(2, 0, 0)  # as in a new process
         repo = os.path.join(self.home, CACHE, "checkout")
         with open(self.write(CACHE + "/checkout/.gitattributes"), "w") as f:
@@ -229,22 +232,46 @@ class LastUse(HomeTestCase):
                              {f"/{CACHE}/checkout/tracked.txt"})
 
     @unittest.skipUnless(HAS_GIT, "needs git")
-    def test_what_others_read_while_our_git_runs_counts(self):
+    def test_only_what_our_own_git_read_is_no_use(self):
+        """A file that git maps into memory, once read by our git and once by something else."""
         repo = os.path.join(self.home, CACHE, "checkout")
-        inside, outside = self.write(CACHE + "/checkout/a"), self.write("Library/Caches/other/a")
+        with open(self.write(CACHE + "/checkout/.gitattributes"), "w") as f:
+            f.write("*.txt text\n")
+        tracked = self.write(CACHE + "/checkout/tracked.txt")
+        ignored = self.write(CACHE + "/checkout/ignored.o")
+        with open(self.write(CACHE + "/checkout/.gitignore"), "w") as f:
+            f.write("*.o\n")
+        elsewhere = self.write("Library/Caches/other/a")
         git(repo, "init")
-        self.tool._git(repo, "status")
-        now = sum(self.tool._git_ran[0]) / 2
-        for path in (inside, outside):
-            os.utime(path, (now, now - 40 * DAY))
-        items = self.scan()[1]
-        self.assertIsNone(items[CACHE]["last_used"])
-        self.assertAlmostEqual(items["Library/Caches/other"]["last_used_epoch"], now, delta=60)
+        git(repo, "add", ".")
+        git(repo, "commit", "-m", "x")
+        git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        def used(rel=CACHE):
+            return self.scan()[1][rel]["last_used_epoch"]
+
+        for root, _, files in os.walk(self.home):
+            for name in files:
+                os.utime(os.path.join(root, name), (5, 5))
+        self.run_tool("scan")
+        self.assertIsNone(self.tool.git_check(self.home, repo, [repo]))
+        now = os.lstat(tracked).st_atime_ns
+        self.assertGreater(now, 10 ** 18)  # git moved it
+        self.assertEqual(used(), 5)
         self.run_tool("explain")  # any command keeps it for the next one
-        self.assertEqual(self.tool._git_ran, [[], set()])
-        with open(self.tool.git_times_path(self.home)) as f:
+        self.tool.git_check(self.home, repo, [repo])  # and again: still the one before
+        self.assertEqual(used(), 5)
+        # the same time on a file that git does not read, or that is somewhere else
+        for path in (ignored, elsewhere):
+            os.utime(path, ns=(now, 5 * 10 ** 9))
+        self.assertAlmostEqual(used("Library/Caches/other"), now / 1e9, delta=1)
+        self.assertAlmostEqual(used(), now / 1e9, delta=1)
+        os.utime(ignored, (5, 5))
+        self.assertEqual(used(), 5)
+        with open(self.tool.git_reads_path(self.home)) as f:
             self.assertNotIn("checkout", f.read())
-        self.assertIsNone(self.scan()[1][CACHE]["last_used"])
+        os.utime(tracked, (now / 1e9 - 100, 5))  # another time than ours
+        self.assertAlmostEqual(used(), now / 1e9 - 100, delta=1)
 
 
 if __name__ == "__main__":

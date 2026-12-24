@@ -56,11 +56,19 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      dates: when something in it last changed, and when a file in it was last read. The dry
      run says which one keeps it: “changed 3 days ago” or “used 2 days ago (a file in it was
      read)”. Listing a folder is no use of it, and neither is what this tool or its git checks
-     read. **macOS does not note every read.** It does when a program or library in the
-     folder is started or loaded. A plain read often moves the date only the first time after
-     a change, and some disks note none at all. So a noted read keeps a thing, but
-     no noted read is no proof that nobody uses it: look at the dry run. For
-     everything else (logs, the Trash, chat folders, worktrees, Docker) only changes count.
+     read. **macOS does not note every read.** It notes when it starts a compiled program or
+     loads a library itself. A plain read often moves the date only the first time after
+     a change, and some disks note none at all. So a script that another program runs (a
+     shell or Python script, a tool in `node_modules`) can be in use every day and look unread.
+     The waiting days are there for that, together with the look at running programs
+     below: a noted read keeps a thing, but no noted read is no proof that nobody uses it.
+     For everything else (logs, the Trash, chat folders, worktrees, Docker) only changes count.
+   - **What a running program uses stays**: it works in the folder, or has a file in it open. For
+     build output and dependencies that is the whole project, so a development server that has run
+     for days keeps its `node_modules`, and so does a terminal that is open in the project. If
+     the tool cannot see which files programs use, it leaves the output of every project and says so.
+   - `--apply` asks everything again for each thing right before it moves it: its size and dates,
+     that it is the same folder, the git checks, the running programs, your policy.
    - Some caches are cleaned part by part: Xcode DerivedData (per project), `~/.konan`
      (per Kotlin/Native version and dependency), JetBrains caches (per IDE version),
      Swift Package Manager (per package) and Gradle versions. Each part goes when nothing
@@ -74,8 +82,11 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
    - Some programs mark their cache with a file `CACHEDIR.TAG` (the
      [cache directory tagging](https://bford.info/cachedir/) rule). The tool finds such folders in your
      projects and in hidden folders of your home folder and shows them as `marked-cache`.
-     They are *ask* until you set a rule. Your own top-level folders, app bundles and
-     private folders never count, whatever is in them.
+     They are *ask* until you set a rule for `marked-cache` or for one of them by its path; a rule
+     for all of `cache` does not reach them. The mark never counts in Documents, Desktop,
+     Downloads, Movies, Music, Pictures, Public or a cloud folder, in git's own files, in or around
+     an app or a git repository, or in a private folder. A marked folder that holds something
+     your policy says *keep* or *ask* for stays whole.
    - A git worktree made with `git worktree add` is *ask* until you name it
      (`policy set git-worktree clean`, 60 days unless you give `--older-than-days`).
      Then it is offered only when it is not locked, nothing in it is uncommitted, staged
@@ -257,7 +268,8 @@ scan and skips that comparison once if the catalog or private folders changed.
 
 Each `watch` also adds one line to `history.jsonl` in the same folder: everything of 1 MB or
 more that is new, gone, or whose size, last change or last use moved. The first line names
-all there is. Lines older than 400 days go. A manual `scan` adds nothing, and what a run
+all there is. Lines older than 400 days go, and so do lines dated later than now, which a wrong
+clock left. A manual `scan` adds nothing, and what a run
 could not read is neither gone nor changed. With hundreds of changes a day the file can reach
 some tens of MB in a year.
 
@@ -283,19 +295,21 @@ rule would free 500 MB or more within a week:
    Switch it on: disk-tool policy set gradle-build clean --older-than-days 7
 ```
 
-It counts space that copies share once, and says “at least” when a minute was not enough to
-measure. The days come from the record: the shortest of 7, 14 and 30 quiet days after which
+It asks the same questions as the next clean would (last use, git, running programs), counts
+space that copies share once, and says “at least” when a minute was not enough to measure.
+The days come from the record: the shortest of 7, 14 and 30 quiet days after which
 at most 1 in 20 things was used again, counted over at least 20 things and a record at least as
 long as those days. With less it proposes 30 and says that this is a default. When more are
-used again even after 30 days, it suggests nothing.
+used again even after 30 days, it suggests nothing. What no run saw never counts as quiet.
 
 It never writes the policy: the last line is the command that does. `disk-tool policy set
 gradle-build keep` ends a suggestion. Your own files, private and unknown folders, and rules
-that must be named (worktrees, Docker, chat folders, the Trash) are never suggested. `watch`
-names a suggestion once, and again when it would free twice as much.
+that must be named (worktrees, Docker, chat folders, the Trash) are never suggested, except the
+one for marked caches. `watch` names a suggestion once, and again when it would free twice as much.
 
-At the end it lists rules that look too short: of at least 10 things the tool removed in the
-last 60 days, more than 1 in 5 came back within 30 days.
+At the end it lists rules that look too short: of at least 10 things that very rule removed in the
+last 60 days, more than 1 in 5 came back within 30 days. What you picked with `--path` counts for
+no rule.
 
 ## Alerts and undecided things
 
@@ -401,8 +415,9 @@ them and `private remove` undoes one. They live in `~/.config/disk-tool/private.
   `CACHEDIR.TAG` (does it mark a cache?), a `.git` file (the pointer
   a git worktree or submodule has), the `gitdir` file a worktree's repository keeps for
   it, and what `git` itself reads when `clean` or `suggest` checks a git project. None of
-  that counts as a use of the file: the tool asks macOS not to move the read dates, and keeps in
-  `git-times.json` when its own `git` ran, because `git` moves a few all the same.
+  that counts as a use of the file: the tool asks macOS not to move the read dates. `git` moves a
+  few all the same, so the tool keeps in `git-reads.json` which files (as a code, not by name) and
+  their read date before. Any other read counts as a use.
 - Use the network or send anything anywhere. No telemetry.
 - Remove your own files (*user*) or anything it does not recognise (*unknown*).
 - Look inside another account's folder, or remove anything outside your home folder.

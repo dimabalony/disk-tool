@@ -509,7 +509,9 @@ class Watched(Projects):
 
 
 class TooShort(HomeTestCase):
-    def rules(self, removed, back, ago=5, days=7, rule=None):
+    def rules(self, removed, back, ago=5, days=7, rule=None, later=0):
+        """What `suggest` says `later` days after the last line of the record."""
+        self.tool._now = lambda: START + later * DAY
         self.run_tool("policy", "init")
         self.run_tool("policy", "set", "gradle-build", "clean", "--older-than-days", str(days))
         shutil.rmtree(self.tool.state_dir(self.home), ignore_errors=True)
@@ -536,6 +538,9 @@ class TooShort(HomeTestCase):
     def test_only_the_last_60_days(self):
         self.assertEqual(len(self.rules(10, 5, ago=60)), 1)
         self.assertEqual(self.rules(10, 5, ago=61), [])
+        # counted from today, also when no watch ran for long
+        self.assertEqual(self.rules(10, 5, ago=20, later=100), [])
+        self.assertEqual(len(self.rules(10, 5, ago=20, later=40)), 1)
 
     def test_the_rule_that_removed_it_is_the_one_that_is_too_short(self):
         def rule(place, name, days=7):

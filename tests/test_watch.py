@@ -1,5 +1,6 @@
 """watch: a scan on a schedule that keeps a change log and alerts before the disk is full."""
 
+import errno
 import json
 import os
 import shutil
@@ -43,6 +44,40 @@ class ProjectMoves(HomeTestCase):
     def test_rename_project_within_work(self):
         app = self.node_project()
         app.rename(app.with_name("shop"))
+        self.assert_moves({})
+
+    def test_rename_project_and_delete_a_small_note(self):
+        self.tool.CHANGE_MIN_BYTES = 1
+        note = self.write("work/note", 8 * KB)
+        app = self.node_project()
+        app.rename(app.with_name("shop"))
+        os.unlink(note)
+        self.assert_moves({"~/work": -8 * KB})
+
+    def test_rename_project_next_to_an_unreadable_folder(self):
+        os.chmod(self.mkdir("work/closed"), 0)
+        app = self.node_project()
+        app.rename(app.with_name("shop"))
+        self.assert_moves({})
+
+    def test_marker_returns_with_the_same_unreadable_neighbour(self):
+        os.chmod(self.mkdir("work/closed"), 0)
+        self.write("work/app/node_modules/lib", 2000 * KB)
+        self.watch()
+        self.write("work/app/package.json", 0)
+        self.assert_moves({})
+
+    def test_copy_project_when_a_neighbour_becomes_unreadable(self):
+        closed = self.mkdir("work/closed")
+        app = self.node_project()
+        os.chmod(closed, 0)
+        subprocess.run(["cp", "-Rp", app, app.with_name("shop")], check=True)
+        self.assert_moves({"catalog:node-modules": 2000 * KB})
+
+    def test_one_project_marker_replaces_another(self):
+        self.write("work/shop/target/lib", 1500 * KB)
+        app = self.node_project()
+        (app / "package.json").rename(app.parent / "shop/Cargo.toml")
         self.assert_moves({})
 
     def test_rename_top_level_project(self):
@@ -166,15 +201,25 @@ class WatchTest(HomeTestCase):
 
     def test_scan_and_watch_save_when_file_locks_are_unavailable(self):
         self.write("Downloads/file")
-        with patch.object(self.tool.fcntl, "flock", side_effect=OSError("unsupported")):
+        for code in (errno.ENOTSUP, errno.EOPNOTSUPP):
             for command in (("scan", "--json"), ("watch", "--no-notify")):
-                with self.subTest(command=command):
+                with self.subTest(code=code, command=command), patch.object(
+                        self.tool.fcntl, "flock", side_effect=OSError(code, "unsupported")):
                     rc, out = self.run_tool(*command)
                     self.assertEqual(rc, 0, out)
                     self.assertIsNotNone(self.tool.latest_scan(self.home))
                     if command[0] == "watch":
                         self.assertEqual(self.tool.load_ledger(self.home)["at_epoch"],
                                          self.log()[-1]["at_epoch"])
+
+    def test_scan_and_watch_do_not_ignore_other_lock_errors(self):
+        with patch.object(self.tool.fcntl, "flock", side_effect=OSError(errno.EIO, "I/O error")):
+            for command in (("scan", "--json"), ("watch", "--no-notify")):
+                with self.subTest(command=command):
+                    with self.assertRaises(OSError) as error:
+                        self.run_tool(*command)
+                    self.assertEqual(error.exception.errno, errno.EIO)
+                    self.assertIsNone(self.tool.latest_scan(self.home))
 
     def test_new_baseline_after_a_manual_scan_is_not_the_first_watch(self):
         self.watch()

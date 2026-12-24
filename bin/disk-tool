@@ -2434,7 +2434,10 @@ def _new_baselines(base, scan, rows, seen, unread):
         reset.update(k for k in moved if k.startswith("/"))
     common = rows.keys() & seen.keys()
     covered = _not_measured_in(scan)
-    for key in sorted(rows.keys() ^ seen.keys(), key=lambda k: (-seen[k].size if k in seen else 0, k)):
+    # Put folders back into their parents before splitting out any new ones.
+    removed = sorted(rows.keys() - seen.keys())
+    added = sorted(seen.keys() - rows.keys(), key=lambda k: (-seen[k].size, k))
+    for key in removed + added:
         box = rows[key]["box"] if key in rows else seen[key].box
         pattern = box.removeprefix("catalog:") in moved
         if not pattern:
@@ -2453,6 +2456,15 @@ def _new_baselines(base, scan, rows, seen, unread):
                 reset.add(key)
                 reset.update(p for side in (rows, seen) if (p := _above(key, side)))
             continue
+        if not pattern and key in seen and parent not in reset:
+            # Copies and moves can keep the birth time. Only infer a returning
+            # marker if the same visible part of the parent lost at least half
+            # the size of the folder.
+            old, current = rows[parent], seen[parent]
+            before = old["size"] if old["whole"] and current.gaps == [] else next(
+                (n for view, n in old["read"] if _same_view(view, current.gaps)), None)
+            if before is None or 2 * (before - current.size) < seen[key].size:
+                continue
         if (parent in reset or key in reset or
                 any(not rows[p]["whole"] for p in (parent, key) if p in rows) or
                 any(seen[p].gaps != [] for p in (parent, key) if p in seen)):
@@ -2464,10 +2476,6 @@ def _new_baselines(base, scan, rows, seen, unread):
             rows[parent]["size"] += old["size"]
         else:
             old = rows[parent]
-            # A move or a copy can preserve the birth time. Only a drop in the
-            # parent suggests a marker returned. Keep any growth on that parent.
-            if not pattern and old["size"] <= seen[parent].size:
-                continue
             part = seen[key].size
             if pattern and part > old["size"]:
                 part = max(0, old["size"] - (seen[parent].size if parent in seen else 0))
@@ -7837,8 +7845,9 @@ def main(argv=None):
                 locks.callback(os.close, fd)
                 try:
                     _lock_state(fd)
-                except OSError:  # some network homes do not support flock
-                    if args.cmd not in ("scan", "watch"):
+                except OSError as exc:  # some network homes do not support flock
+                    if (args.cmd not in ("scan", "watch")
+                            or exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP)):
                         raise
             if clean:  # cleans with different state folders still share one Trash
                 lock(home)

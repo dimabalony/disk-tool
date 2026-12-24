@@ -164,6 +164,18 @@ class WatchTest(HomeTestCase):
         self.assertEqual(len(self.notes), 1)
         self.assertTrue(self.log()[0]["baseline"])
 
+    def test_scan_and_watch_save_when_file_locks_are_unavailable(self):
+        self.write("Downloads/file")
+        with patch.object(self.tool.fcntl, "flock", side_effect=OSError("unsupported")):
+            for command in (("scan", "--json"), ("watch", "--no-notify")):
+                with self.subTest(command=command):
+                    rc, out = self.run_tool(*command)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIsNotNone(self.tool.latest_scan(self.home))
+                    if command[0] == "watch":
+                        self.assertEqual(self.tool.load_ledger(self.home)["at_epoch"],
+                                         self.log()[-1]["at_epoch"])
+
     def test_new_baseline_after_a_manual_scan_is_not_the_first_watch(self):
         self.watch()
         for minimum in ("0", "200"):

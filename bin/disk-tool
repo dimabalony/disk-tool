@@ -7835,7 +7835,11 @@ def main(argv=None):
             def lock(folder):
                 fd = os.open(folder, os.O_RDONLY)
                 locks.callback(os.close, fd)
-                _lock_state(fd)
+                try:
+                    _lock_state(fd)
+                except OSError:  # some network homes do not support flock
+                    if args.cmd not in ("scan", "watch"):
+                        raise
             if clean:  # cleans with different state folders still share one Trash
                 lock(home)
             if private or clean and os.path.isdir(state_dir(home)):

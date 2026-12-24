@@ -163,6 +163,33 @@ class PrivateTest(HomeTestCase):
         self.check_records()
         self.assert_no_secrets(self.run_tool("why", "--json")[1], "history")
 
+    def test_private_add_removes_damaged_records_with_private_names(self):
+        state = Path(self.mkdir(".local/state/disk-tool"))
+        for name in ("latest", "previous", "watched", "first-seen"):
+            (state / (name + ".json")).write_text('{"items": ["work/secret"]}')
+        self.private_add("work")
+        self.assertEqual(list(state.iterdir()), [])
+
+    def test_private_add_reports_failure_to_remove_a_damaged_record_and_retries(self):
+        path = Path(self.write(".local/state/disk-tool/latest.json"))
+        path.write_text('{"work/secret"')
+        plan = Path(self.tool._plan_file(self.home))
+        plan.write_text("work/secret")
+        unlink = os.unlink
+
+        def refuse_record(file):
+            if Path(file) == path:
+                raise PermissionError(errno.EACCES, "denied")
+            unlink(file)
+
+        with patch.object(os, "unlink", refuse_record):
+            rc, out = self.run_tool("private", "add", "work")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("denied", out)
+        self.private_add("work")
+        self.assertFalse(path.exists())
+        self.assertFalse(plan.exists())
+
     def test_private_add_removes_only_regular_state_temp_files(self):
         state = Path(self.mkdir(".local/state/disk-tool"))
         other = Path(self.write("outside.tmp"))

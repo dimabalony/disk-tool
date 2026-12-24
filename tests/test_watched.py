@@ -42,8 +42,9 @@ class Watched(HomeTestCase):
                     not_reached=[dict(rel=cut, status="partly")] if cut else [],
                     disk=dict(total=500000 * MB, free=free * MB, volumes=volumes or {}),
                     outside=dict(scanned=True, locations=[outside] if outside else []))
-        if error:
-            scan["not_measured"].append(dict(rel="work/" + "x" * 1024 + str(self.day), reason="error"))
+        for i in range(error):
+            path = "work/" + "x" * 1024 + f"{self.day}-{i}"
+            scan["not_measured"].append(dict(rel=path, reason="error"))
         with patch.object(t, "scan_home", return_value=scan):
             rc, out = self.run_tool(*(("scan", "--json") if manual else ("watch", "--no-notify")))
         self.assertIn(rc, (0, 3), out)
@@ -84,6 +85,60 @@ class Watched(HomeTestCase):
         self.run_day(item("Library", 190, partial=True), gap="Library/misc")
         self.run_day(gap="Library")
         self.assertEqual(self.changes(), {})
+
+    def test_visible_growth_with_different_long_paths_and_then_removal(self):
+        self.run_day(item("work", 500))
+        self.run_day(item("work", 100, partial=True), error=5)
+        grown = self.run_day(item("work", 300, partial=True), error=3)
+        self.assertEqual(grown["moves"], {"~/work": 200 * MB})
+        self.assertEqual(self.run_day()["moves"], {"~/work": -700 * MB})
+
+    def test_private_add_scrubs_long_paths_and_keeps_the_partial_reading(self):
+        self.run_day(item("work", 100, partial=True), error=1)
+        self.assertEqual(self.run_tool("private", "add", "work")[0], 0)
+        ledger = self.tool.load_ledger(self.home)
+        self.assertNotIn("x" * 1024, json.dumps(ledger))
+        self.assertFalse(ledger["rows"]["work"]["whole"])
+        self.assertTrue(ledger["rows"]["work"]["read"])
+
+    def test_watch_replaces_a_record_with_a_null_size(self):
+        t = self.tool
+        self.run_day(item("work", 100))
+        record = t.load_ledger(self.home)
+        record["rows"]["work"]["size"] = None
+        t._write_json(t.ledger_path(self.home), record)
+        self.assertTrue(self.run_day(item("work", 120))["baseline"])
+        self.assertEqual(t.load_ledger(self.home)["rows"]["work"]["size"], 120 * MB)
+
+    def test_wrong_types_in_saved_records_are_rejected(self):
+        t = self.tool
+        for _ in range(2):
+            self.run_day(item("work", 100, partial=True), gap="work/closed")
+        for name, keys, bad in (
+                ("watched", ("catalog",), {"cache": False}),
+                ("watched", ("rows", "work", "known"), 1),
+                ("watched", ("rows", "work", "read"), {}),
+                ("watched", ("rows", "work", "read", 0, 0), [False]),
+                ("watched", ("rows", "work", "read", 0, 1), "100"),
+                ("watched", ("gaps", 0), ["work", False]),
+                ("watched", ("private",), [None]),
+                ("watched", ("free",), True),
+                ("latest", ("disk", "free"), False),
+                ("latest", ("items", 0, "on_disk"), None),
+                ("latest", ("not_measured", 0, "reason"), []),
+                ("previous", ("items",), {}),
+                ("previous", ("items", 0, "rel"), 7),
+                ("previous", ("items", 0, "bytes"), "100"),
+                ("first-seen", ("items", "work", "first_seen_epoch"), True),
+                ("first-seen", ("items", "work", "last_seen_epoch"), None)):
+            with self.subTest(name=name, keys=keys):
+                path = os.path.join(t.state_dir(self.home), name + ".json")
+                data = row = t._read_json(path)
+                for key in keys[:-1]:
+                    row = row[key]
+                row[keys[-1]] = bad
+                with patch.object(json, "load", return_value=data):
+                    self.assertIsNone(t._read_json(path))
 
     def test_time_limit_in_caches_does_not_hide_growth_next_to_it(self):
         cache = item("Library/Caches/A", 70, "library-caches")

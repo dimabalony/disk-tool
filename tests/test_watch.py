@@ -46,6 +46,22 @@ class ProjectMoves(HomeTestCase):
         app.rename(app.with_name("shop"))
         self.assert_moves({})
 
+    def test_rename_past_the_path_limit_and_back_is_not_a_change(self):
+        if os.uname().sysname != "Darwin":
+            self.skipTest("macOS path limit")
+        short = Path(self.home) / "work/a"
+        deep = short
+        while len(os.fsencode(deep)) < 840:
+            deep /= "x" * 140
+        self.write(deep / "file", 200 * KB)
+        self.watch()
+        long = short.rename(short.with_name("y" * 220))
+        try:
+            hidden = self.watch()
+        finally:
+            long.rename(short)
+        self.assertEqual([hidden["moves"], self.watch()["moves"]], [{}, {}])
+
     def test_rename_top_folder_by_capitals_only(self):
         self.write("work/video", 1200 * KB)
         renamed = Path(self.home) / "Work"
@@ -221,6 +237,55 @@ class WatchTest(HomeTestCase):
         self.assertIn("free space 10.0 GB is below 40.0 GB", out)
         self.assertEqual(len(self.notes), 1)
         self.assertTrue(self.log()[0]["baseline"])
+
+    def overlapping_watches(self, seconds):
+        t = self.tool
+        os.environ["XDG_STATE_HOME"] = self.outside
+        self.watch()
+        self.write("work/data", 200 * KB)
+        with patch.object(t, "_now", return_value=t._now() + 2):
+            first, _ = self.scan()
+        epoch = first["scanned_at_epoch"] + seconds
+        second = dict(first, scanned_at_epoch=epoch, scanned_at=t.iso(epoch))
+
+        def finish_first(*args, **kwargs):
+            with patch.object(t, "scan_home", return_value=first):
+                self.assertEqual(self.watch("--max-item-growth-gb", "0")[0], 3)
+            return second
+
+        with patch.object(t, "scan_home", finish_first):
+            rc, out = self.watch("--max-item-growth-gb", "0")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.notes), 1)
+        newest = max(epoch, first["scanned_at_epoch"])
+        self.assertEqual(t.latest_scan(self.home)["scanned_at_epoch"], newest)
+        self.assertEqual(t.load_ledger(self.home)["at_epoch"], newest)
+        return out
+
+    def test_second_watch_uses_the_record_written_during_its_walk(self):
+        self.overlapping_watches(1)
+        _, first, second = self.tool.read_change_log(self.home)
+        self.assertEqual(second["since_epoch"], first["at_epoch"])
+        self.assertEqual(second["moves"], {})
+
+    def test_older_watch_finishing_last_does_not_save_or_alert(self):
+        self.assertIn("already", self.overlapping_watches(-1))
+        self.assertEqual(len(self.tool.read_change_log(self.home)), 2)
+
+    def test_watches_started_together_save_only_once(self):
+        self.assertIn("already", self.overlapping_watches(0))
+        self.assertEqual(len(self.tool.read_change_log(self.home)), 2)
+
+    def test_watch_keeps_a_newer_manual_scan(self):
+        self.watch()
+        self.write("work/data", 200 * KB)
+        earlier, _ = self.scan()
+        self.run_tool("scan", "--json")
+        latest = self.tool.latest_scan(self.home)
+        with patch.object(self.tool, "scan_home", return_value=earlier):
+            self.assertEqual(self.watch()[0], 0)
+        self.assertEqual(self.tool.latest_scan(self.home), latest)
+        self.assertEqual(self.log()[-1]["moves"]["~/work"], 200 * KB)
 
     def test_scan_and_watch_save_when_file_locks_are_unavailable(self):
         self.write("Downloads/file")

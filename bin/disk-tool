@@ -561,29 +561,88 @@ def _write_json(path, data):
 _damaged = set()
 
 
+def _check_record(name, data):
+    """Check what the readers use. Older scans can lack the newer fields."""
+    def number(n):
+        return type(n) in (int, float) and math.isfinite(n)
+
+    def names(values):
+        return isinstance(values, list) and all(isinstance(v, str) for v in values)
+
+    def totals(values):
+        return isinstance(values, dict) and all(number(v) for v in values.values())
+
+    def fields(row, optional=False, **checks):
+        for key, check in checks.items():
+            if optional and key not in row:
+                continue
+            value = row[key]
+            if not (isinstance(value, check) if isinstance(check, type) else check(value)):
+                raise ValueError
+
+    if name == "watched.json":
+        fields(data, at=str, at_epoch=number, free=number, paper=bool, catalog=totals, private=names,
+               anew=names, gaps=list, privacy_blocked=lambda n: n is None or number(n), rows=dict)
+        for gap in data["gaps"]:
+            if not (isinstance(gap, list) and len(gap) == 3 and isinstance(gap[0], str)
+                    and isinstance(gap[1], bool) and isinstance(gap[2], bool)):
+                raise ValueError
+        for r in data["rows"].values():
+            fields(r, box=str, kind=str, size=number, known=bool, whole=bool, read=list)
+            for pair in r["read"]:
+                if not isinstance(pair, list) or len(pair) != 2 or not number(pair[1]):
+                    raise ValueError
+                view = pair[0]
+                if r["kind"] == "outside" and type(view) is int:
+                    continue  # older records kept only the count
+                if r["kind"] in ("outside", "private"):
+                    count = 2 if r["kind"] == "outside" else 1
+                    if not (isinstance(view, list) and len(view) == count
+                            and all(type(n) is int for n in view)):
+                        raise ValueError
+                elif not names(view):
+                    raise ValueError
+    elif name in ("latest.json", "previous.json"):
+        fields(data, scanned_at=str, scanned_at_epoch=number, items=list)
+        fields(data, optional=True, home=str, catalog=totals, private=names, complete=bool, timed_out=bool,
+               not_measured=list, not_reached=list, projects=dict, kotlin_pins=list, kotlin_catalogs=list)
+        fields(data["disk"], free=number)
+        fields(data["disk"], optional=True, total=number, volumes=totals)
+        for r in data["items"]:
+            fields(r, rel=str, kind=str, id=str, description=str, bytes=number)
+            fields(r, optional=True, on_disk=number, partial=bool, not_measured=number,
+                   biggest_inside=list, counted_elsewhere=dict)
+            for child in r.get("biggest_inside", []):
+                fields(child, name=str, bytes=number)
+        for r in data.get("not_measured", []):
+            fields(r, rel=str, reason=str)
+            fields(r, optional=True, names=names, count=number)
+        for r in data.get("not_reached", []):
+            fields(r, rel=str)
+        for key in ("kotlin_pins", "kotlin_catalogs"):
+            for r in data.get(key, []):
+                fields(r, project=str)
+    elif name == "first-seen.json":
+        fields(data, optional=True, started_epoch=number)
+        for r in data["items"].values():
+            fields(r, first_seen_epoch=number, first_bytes=number)
+            fields(r, optional=True, first_on_disk=number, last_seen_epoch=number,
+                   full_epoch=number, full_on_disk=number)
+            fields(r, optional="full_epoch" not in r, full_bytes=number)
+    elif name == "private.json":
+        fields(data, folders=list)
+
+
 def _read_json(path):
     name = os.path.basename(path)
     try:
         with open(path) as f:
             data = json.load(f)
-        valid = True
-        if name == "watched.json":
-            required = "at at_epoch free paper catalog private anew gaps privacy_blocked rows"
-            valid = set(required.split()) <= data.keys() and all(
-                {"box", "kind", "size", "known", "whole", "read"} <= r.keys() for r in data["rows"].values())
-        elif name in ("latest.json", "previous.json"):
-            valid = {"scanned_at", "scanned_at_epoch"} <= data.keys() and "free" in data["disk"].keys() and all(
-                {"rel", "kind", "id", "bytes", "description"} <= r.keys() for r in data["items"])
-        elif name == "first-seen.json":
-            valid = all({"first_seen_epoch", "first_bytes"} <= r.keys() and
-                        ("full_epoch" not in r or "full_bytes" in r) for r in data["items"].values())
-        elif name == "private.json" and not isinstance(data["folders"], list):
-            raise ValueError
-        if valid:
-            return data
+        _check_record(name, data)
+        return data
     except FileNotFoundError:
         return None
-    except (ValueError, AttributeError, TypeError, KeyError):
+    except (ValueError, AttributeError, TypeError, KeyError, OverflowError):
         if name == "private.json":
             raise PolicyError(f"cannot read {path}") from None
         if name not in ("latest.json", "previous.json", "watched.json", "first-seen.json"):
@@ -2236,11 +2295,11 @@ def _duration(seconds):
 
 def scan_and_save(args, home, progress):
     """Measure and save. Only a manual scan compares with the last saved scan."""
-    prev, earlier = latest_scan(home), previous_scan(home)
+    # On upgrade the baseline may come from the scan about to be replaced.
+    base = load_ledger(home) if args.cmd == "watch" else None
     by, config, dispatched = run_origin(home)
     result = scan_home(home, args.time_limit, args.stall_limit, progress=progress, private=args.folders,
                        root=outside_root(args.home is not None or ENV_HOME in os.environ))
-    changes = diff_scans(prev, result) if args.cmd == "scan" else None
     # Keep private add/remove out until the scan, watch line and record are all saved.
     os.makedirs(state_dir(home), mode=0o700, exist_ok=True)
     args.lock(state_dir(home))
@@ -2248,21 +2307,31 @@ def scan_and_save(args, home, progress):
         print(f"{NAME}: private folders changed during the scan. Nothing saved, run it again.",
               file=sys.stderr)
         raise SystemExit(1)
-    save_scan(home, result)  # previous.json now holds prev; `earlier` is read already
+    prev, earlier = latest_scan(home), previous_scan(home)
+    if args.cmd == "watch":
+        # Another watch may have finished while we walked. Compare under the lock.
+        base = _read_json(ledger_path(home)) or base
+        if base and base["at_epoch"] >= result["scanned_at_epoch"]:
+            print(f"{NAME} watch: a watch started at the same time or later already saved its results.")
+            return None, None, None
+        if prev and prev["scanned_at_epoch"] > result["scanned_at_epoch"]:
+            return base, result, None  # keep a newer manual scan
+    changes = diff_scans(prev, result) if args.cmd == "scan" else None
+    save_scan(home, result)
     update_first_seen(home, prev, result, earlier)
     try:
         save_coverage(home, result, by, config, dispatched, locked=True)
     except Exception as exc:  # a side record is never worth a finished scan
         print(f"{NAME}: the scan is saved, but not its numbers for `{NAME} schedule check`: "
               f"{exc}", file=sys.stderr)
-    return prev, result, changes
+    return base, result, changes
 
 
 def cmd_scan(args, home):
     if not args.json:
         print(f"Scanning {home} (sizes only; stops after {_duration(args.time_limit)} at most)",
               file=sys.stderr, flush=True)
-    _prev, result, changes = scan_and_save(args, home, progress=not args.json)
+    _, result, changes = scan_and_save(args, home, progress=not args.json)
     if args.json:
         print(json.dumps(scan_view(result, changes, JSON_TOP), indent=2, ensure_ascii=False))
     else:
@@ -2344,6 +2413,8 @@ def _readings(scan, paper=False):
                 gaps = [r["not_measured"]] if r.get("not_measured") else None
             elif names:
                 gaps = sorted(names - too_long)
+                if names & too_long:
+                    gaps.append("\0")  # one gap beyond the path limit, never a real name
             else:
                 gaps = None
         rows[rel] = Reading(_box(r), r["kind"], size(r), gaps)
@@ -3083,9 +3154,9 @@ def cmd_watch(args, home):
                         ("--max-item-growth-gb", args.max_item_growth_gb)):
         if value < 0:
             raise PolicyError(f"{flag} must be 0 or more")
-    # Read first: another watch can finish while this one is walking.
-    base = load_ledger(home)
-    _, result, _ = scan_and_save(args, home, progress=False)
+    base, result, _ = scan_and_save(args, home, progress=False)
+    if result is None:
+        return 0
     ledger, steps = next_ledger(base, result)
     earlier = unread_since_earlier(home, result) if base is None else None
     entry = watch_entry(base, result, ledger, steps, limits, earlier)
@@ -3632,16 +3703,30 @@ def _private_rel(home, arg):
     return _as_on_disk(home, rel.replace(os.sep, "/"))
 
 
-def scrub_saved(home, folder):
+def scrub_saved(home, folder, already=False):
     """Remove what earlier scans recorded inside a folder that has just become private."""
     state = state_dir(home)
     _remove_temps(state)
+    if not already:
+        for by in RUN_BY_TEXT:
+            if os.path.exists(_plan_file(home, by)):
+                os.unlink(_plan_file(home, by))
+
+    def saved(path):
+        data = _read_json(path)
+        if data is None and path in _damaged:
+            # A rejected record cannot be scrubbed and may still contain names.
+            try:
+                os.unlink(path)
+            except OSError as exc:
+                raise PolicyError(f"cannot remove {path} ({exc.strerror}). Try `private add` again.")
+        return data
 
     def hidden(rel):
         return _case(rel).startswith(_case(folder) + "/")
     for name in ("latest.json", "previous.json"):
         path = os.path.join(state, name)
-        data = _read_json(path)
+        data = saved(path)
         if not data:
             continue
         kept = []
@@ -3675,7 +3760,7 @@ def scrub_saved(home, folder):
                              and not _inside(catalog_rel(r["project"]), [folder])]
         _write_json(path, data)
     scrub_change_log(home, folder)
-    ledger = _read_json(ledger_path(home))
+    ledger = saved(ledger_path(home))
     if ledger:
         ledger["rows"] = {k: r for k, r in ledger["rows"].items() if not hidden(k)}
         for r in ledger["rows"].values():
@@ -3694,14 +3779,11 @@ def scrub_saved(home, folder):
             for rel in inside:
                 del policy["paths"][rel]
             _write_json(policy_path(home), policy)
-    seen = load_first_seen(home)
+    seen = saved(first_seen_path(home))
     if seen:
         seen["items"] = {rel: e for rel, e in seen["items"].items()
                          if not hidden(rel)}
         _write_json(first_seen_path(home), seen)
-    for by in RUN_BY_TEXT:
-        if os.path.exists(_plan_file(home, by)):
-            os.unlink(_plan_file(home, by))
 
 
 def cmd_private(args, home):
@@ -3725,8 +3807,8 @@ def cmd_private(args, home):
     already = same == {rel}
     if not already:  # new, or saved with other capitals, which an older version did not hide
         _write_json(path, {"about": PRIVATE_ABOUT, "folders": sorted({*folders} - same | {rel})})
-        scrub_saved(home, rel)
     # Retry a failed rewrite without invalidating later dry runs.
+    scrub_saved(home, rel, already)
     try:
         trim_clean_log(home, rel)
     except OSError as exc:

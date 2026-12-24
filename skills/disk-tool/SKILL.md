@@ -39,6 +39,8 @@ history, say so and start the walk-through below.
    and total size. Never look inside a private folder yourself (no `ls`, `du`, `find`),
    and never guess what it holds. `disk-tool private list` shows them;
    `disk-tool private add` works any time later too.
+   If `scan` or `watch` says the private folders changed during the scan, it saved
+   nothing. Run that command again with the new list.
 2. Run `disk-tool scan --json --time-limit 540` (give the shell call a 10-minute timeout).
    Never pass `--home`: that is for tests. macOS may show the user a prompt asking whether
    the terminal may open a folder; tell them before the scan that they can answer it or

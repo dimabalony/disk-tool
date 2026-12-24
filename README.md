@@ -242,7 +242,9 @@ A watch alerts when free space is below 40 GB, dropped by more than 5 GB since
 the last watch, or one item grew by more than 3 GB
 (`--min-free-gb`, `--max-drop-gb`, `--max-item-growth-gb` change these). An alert prints
 free space and what grew most in seven days, shows a macOS notification (`--no-notify` turns it
-off) and exits with code 3; otherwise it prints one line and exits with 0. A run that could
+off) and exits with code 3. A completed run without an alert exits with 0.
+If the private folder list changes during a scan or watch, the tool saves nothing
+and exits with 1. Run the command again with the new list. A run that could
 measure nothing (the home folder did not answer) saves nothing, adds no line and exits with 2.
 `watch --log [N]` prints the last N runs in plain words. Private folders appear there as
 their path and total only.

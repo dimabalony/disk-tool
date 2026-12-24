@@ -7573,7 +7573,8 @@ What it does
            client work: `{name} private add ~/Developer/Acme`. For each one the
            report shows only its path and total size. Nothing inside it is listed,
            saved, shown while scanning, or ever cleaned; adding one also removes what
-           earlier saved scans recorded inside it.
+           earlier saved scans recorded inside it. If the private folder list changes
+           during a scan or watch, nothing is saved. Run the command again.
   why      Shows where the space went in the last seven days, using the watch log
            without scanning. Try `{name} why --since 30d` or use a date like 2026-01-31.
            It shows what grew, what gave space back, cleans and what is unexplained.

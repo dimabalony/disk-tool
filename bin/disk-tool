@@ -2660,20 +2660,19 @@ def _weekly_causes(home):
     entries = _window(read_change_log(home) or [], "7d")
     if len(entries) < 2:
         return None
-    changes = _movements(entries, load_private(home), item_limit=None)
+    changes = _movements(entries, load_private(home))
     today = {r["path"]: r for r in entries[-1]["items"]}
     totals = collections.Counter()
     for row in changes:
         if row["delta"] <= 0:
             continue
-        named = 0
-        for item in row["items"]:
-            totals[item["path"]] += item["delta"]
-            if item["delta"] >= CHANGE_MIN_BYTES:
-                named += item["delta"]
+        named = sum(i["delta"] for i in row["items"] if i["delta"] >= CHANGE_MIN_BYTES)
         if 2 * named <= row["delta"]:
             name = _box_name(row)
             totals[name] = max(totals[name], row["delta"])
+        else:
+            for item in row["items"]:
+                totals[item["path"]] += item["delta"]
     causes = []
     for path, delta in totals.items():
         if delta >= CHANGE_MIN_BYTES:
@@ -2840,7 +2839,7 @@ def _chain(entries):
     return chain[::-1]
 
 
-def _movements(entries, private, item_limit=3):
+def _movements(entries, private, all_items=False):
     """Add up the changes each line decided on; an older line has only its items."""
     daily = collections.defaultdict(collections.Counter)
     names = collections.defaultdict(collections.Counter)
@@ -2871,10 +2870,10 @@ def _movements(entries, private, item_limit=3):
             continue
         days = {d: round(n) for d, n in changes.items() if n * delta > 0}
         items = [dict(path=path, delta=round(n)) for path, n in names[key].items()
-                 if n * delta > 0]
+                 if n and (all_items or n * delta > 0)]
         items.sort(key=lambda r: -abs(r["delta"]))
         rows.append(dict(box=key, delta=delta, days=days,
-                         biggest_day=max(days, key=lambda d: abs(days[d])), items=items[:item_limit]))
+                         biggest_day=max(days, key=lambda d: abs(days[d])), items=items))
     return sorted(rows, key=lambda r: (-abs(r["delta"]), r["box"]))
 
 
@@ -2894,11 +2893,11 @@ WHY_TEXT_TOP = 10
 WHY_SMALL = "Small changes together"
 
 
-def _why(home, entries):
+def _why(home, entries, full=False):
     first, last = entries[0], entries[-1]
-    rows = _movements(entries, load_private(home))
+    rows = _movements(entries, load_private(home), all_items=full)
     small = [r for r in rows if abs(r["delta"]) < CHANGE_MIN_BYTES]
-    if small:
+    if small and not full:
         rows = rows[:-len(small)]
         net = sum(r["delta"] for r in small)
         if net:
@@ -2933,7 +2932,7 @@ def cmd_why(args, home):
     if len(entries) < 2:
         print(f"Need two watch entries in this period. `{NAME} watch` records one each run.")
         return 1
-    report = _why(home, entries)
+    report = _why(home, entries, full=args.json)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
@@ -2949,7 +2948,7 @@ def cmd_why(args, home):
         for row in shown:
             name = _box_name(row)
             print(f"  {fmt_bytes(abs(row['delta'])):>10}  {name}")
-            for item in row["items"]:
+            for item in row["items"][:3]:
                 if item["path"] != name:
                     print(f"    {fmt_bytes(abs(item['delta'])):>10}  {item['path']}")
             day = row["biggest_day"]

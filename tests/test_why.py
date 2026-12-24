@@ -95,13 +95,14 @@ class History(HomeTestCase):
         log.write("end", free_after=5 * t.GB, frees_now=4 * t.GB)
         report = json.loads(self.why("--json"))
         self.assertEqual(report["since"], start["at"])
-        first, second, small = report["took"]
+        first, second, *small = report["took"]
         self.assertEqual(first["delta"], 18 * t.GB)
         self.assertEqual(first["items"], [dict(path="~/cache/app", delta=14 * t.GB)])
         self.assertEqual(first["days"], {"2026-01-05": 15 * t.GB, "2026-01-10": 3 * t.GB})
         self.assertEqual(first["biggest_day"], "2026-01-05")
         self.assertEqual(second["box"], "volume:VM")
-        self.assertEqual(small["delta"], 30000000)
+        self.assertEqual([(r["box"], r["delta"]) for r in small],
+                         [("~/tiny", 20000000), ("~/small", 10000000)])
         self.assertEqual(report["gave_back"][0]["delta"], -5 * t.GB)
         self.assertEqual(report["cleans"][0]["free_change"], 5 * t.GB)
         self.assertEqual(report["unexplained"], 1970000000)
@@ -132,7 +133,7 @@ class History(HomeTestCase):
         self.assertIn("  and 2 smaller ones: 3.0 GB (--json lists them all)", out)
         self.assertNotIn("most on", out)
         report = json.loads(self.why("--json"))
-        self.assertEqual(len(report["took"]), 13)
+        self.assertEqual(len(report["took"]), 92)
         self.assertEqual(len(report["gave_back"]), 12)
         self.assertEqual(report["unexplained"], 0)
 
@@ -232,6 +233,7 @@ class History(HomeTestCase):
 
     def test_private_changes_skip_only_the_affected_boxes_once(self):
         t = self.tool
+        t.WATCH_MIN_FREE_GB = 0
         t.CHANGE_MIN_BYTES = 100000
         self.write("work/client/package.json", 10)
         self.write("work/client/node_modules/pkg/lib", 1000000)
@@ -432,13 +434,15 @@ class History(HomeTestCase):
         self.assertEqual(row["delta"], 18 * t.GB)
         self.assertEqual(len(row["days"]), 4)
         self.assertEqual([(r["path"], r["delta"]) for r in row["items"]],
-                         [("~/a", 51 * t.GB), ("~/b", 4 * t.GB), ("~/c", 2 * t.GB)])
+                         [("~/a", 51 * t.GB), ("~/e", -40 * t.GB), ("~/b", 4 * t.GB),
+                          ("~/c", 2 * t.GB), ("~/d", t.GB)])
         out = self.why()
         self.assertIn("An app's data and settings. [app-support]", out)
         self.assertIn("on 4 days, most on 2026-01-02 (15.0 GB)", out)
         self.assertNotIn("2026-01-03", out)
         self.assertIn("51.0 GB", out)
         self.assertNotIn("~/d", out)
+        self.assertNotIn("~/e", out)
         entry = dict(week=t._weekly_causes(self.home), free_now=t.GB, reasons=["low"])
         for text in (t.render_alert(entry, "log"), t._notification_text(entry)):
             self.assertIn("~/a", text)
@@ -462,10 +466,13 @@ class History(HomeTestCase):
         key = "catalog:node-modules"
         self.line(1, 100, {key: 100})
         self.line(2, 96, {key: 4.02}, [dict(path="~/a/node_modules", box=key, delta=60000000)])
-        big, small = t._weekly_causes(self.home)
+        big, = t._weekly_causes(self.home)
         self.assertIn("[node-modules]", big["path"])
         self.assertEqual(big["delta"], 4020000000)
-        self.assertEqual(small["delta"], 60000000)
+        entry = dict(week=[big], free_now=t.GB, reasons=["low"])
+        for text in (t.render_alert(entry, "log"), t._notification_text(entry)):
+            self.assertIn("[node-modules]", text)
+            self.assertNotIn("~/a/node_modules", text)
 
     def test_later_than_tomorrow_is_ignored_and_kept(self):
         t = self.tool
@@ -484,4 +491,6 @@ class History(HomeTestCase):
         self.line(2, 10, {key: -9}, [dict(path="~/first", box=key, delta=-10 * t.GB),
                                     dict(path="~/second", box=key, delta=t.GB)])
         row = json.loads(self.why("--json"))["gave_back"][0]
-        self.assertEqual(row["items"], [dict(path="~/first", delta=-10 * t.GB)])
+        self.assertEqual(row["items"], [dict(path="~/first", delta=-10 * t.GB),
+                                        dict(path="~/second", delta=t.GB)])
+        self.assertNotIn("~/second", self.why())

@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import time
+from pathlib import Path
 from unittest.mock import patch
 
 from helpers import TOOL, HomeTestCase
@@ -161,6 +162,30 @@ class PrivateTest(HomeTestCase):
         self.private_add("Developer/ACME")
         self.check_records()
         self.assert_no_secrets(self.run_tool("why", "--json")[1], "history")
+
+    def test_private_add_removes_only_regular_state_temp_files(self):
+        state = Path(self.mkdir(".local/state/disk-tool"))
+        other = Path(self.write("outside.tmp"))
+        (state / "latest.json.999999.tmp").write_text("hidden")
+        (state / "changes.jsonl.tmp").write_text("hidden")
+        (state / "link.tmp").symlink_to(other)
+        (state / "dir.tmp").mkdir()
+        self.private_add("work")
+        self.assertEqual(sorted(p.name for p in state.iterdir()), ["dir.tmp", "link.tmp"])
+        self.assertTrue(other.is_file())
+
+    def test_writing_json_reaps_only_its_own_abandoned_files(self):
+        state = Path(self.mkdir(".local/state/disk-tool"))
+        path = state / "latest.json"
+        abandoned = state / "latest.json.999999.tmp"
+        other = state / "previous.json.999999.tmp"
+        active = state / f"latest.json.{os.getppid()}.tmp"
+        for p in (abandoned, other, active):
+            p.write_text("in progress")
+        self.tool._write_json(str(path), {})
+        self.assertFalse(abandoned.exists())
+        self.assertTrue(other.exists())
+        self.assertTrue(active.exists())
 
     def check_records(self, child_only=False):
         folder = self.tool.state_dir(self.home)

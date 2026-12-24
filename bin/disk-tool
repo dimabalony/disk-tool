@@ -523,11 +523,33 @@ def tool_dir():
     return os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
 
+def _remove_temps(folder, name=None):
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".tmp") or not entry.is_file(follow_symlinks=False):
+                continue
+            if name:
+                match = re.fullmatch(re.escape(name) + r"\.([1-9][0-9]{0,8})\.tmp", entry.name)
+                if not match:
+                    continue
+                pid = int(match[1])
+                if pid != os.getpid():
+                    try:
+                        os.kill(pid, 0)  # check for another writer without sending a signal
+                        continue
+                    except OSError as exc:
+                        if exc.errno != errno.ESRCH:
+                            continue
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(entry.path)
+
+
 def _write_json(path, data):
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    _remove_temps(*os.path.split(path))
     # Concurrent watches must not truncate one another's pending records.
     tmp = f"{path}.{os.getpid()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
         f.write("\n")
@@ -2667,7 +2689,7 @@ def scrub_change_log(home, folder):
         e["reasons"] = [t for t in e.get("reasons", []) if not _case(t).startswith(prefix)]
     path = change_log_path(home)
     tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
         for e in entries:
             f.write(json.dumps(e, ensure_ascii=False) + "\n")
@@ -3577,6 +3599,8 @@ def _private_rel(home, arg):
 def scrub_saved(home, folder):
     """Remove what earlier scans recorded inside a folder that has just become private."""
     state = state_dir(home)
+    _remove_temps(state)
+
     def hidden(rel):
         return _case(rel).startswith(_case(folder) + "/")
     for name in ("latest.json", "previous.json"):

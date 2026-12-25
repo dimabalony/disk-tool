@@ -3,6 +3,7 @@ same questions: an app's data the user has a rule for, a cache, one part of a co
 scratch folder of a chat."""
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -862,6 +863,80 @@ class OuterFolderTest(HomeTestCase):
             with patch.object(self.tool, "_git_proc", lambda repo, *argv, **more:
                               None if argv[:len(silent)] == silent else ask(repo, *argv, **more)):
                 self.stays(APP, "git project", "could not")
+
+    def test_git_that_answers_no_more_keeps_every_outer_folder(self):
+        """However many questions it answered before."""
+        ask, check, asked, of = self.tool._git_proc, self.tool.git_check, [], []
+
+        def why(count):
+            def proc(*argv, **more):
+                asked.append(argv)
+                return ask(*argv, **more) if len(asked) <= count else None
+            asked.clear()
+            with patch.object(self.tool, "_git_proc", proc):
+                return check(*of[-1])
+
+        def seen(*args):
+            of.append(args)
+            return check(*args)
+
+        lib = said(self.clone("made/lib"), "remote", "get-url", "origin")
+        for outer in OUTER:
+            with self.subTest(outer=outer):
+                repo = self.clone(outer + "/clone")
+                git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib")
+                git(repo, "commit", "-q", "-m", "with a submodule")
+                git(repo, "push", "-q", "origin", "main")
+                tree = os.path.join(self.home, outer, "tree")
+                git(repo, "worktree", "add", "-q", "--detach", tree)
+                with patch.object(self.tool, "git_check", seen):
+                    self.goes(outer)
+                self.assertIsNone(why(math.inf))
+                self.assertGreater(len(asked), 20)
+                for count in range(len(asked)):
+                    self.assertIsNotNone(why(count), count)
+
+    def test_a_slow_git_gets_no_more_than_the_time_limit(self):
+        for outer in OUTER:
+            with self.subTest(outer=outer):
+                for n in range(6):  # more than git is asked about at the same time
+                    self.clone(f"{outer}/{n}")
+                self.ok("scan")
+                self.ok("clean")
+                with self.slow_git(), ends_within(10):
+                    left = json.loads(self.ok("clean", "--json", "--time-limit", "1"))["left_alone"]
+                    self.ok("clean", "--apply", "--time-limit", "1")
+                self.assertEqual({r["rel"]: r["reason"] for r in left},
+                                 {outer: self.tool.OUT_OF_TIME})
+                self.assertTrue(os.path.isdir(os.path.join(self.home, outer)))
+                shutil.rmtree(os.path.join(self.home, outer))
+
+    def test_only_a_plan_shortens_the_time_of_git(self):
+        repo, run, limits = self.clone(APP + "/clone"), subprocess.run, []
+
+        def spy(argv, **more):
+            if argv[0] == "git":
+                limits.append(more["timeout"])
+            return run(argv, **more)
+
+        def outside():
+            limits.clear()
+            self.tool._git(repo, "status")
+            self.assertEqual(limits, [60])
+            limits.clear()
+
+        self.ok("scan")
+        with patch.object(self.tool.subprocess, "run", spy):
+            outside()
+            self.ok("clean", "--time-limit", "30")
+            self.assertLessEqual(max(limits), 30)
+            outside()
+            self.ok("clean", "--time-limit", "1000")
+            self.assertEqual(set(limits), {60})
+            with patch.object(self.tool, "git_check", side_effect=RuntimeError), \
+                    self.assertRaises(RuntimeError):
+                self.run_tool("clean", "--time-limit", "30")
+            outside()
 
 
 if __name__ == "__main__":

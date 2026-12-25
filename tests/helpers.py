@@ -136,20 +136,29 @@ class HomeTestCase(unittest.TestCase):
         self.tool.LSOF = path
 
     def out_of_time_after(self, name):
-        """From the first call of the tool's function `name` on, every time limit is over.
-        Returns a list that gets one entry per call."""
+        """Once the first call of the tool's function `name` has answered, every time limit is
+        over. Returns a list that gets one entry per call."""
         real, calls, clock = getattr(self.tool, name), [], types.SimpleNamespace(**vars(time))
         clock.monotonic = lambda: time.monotonic() + (10 ** 6 if calls else 0)
 
         def called(*args, **kwargs):
+            answer = real(*args, **kwargs)
             calls.append(args)
-            return real(*args, **kwargs)
+            return answer
 
         for attr, value in (("time", clock), (name, called)):
             patcher = patch.object(self.tool, attr, value)
             patcher.start()
             self.addCleanup(patcher.stop)
         return calls
+
+    def slow_git(self):
+        """A git that takes 30 seconds for every answer, for as long as the `with` lasts."""
+        folder = tempfile.mkdtemp(dir=self.tmp.name)
+        with open(os.path.join(folder, "git"), "w") as f:
+            f.write("#!/bin/sh\nexec /bin/sleep 30\n")
+        os.chmod(f.name, 0o755)
+        return patch.dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"])
 
     def waits(self):
         """A list that gets, for each folder that does not answer, how long the scan waited

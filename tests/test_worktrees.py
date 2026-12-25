@@ -73,6 +73,36 @@ class WorktreeTest(HomeTestCase):
         self.assertEqual((len(calls), len(remove)), (1, 1))
         self.assertEqual(set(left.values()), {self.tool.OUT_OF_TIME})
 
+    def test_a_slow_git_gets_no_more_than_the_time_limit(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        self.worktree("one")
+        self.run_tool("scan")
+        with self.slow_git(), ends_within(10):
+            data = json.loads(self.run_tool("clean", "--json", "--time-limit", "1")[1])
+        self.assertEqual({r["rel"]: r["reason"] for r in data["left_alone"]},
+                         {"Developer/one": self.tool.OUT_OF_TIME})
+
+    def test_the_removal_has_the_time_it_needs(self):
+        """The time limit is for the plan: git is not stopped while it checks once more and
+        deletes."""
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        self.worktree("one")
+        self.plan()
+        remove, run, limits = self.tool.remove_worktree, subprocess.run, []
+
+        def spy(argv, **more):
+            if argv[0] == "git":
+                limits.append(more["timeout"])
+            return run(argv, **more)
+
+        def removed(*args):
+            with patch.object(self.tool.subprocess, "run", spy):
+                return remove(*args)
+        with patch.object(self.tool, "remove_worktree", removed):
+            out = self.run_tool("clean", "--apply", "--time-limit", "50")[1]
+        self.assertIn("git worktree remove", out)
+        self.assertEqual((set(limits[:-1]), limits[-1]), ({60}, 3600))
+
     def test_the_record_names_what_a_clean_removed(self):
         self.run_tool("policy", "set", "git-worktree", "clean")
         self.worktree("one")

@@ -5052,7 +5052,24 @@ GIT_LOCAL_ENV = {
     "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"}
 
 
+_git_end = math.inf  # when git must have answered (time.monotonic()); only a plan has an end
+
+
+@contextlib.contextmanager
+def _git_until(end):
+    """No git runs past `end` for as long as this lasts, in whatever thread it is asked."""
+    global _git_end
+    before, _git_end = _git_end, end
+    try:
+        yield
+    finally:
+        _git_end = before
+
+
 def _git_proc(repo, *argv, timeout=60, asked=None):
+    left = _git_end - time.monotonic()
+    if left <= 0:
+        return None
     # The repo may sit inside a downloaded cache, so switch off what its own config
     # could make git run, and any network transport. GIT_OPTIONAL_LOCKS=0 keeps
     # `git status` from writing the index. The ceiling keeps it from answering for a
@@ -5067,7 +5084,7 @@ def _git_proc(repo, *argv, timeout=60, asked=None):
                  "-c", "core.bigFileThreshold=1"]  # reads most files instead of mapping them
     try:
         proc = subprocess.run(["git"] + hardening + ["-C", repo] + list(argv),
-                              capture_output=True, env=env, timeout=timeout,
+                              capture_output=True, env=env, timeout=min(timeout, left),
                               **({"stdin": subprocess.DEVNULL} if asked is None
                                  else {"input": os.fsencode(asked)}))
     except (OSError, subprocess.TimeoutExpired):
@@ -5753,6 +5770,12 @@ def _dates(m, quiet, now):
 OUT_OF_TIME = "ran out of time checking it"
 
 
+def _in_time(reason, late):
+    """`reason`, why git keeps a thing, unless the time is over: then it may only say that git
+    had none left to answer."""
+    return OUT_OF_TIME if reason and late() else reason
+
+
 def _measure_reason(m):
     """Why a measured item (or unit) cannot be removed, before age, or None."""
     if m["no_answer"]:
@@ -5935,8 +5958,15 @@ def _freed(rows, blocks):
     return total
 
 
-def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=False,
-               in_use=None, blocks=None, now=None, ids=None, one=None, ours=None):
+def build_plan(home, scan, policy, only, time_limit, *more, **how):
+    """_plan, with git held to the same end."""
+    end = time.monotonic() + time_limit
+    with _git_until(end):
+        return _plan(home, scan, policy, only, end, time_limit, *more, **how)
+
+
+def _plan(home, scan, policy, only, end, time_limit, stall_limit=None, fresh=False,
+          in_use=None, blocks=None, now=None, ids=None, one=None, ours=None):
     """Rows of what `clean` would remove (remove=True) and what it leaves, with reasons.
     A container's row becomes one row per unit (see `units` in the catalog).
     fresh (for --apply): read again what the scan recorded and a removal depends on,
@@ -5944,7 +5974,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
     in_use: this run's in_use_check. now, ids: judge as of that time, and only these catalog
     ids (for `suggest`, which gets no more than time_limit for all of it). one: a row of an
     earlier plan; judge only that thing (see check_again). ours: as for project_activity."""
-    now, end = now or _now(), time.monotonic() + time_limit
+    now = now or _now()
     in_use = in_use or in_use_check()
 
     def late():
@@ -6139,6 +6169,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                 reason = OUT_OF_TIME
             elif row["id"] == WORKTREE.id:
                 reason, info = worktree_check(home, row["path"], private)
+                reason = _in_time(reason, late)
                 if reason is None:
                     row["days_unchanged"] = days_since(max(m["newest"], info["commit"]), now)
                     row["upstream"], row["removed_with"] = info["upstream"], "git worktree remove"
@@ -6150,20 +6181,20 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                              for g in m["git"]):
                         reason = "it holds another git project"
                     else:
-                        reason = git_check(home, row["path"], [])
+                        reason = _in_time(git_check(home, row["path"], []), late)
             elif not only and row["id"] in _PROJECT_IDS:
                 idle, where = project_idle(home, scan, row["rel"], now, commits,
                                            activity if fresh else None)
                 if idle is None:
-                    reason = where
+                    reason = _in_time(where, late)
                 elif idle < r["older_than_days"]:
                     reason = (f"its project {disp(where)} was in use {idle} days ago (a "
                               "commit or a file outside .git and build output changed)")
                 else:
                     row["project"], row["project_idle_days"] = where, idle
             if reason is None and row["id"] != WORKTREE.id:
-                reason = OUT_OF_TIME if late() else git_check(
-                    home, row["path"], m["git"], m["bare"], m["modules"], row["id"])
+                reason = OUT_OF_TIME if late() else _in_time(git_check(
+                    home, row["path"], m["git"], m["bare"], m["modules"], row["id"]), late)
             reason = reason or used(row)
         row["reason"] = reason
     if unit_rows:
@@ -6187,7 +6218,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
 def check_again(home, scan, row, only, **how):
     """Why a thing that the plan of this clean would remove must stay after all, or None:
     asked directly before each removal, which may be minutes after the plan. The whole plan is
-    asked again for this one thing, with the policy as it is now. how: as for build_plan."""
+    asked again for this one thing, with the policy as it is now. how: as for _plan."""
     try:
         with contextlib.redirect_stderr(io.StringIO()):  # its warnings were shown already
             policy = load_policy(home, required=not only) or default_policy()
@@ -6411,8 +6442,8 @@ def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, used
                 reason = OUT_OF_TIME
             else:
                 reason = row["id"] == "konan" and pinned()(row["id"], key) or blocking(
-                    rel) or git_check(home, unit["path"], m["git"], m["bare"], m["modules"],
-                                      row["id"]) or used(unit)
+                    rel) or _in_time(git_check(home, unit["path"], m["git"], m["bare"],
+                                               m["modules"], row["id"]), late) or used(unit)
         unit["reason"] = reason
         out.append(unit)
     return out

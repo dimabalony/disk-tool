@@ -4,9 +4,10 @@ import json
 import os
 import shutil
 import subprocess
+import unittest
 from unittest.mock import patch
 
-from helpers import HomeTestCase
+from helpers import HAS_GIT, HomeTestCase, ends_within, git
 
 DAY = 86400
 MB = 10 ** 6
@@ -445,6 +446,19 @@ class Suggest(Projects):
         with patch.object(self.tool, "project_idle", wraps=self.tool.project_idle) as asked:
             self.assertTrue(self.found(scan=False)["gradle-build"]["at_least"])
         self.assertEqual(asked.call_count, 1)
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_a_slow_git_gets_no_more_than_the_time_limit(self):
+        for n in range(6):  # more than git is asked about at the same time
+            git(self.mkdir(f".npm/_cacache/tmp/{n}"), "init", "-q")
+        self.write(".npm/_cacache/blob", 7 * MB)
+        self.run_tool("policy", "set", "npm-cache", "ask")
+        self.shift_clock(40)
+        self.assertEqual(set(self.found()), {"npm-cache"})
+        with self.slow_git(), ends_within(10):
+            out = self.run_tool("suggest", "--time-limit", "1")[1]
+        self.assertIn("Not enough time to measure: npm-cache", out)
+        self.assertIn("Nothing to suggest among the kinds it could check", out)
 
 
 class Watched(Projects):

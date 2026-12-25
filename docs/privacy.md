@@ -52,7 +52,7 @@ checkout or client files, mark it private (your agent asks on the first run):
 ~/.local/share/disk-tool/bin/disk-tool private add ~/Developer/Acme
 ```
 
-The report then shows that folder as one line, its path and total size. Nothing inside it
+A scan then shows that folder as one line, its path and total size. Nothing inside it
 is listed, matched, saved with the scan, shown while scanning, or ever cleaned, and
 marking it also removes details inside it from earlier scans, both logs and the record. `private list` shows
 them and `private remove` undoes one. They live in `~/.config/disk-tool/private.json`.

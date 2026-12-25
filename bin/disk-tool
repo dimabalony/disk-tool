@@ -9310,7 +9310,8 @@ What it does
            remote-tracking branch (as far as this Mac knows: git does not ask the server),
            and it holds no ignored files beyond build output and marked caches (no .env, key
            file or other git project, inside those either); `git worktree remove` removes it.
-           Git work inside a folder keeps the whole folder, whichever rule would clean it
+           Git work inside a folder keeps the whole folder, but for two exceptions (see
+           "What it never does" below), whichever rule would clean it
            (a cache, a part of one, an app's data, a chat folder, one you name): changes,
            a stash, commits that are not pushed, are on no branch or are only in the
            reflog (not what an amend or a rebase replaced), and files git ignores that do
@@ -9354,8 +9355,8 @@ What it does
            name alone. What you put in the Trash, what changed since, and what a running
            program uses, stays. A rule for one thing there (~/.Trash/name) comes first.
   private  Folders whose contents must never be named, such as an employer's code or
-           client work: `{name} private add ~/Developer/Acme`. For each one the
-           report shows only its path and total size. Nothing inside it is listed,
+           client work: `{name} private add ~/Developer/Acme`. For each one a
+           scan shows only its path and total size. Nothing inside it is listed,
            saved, shown while scanning, or ever cleaned; adding one also removes what
            earlier saved scans recorded inside it. If the private folder list changes
            during a scan or watch, nothing is saved. Run the command again.
@@ -9464,7 +9465,7 @@ Privacy prompts and time limits
 A scan takes a few minutes, prints which folder it is in every few seconds (never file
 names), and stops after {limit} at most ({scheduled} when a schedule started it),
 reporting what it measured and what it did not reach. The disk line splits the used
-space into your home folder, the folders outside it listed in the report, and the rest it
+space into your home folder, the folders outside it that the scan lists, and the rest it
 could not measure (other accounts, system data your account may not read).
 """
 

@@ -43,7 +43,7 @@ history, say so and start the walk-through below.
    minutes). Otherwise skip the explanation.
    On the first run, before the first scan, ask once: "Is there a folder whose contents
    must not show up, such as an employer's code or client work?" For each one they name,
-   run `disk-tool private add <path>`. The report then shows only that folder's path
+   run `disk-tool private add <path>`. A scan then shows only that folder's path
    and total size. Never look inside a private folder yourself (no `ls`, `du`, `find`),
    and never guess what it holds. `disk-tool private list` shows them;
    `disk-tool private add` works any time later too.

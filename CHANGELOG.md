@@ -9,11 +9,9 @@ The first version with a number to go by. What it can do now:
 - Clean what rebuilds itself and was not used for some days: first a list, then only with your yes,
   and into the Trash where it can.
 - Leave alone what a running program uses and every folder with git work that is not saved
-  elsewhere. In a cache, a repository counts as a download when git's own logs show that nobody
-  worked in it, or when it holds no files, has a remote and no branch that git shows as not
-  pushed. A copy made with `git clone --bare` or `--mirror` shows none unless somebody changed
-  its settings, so a commit that is only there goes with it. A stash keeps a repository in both
-  cases.
+  elsewhere. There are two exceptions, left-over test repositories in the scratch folder of an
+  Orca chat and repositories that a cache downloaded: [docs/privacy.md](docs/privacy.md) says
+  exactly which.
 - Watch the disk every day if you switch that on, and warn you before it is full.
 - Say why the disk is full again, how one thing grew over time, and which rule would be worth it.
 - Keep folders private: only their size shows, never what is in them.

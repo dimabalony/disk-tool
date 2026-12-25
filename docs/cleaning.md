@@ -144,7 +144,8 @@ remove`, which removes it instead of moving it to the Trash; the branch stays.
 ### Git work inside a folder
 
 **Git work inside a folder keeps the whole folder**, whichever rule would clean it: a cache, a
-part of one, an app's data, a chat folder, or one you name. The tool asks this for the dry
+part of one, an app's data, a chat folder, or one you name. There are
+[two exceptions](privacy.md#what-it-never-does). The tool asks this for the dry
 run and again right before the move, and the reason names the project and the file or commit.
 The folder stays when a git project in it has
 - changes that are not committed, or a stash;

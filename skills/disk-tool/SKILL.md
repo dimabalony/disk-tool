@@ -12,6 +12,9 @@ submodule's `.git` file, the `gitdir` file a worktree's repository keeps for it,
 `git` reads during the checks of clean and suggest), never uses
 the network, and removes nothing without `clean --apply`. You never remove files yourself:
 no `rm`, no Finder, no other cleaners. Everything goes through the tool.
+It reads the whole home folder and keeps its scans in `~/.local/state/disk-tool`. If you run in a
+sandbox that does not allow this, ask the user to allow the command; do not point the tool at
+another folder. What a sandbox hides would show as "macOS privacy protection".
 
 ## Where did the space go?
 
@@ -45,7 +48,8 @@ history, say so and start the walk-through below.
    `disk-tool private add` works any time later too.
    If `scan` or `watch` says the private folders changed during the scan, it saved
    nothing. Run that command again with the new list.
-2. Run `disk-tool scan --json --time-limit 540` (give the shell call a 10-minute timeout).
+2. Run `disk-tool scan --json --time-limit 540` (it can take 10 minutes: let the
+   command run that long, or run it in the background and wait for it).
    Never pass `--home`: that is for tests. macOS may show the user a prompt asking whether
    the terminal may open a folder; tell them before the scan that they can answer it or
    ignore it. A folder macOS holds for more than 20 seconds is skipped, never waited on;
@@ -242,6 +246,13 @@ behind each group left alone.
 
 ## If something fails
 
+- The tool stops with a traceback, or does what this page does not say: run `disk-tool report` and
+  show the user its text. It holds versions, counts, sizes and the lines of the tool where it
+  stopped, no names from the disk, and it sends nothing. Offer to open an issue with it at
+  https://github.com/dimabalony/disk-tool/issues/new?template=fault.yml and do that only after
+  their yes to that very text. Add what they asked, what happened and what they expected, without
+  names of folders, files, people or projects. Never paste the traceback itself: it names their
+  account. For a security problem use the private way in SECURITY.md, not an issue.
 - `no policy yet`: run step 4.
 - `No scan yet`: run step 2.
 - Exit code 2 with a policy message: show the message; the policy file is

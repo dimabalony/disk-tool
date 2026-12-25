@@ -176,9 +176,11 @@ class LastUse(HomeTestCase):
         self.assertAlmostEqual(self.scan()[1][CACHE]["last_used_epoch"], time.time(), delta=60)
 
     def test_the_texts_name_the_use_that_stays_unseen(self):
-        with open(os.path.join(ROOT, "README.md")) as f:
-            readme = f.read()
-        for text in (readme, self.run_tool("explain")[1]):
+        pages = ""
+        for name in ("cleaning.md", "privacy.md"):
+            with open(os.path.join(ROOT, "docs", name)) as f:
+                pages += f.read()
+        for text in (pages, self.run_tool("explain")[1]):
             text = " ".join(text.split())
             self.assertNotIn("always when a program", text)
             self.assertRegex(text, r"script (started by another program|that another program runs)")

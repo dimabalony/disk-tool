@@ -512,6 +512,8 @@ def _leave_read_times():
 # repository in a cache the tool compares the read times before and after its own git ran, and
 # keeps what git moved: {mark of the file (a hash, so nothing is named): [the read time git
 # left, the one before]}. Only a file that still has just that time was not read since.
+# macOS notes a time, not who read: a read by another program in the same moment passes for git's,
+# so the cache counts as last read when it was read before that. Every later read counts again.
 _git_reads = {}
 
 

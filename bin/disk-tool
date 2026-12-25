@@ -6661,10 +6661,10 @@ def remove_item(home, path, rel, approved, record, trash_only=False):
 
 # ----------------------------------------------------------------------------- docker volumes
 # The rule `docker-volumes` (off until the policy names it). Everything goes through the
-# `docker` command, so it works with whatever that command talks to (Docker Desktop,
-# Colima, ...). Only `volume ls`, `system df -v` and `volume inspect` read; the one call
-# that changes anything is `docker volume rm <names>`: never prune, never --force. Docker
-# itself refuses to remove a volume a container uses. Any failure skips the rule only.
+# `docker` command and a socket on this Mac (Docker Desktop, Colima, ...), never to a Docker
+# on another computer (see _local_docker). Only `volume ls`, `system df -v` and `volume
+# inspect` read; the one call that changes anything is `docker volume rm <names>`: never
+# prune, never --force. Docker itself refuses to remove a volume a container uses. Any failure skips the rule only.
 
 ENV_DOCKER = NAME.upper().replace("-", "_") + "_DOCKER"  # tests: a fake docker
 # cron and launchd start the tool with a short PATH; these are where docker usually is
@@ -6724,10 +6724,9 @@ def _docker_failed(err, code):
     return DockerSkipped("docker failed: " + said[:200])
 
 
-def _docker_unused(program):
+def _docker_unused(call):
     """Names of the volumes no container refers to, running or stopped."""
-    code, out, err = _docker(program, ["volume", "ls", "-q", "--filter", "dangling=true"],
-                             DOCKER_TIMEOUT)
+    code, out, err = call(["volume", "ls", "-q", "--filter", "dangling=true"])
     if code != 0:
         raise _docker_failed(err, code)
     return [line.strip() for line in out.splitlines() if line.strip()]
@@ -6768,15 +6767,14 @@ def _docker_sizes(call):
     return {v.get("Name"): docker_size(v.get("Size")) for v in volumes if isinstance(v, dict)}
 
 
-def _docker_inspect(program, names):
+def _docker_inspect(call, names):
     """{name: (made, epoch or None; marked, bool)} for the names docker could describe.
     marked: Docker's own label for a volume nobody named; a 64-hex name alone does not
     prove that, since anyone may name a volume so."""
     found = {}
     for i in range(0, len(names), DOCKER_BATCH):
         # a volume removed meanwhile makes docker exit 1, but it still prints the others
-        _code, out, _err = _docker(program, ["volume", "inspect"] + names[i:i + DOCKER_BATCH],
-                                   DOCKER_TIMEOUT)
+        _code, out, _err = call(["volume", "inspect"] + names[i:i + DOCKER_BATCH])
         try:
             rows = json.loads(out) if out.strip() else []
         except ValueError:
@@ -6789,12 +6787,12 @@ def _docker_inspect(program, names):
     return found
 
 
-def _docker_judge(program, names, days, now):
+def _docker_judge(call, names, days, now):
     """{name: (why it stays or None, bytes or None)} for unused volumes, read now: it may
     go only when docker marks it as unnamed, its name is the 64-hex id Docker gave it, its
     size is known and under DOCKER_MAX_BYTES, and it was made at least `days` ago.
     Reasons: named, unknown (size or age), big, new."""
-    sizes = _docker_sizes(lambda args: _docker(program, args, DOCKER_SLOW_TIMEOUT))
+    sizes = _docker_sizes(lambda args: call(args, DOCKER_SLOW_TIMEOUT))
     judged, small = {}, []
     for name in names:
         size = sizes.get(name)
@@ -6806,7 +6804,7 @@ def _docker_judge(program, names, days, now):
             judged[name] = ("big", size)
         else:
             small.append(name)
-    info = _docker_inspect(program, small)
+    info = _docker_inspect(call, small)
     for name in small:
         made, marked = info.get(name, (None, False))
         if name in info and not marked:
@@ -6829,13 +6827,10 @@ def _no_docker():
 def docker_volume_plan(days, now, notes):
     """What the rule would remove: {"remove": {name: bytes}, "left": {...}}. Raises
     DockerSkipped. Only volumes no container refers to, judged by _docker_judge."""
-    program = find_docker()
-    if program is None:
-        raise _no_docker()
+    call = _local_docker()
     left = {"named": [0, 0], "big": [0, 0], "new": [0, 0], "unknown": 0}
     remove = {}
-    for name, (reason, size) in _docker_judge(program, _docker_unused(program), days,
-                                              now).items():
+    for name, (reason, size) in _docker_judge(call, _docker_unused(call), days, now).items():
         if reason:
             notes.append(_volume_left(name, size, reason, days))
         if reason is None:
@@ -6860,16 +6855,14 @@ def docker_volume_remove(planned, days, now, log):
     rule's days now. Returns {"removed": {name: bytes}, "not_unused", "now": {reason:
     count}, "refused", "not_known", "not_tried", "stopped"}. Raises DockerSkipped when
     nothing could be checked."""
-    program = find_docker()
-    if program is None:
-        raise _no_docker()
-    unused = set(_docker_unused(program))
+    call = _local_docker()
+    unused = set(_docker_unused(call))
     still = sorted(n for n in planned if n in unused)
     now_reasons, ready = {}, {}
     left = [dict(kind="volume", name=n, bytes=b, status="in use or gone")
             for n, b in planned.items() if n not in unused]
     if still:
-        for name, (reason, size) in _docker_judge(program, still, days, now).items():
+        for name, (reason, size) in _docker_judge(call, still, days, now).items():
             if reason is None:
                 ready[name] = size
             else:
@@ -6883,8 +6876,7 @@ def docker_volume_remove(planned, days, now, log):
     for i in range(0, len(names), DOCKER_BATCH):
         batch = names[i:i + DOCKER_BATCH]
         try:
-            _code, out, _err = _docker(program, ["volume", "rm"] + batch,
-                                       DOCKER_SLOW_TIMEOUT)
+            _code, out, _err = call(["volume", "rm"] + batch, DOCKER_SLOW_TIMEOUT)
         except DockerSkipped as exc:  # some of this batch may be gone, which is not known
             result["stopped"] = str(exc)
             result["not_known"] = len(batch)
@@ -6959,8 +6951,8 @@ def _local_docker():
             or (os.environ.get("DOCKER_HOST") and os.environ["DOCKER_HOST"] != host)):
         raise DockerSkipped("only local Docker over a Unix socket is supported")
 
-    def call(args):
-        return _docker(program, ["--host", host] + args, DOCKER_TIMEOUT)
+    def call(args, timeout=None):
+        return _docker(program, ["--host", host] + args, timeout or DOCKER_TIMEOUT)
 
     return call
 
@@ -9313,10 +9305,10 @@ What it does
            older than the days and each under {docker_max}, and `--apply` removes those
            with `docker volume rm`, each checked again first (still unused, labelled,
            under {docker_max}, older than the days now). This rule skips named volumes
-           and anything of {docker_max} or more. It uses the docker command, whatever
-           Docker it talks to; if docker is missing, not running or does not answer,
-           only this step is skipped. The space is freed inside Docker's disk image;
-           the Mac gets it back when Docker shrinks the image.
+           and anything of {docker_max} or more. It uses the docker command and only the
+           Docker on this Mac; if docker is on another computer, missing, not running or
+           does not answer, only this step is skipped. The space is freed inside Docker's
+           disk image; the Mac gets it back when Docker shrinks the image.
            Stopped test containers are a separate opt-in. With
            `{name} policy set docker-testcontainers clean`, clean lists local Docker
            containers labelled exactly org.testcontainers=true, in state exited, dead
@@ -9396,8 +9388,7 @@ What it never does
     `suggest` checks a git project. None of that counts as a use of the file: the
     tool asks macOS not to move the read dates. git moves a few all the same; the tool
     notes which, and does not count them.
-  - It never uses the network and sends nothing anywhere. (With docker-volumes on,
-    the docker command talks to the Docker it is set up for, normally this Mac's.)
+  - It never uses the network and sends nothing anywhere.
   - It never removes your own files (user) or anything it does not recognise (unknown).
   - It never opens another account's folder, and never removes anything outside your
     home folder; it never follows links out of it,

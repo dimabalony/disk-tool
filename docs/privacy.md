@@ -21,10 +21,9 @@
   unpushed work, or with ignored files that do not come back by themselves. The one
   exception: test repositories below `pytest-of-*` in an Orca chat's scratch folder.
 - Run `docker system prune`, `docker volume prune` or anything with `--force`. With the
-  `docker-volumes` rule on, it reads through the `docker` command (which talks to the Docker
-  it is set up for, normally the one on this Mac) and removes only listed volumes with
-  `docker volume rm`. The separate `docker-testcontainers` rule uses `docker rm -v`
-  only for listed local test containers.
+  `docker-volumes` rule on, it reads through the `docker` command and removes only listed
+  volumes with `docker volume rm`, never on a Docker on another computer. The separate
+  `docker-testcontainers` rule uses `docker rm -v` only for listed local test containers.
 - Delete from the Trash what it did not put there, unless you turn on `trash` or name the
   item.
 - Run by itself unless you turn on `schedule`. Your agent shows you the plan (`schedule on`)

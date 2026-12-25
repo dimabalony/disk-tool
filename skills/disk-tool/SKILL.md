@@ -154,7 +154,7 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    each under 100 MB. This rule skips named volumes and anything of 100 MB or more. Say
    that their space is freed inside Docker's disk image, and the Mac gets it back only when
    Docker shrinks it. A "Docker volumes: skipped" line means docker was missing, not
-   running or slow; the rest of the clean is not affected. Never run `docker` yourself to
+   running, slow or on another computer; the rest of the clean is not affected. Never run `docker` yourself to
    remove volumes.
    Stopped test containers need a separate opt-in, `disk-tool policy set
    docker-testcontainers clean`. Show the listed ids and explain that the rule covers

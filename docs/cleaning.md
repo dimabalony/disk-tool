@@ -189,9 +189,9 @@ This rule skips named volumes, anything of 100 MB or more and any volume whose
 size or age docker cannot say. `--apply` checks each one again (still
 unused, still labelled, still under 100 MB, older than the rule's days now) and
 removes only the dry run's list with `docker volume rm`: never `prune`, never
-`--force`. It runs the `docker` command, so it works with whatever Docker that talks
-to (Docker Desktop, Colima, ...); if docker is missing, not running or does not answer
-within a time limit, only this step is skipped and the rest of the clean goes on. The
+`--force`. It runs the `docker` command and only over a socket on this Mac (Docker Desktop,
+Colima, ...). If your Docker is on another computer, or docker is missing, not running or does
+not answer within a time limit, only this step is skipped and the rest of the clean goes on. The
 space is freed inside Docker's disk image; your Mac gets it back only when Docker
 shrinks the image, which may take a while.
 

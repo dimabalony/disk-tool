@@ -16,6 +16,8 @@ marked private, or a name from your disk in the text of `disk-tool report`.
 
 What the tool reads from files: a project's `gradle/libs.versions.toml`, the
 first 43 bytes of a file named `CACHEDIR.TAG`, a `.git` file (a pointer), the
-`gitdir` file a worktree's repository keeps for it, its own files (with the commit
-of its own checkout), and what `git` reads when `clean` or `suggest` checks a git project. Everything else is
-sizes and dates.
+`gitdir` file a worktree's repository keeps for it, git's own logs of a project in a
+cache, a `cacert.pem` or `roots.pem` in an installed Python package and the package's
+list (`RECORD`: did the package bring it?), its own files (with the commit of its own
+checkout), and what `git` reads when `clean` or `suggest` checks a git project.
+Everything else is sizes and dates.

@@ -8,10 +8,12 @@
   `gradle/libs.versions.toml` (for the Kotlin version), the first 43 bytes of a file named
   `CACHEDIR.TAG` (does it mark a cache?), a `.git` file (the pointer
   a git worktree or submodule has), the `gitdir` file a worktree's repository keeps for
-  it, and what `git` itself reads when `clean` or `suggest` checks a git project. None of
-  that counts as a use of the file: the tool asks macOS not to move the read dates. `git` moves a
-  few all the same, so the tool keeps in `git-reads.json` which files (as a code, not by name) and
-  their read date before. Any other read counts as a use.
+  it, git's own logs of a project in a cache, a `cacert.pem` or `roots.pem` in an installed Python
+  package and the package's list (`RECORD`: did the package bring it?), and what `git` itself
+  reads when `clean` or `suggest` checks a git project. None of that counts as a use of the file:
+  the tool asks macOS not to move the read dates. `git` moves a few all the same, so the tool
+  keeps in `git-reads.json` which files (as a code, not by name) and their read date before. Any
+  other read counts as a use.
 - Use the network or send anything anywhere. No telemetry.
 - Remove your own files (*user*) or anything it does not recognise (*unknown*).
 - Look inside another account's folder, or remove anything outside your home folder.

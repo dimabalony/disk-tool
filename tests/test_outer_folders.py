@@ -2,6 +2,8 @@
 same questions: an app's data the user has a rule for, a cache, one part of a container, and the
 scratch folder of a chat."""
 
+import base64
+import hashlib
 import json
 import math
 import os
@@ -192,33 +194,141 @@ class OuterFolderTest(HomeTestCase):
         self.text(repo + "/own/CACHEDIR.TAG", "mine")
         self.stays(APP, "such as own/")
 
-    def test_certificates_that_packages_ship(self):
-        repo = self.clone(APP + "/clone", ignore="node_modules/\n.venv/\n__pycache__/\n")
-        packages = ".venv/lib/python3.12/site-packages/"
+    # the lists of public certificates that packages ship
+
+    PACKAGES = ".venv/lib/python3.12/site-packages"
+
+    def venv(self, outer=APP):
+        """A clone with a virtual environment that git ignores. Returns its site-packages."""
+        repo = self.clone(outer + "/clone", ignore="node_modules/\n.venv/\n__pycache__/\n")
         self.text(repo + "/.venv/pyvenv.cfg", "")
-        for package in ("certifi", "botocore", "pip", "pip/_vendor", "pip/_vendor/certifi", "grpc"):
-            self.text(f"{repo}/{packages}{package}/__init__.py", "")
-        for package in ("dep", "@scope/name", "dep/node_modules/inner"):
-            self.text(f"{repo}/node_modules/{package}/package.json", "{}")
-        for rel in (packages + "certifi/cacert.pem", packages + "botocore/cacert.pem",
-                    packages + "pip/_vendor/certifi/cacert.pem",
-                    packages + "grpc/_cython/_credentials/roots.pem",
-                    "node_modules/dep/roots.pem", "node_modules/@scope/name/etc/roots.pem",
-                    "node_modules/dep/node_modules/inner/cacert.pem"):
-            self.text(f"{repo}/{rel}", "x")
+        self.text(f"{repo}/{self.PACKAGES}/six.py", "")
+        return f"{repo}/{self.PACKAGES}"
+
+    def install(self, site, package, *files):
+        """As pip leaves a package: its files, and the list of them. Returns that."""
+        rows = [f"{package}-1.0.dist-info/RECORD,,\n"]
+        for rel in files:
+            self.text(f"{site}/{rel}", "certificates of " + rel)
+            name = f'"{rel}"' if "," in rel else rel
+            rows.append(f"{name},{self.hashed(site, rel)},{os.path.getsize(f'{site}/{rel}')}\n")
+        self.text(f"{site}/{package}-1.0.dist-info/RECORD", "".join(rows))
+        return f"{site}/{package}-1.0.dist-info/RECORD"
+
+    def hashed(self, site, rel, how="sha256"):
+        with open(f"{site}/{rel}", "rb") as f:
+            digest = hashlib.new(how, f.read()).digest()
+        return f"{how}={base64.urlsafe_b64encode(digest).decode().rstrip('=')}"
+
+    def kept(self, rel):
+        self.stays(APP, f"/clone: it holds {rel}, which git ignores")
+
+    def test_certificates_as_a_package_brought_them(self):
+        site = self.venv()
+        self.install(site, "certifi", "certifi/cacert.pem", "certifi/a, \u00e9.py")
+        self.install(site, "grpcio", "grpc/_cython/_credentials/roots.pem")
+        self.install(site, "pip", "pip/_vendor/certifi/cacert.pem")
         self.goes(APP)
-        for rel in (".venv/my.pem", "__pycache__/my.pem", "__pycache__/site-packages/my.pem",
-                    packages + "certifi/my.key", packages + "id_rsa.pem",
-                    packages + "local/client.pem", ".venv/share/cacert.pem",
-                    "node_modules/dep/test/ca.pem", "node_modules/dep/.env",
-                    # in no package, so somebody put it there
-                    "node_modules/cacert.pem", "node_modules/@scope/cacert.pem",
-                    "node_modules/own/etc/roots.pem", "node_modules/dep/node_modules/cacert.pem",
-                    packages + "cacert.pem", packages + "own/roots.pem"):
-            self.text(f"{repo}/{rel}", "x")
+        # what another version left behind says nothing against it
+        self.text(site + "/certifi-0.9.dist-info/RECORD", "certifi/cacert.pem,sha256=old,1\n")
+        self.goes(APP)
+
+    def test_certificates_somebody_put_there(self):
+        site = self.venv()
+        self.install(site, "certifi", "certifi/cacert.pem", "certifi/my.key")
+        self.kept(self.PACKAGES + "/certifi/my.key")  # a key stays a key, on a list or not
+        os.unlink(site + "/certifi/my.key")
+        self.goes(APP)
+        root = site[:-len(self.PACKAGES)]
+        for rel in (self.PACKAGES + "/certifi/roots.pem", self.PACKAGES + "/cacert.pem",
+                    self.PACKAGES + "/own/roots.pem", ".venv/share/cacert.pem",
+                    "__pycache__/cacert.pem", "node_modules/dep/cacert.pem"):
+            self.text(root + "node_modules/dep/package.json", "{}")
+            self.text(root + rel, "x")
             with self.subTest(rel):
-                self.stays(APP, f"/clone: it holds {rel}, which git ignores")
-            os.unlink(f"{repo}/{rel}")
+                self.kept(rel)
+            os.unlink(root + rel)
+        self.goes(APP)
+        self.text(site + "/certifi/cacert.pem", "one more")  # was shipped, and changed
+        self.kept(self.PACKAGES + "/certifi/cacert.pem")
+
+    def test_certificates_that_no_list_proves(self):
+        site, rel = self.venv(), "certifi/cacert.pem"
+        record, full = self.install(site, "certifi", rel), f"{self.PACKAGES}/certifi/cacert.pem"
+        with open(record) as f:
+            good = f.read()
+        self.goes(APP)
+        proof = self.hashed(site, rel)
+        for why, text in (
+                ("another path", good.replace(rel, "other/cacert.pem")),
+                ("the same path below another one", good.replace(rel, "x/" + rel)),
+                ("no hash", f"{rel},,\n"), ("no more than a path", rel + "\n"),
+                ("another kind of hash", f"{rel},{self.hashed(site, rel, 'sha384')},\n"),
+                ("no kind of hash", good.replace("sha256=", "")),
+                ("the end of the hash cut off", good.replace(proof, proof[:-1])),
+                ("a quote without an end", good + '"'),
+                ("letters that are none", good + "\udcff,,\n")):
+            with open(record, "w", errors="surrogateescape") as f:
+                f.write(text)
+            with self.subTest(why):
+                self.kept(full)
+        os.unlink(record)
+        self.kept(full)  # no list at all
+        self.text(site + "/list", good)
+        os.symlink(site + "/list", record)
+        self.kept(full)
+        os.unlink(record)
+        os.rename(site + "/certifi-1.0.dist-info", site + "/real")
+        self.text(site + "/real/RECORD", good)
+        self.kept(full)  # in a folder with another name
+        os.symlink("real", site + "/certifi-1.0.dist-info")
+        self.kept(full)
+        os.unlink(site + "/certifi-1.0.dist-info")
+        self.text(site + "/vendor/certifi-1.0.dist-info/RECORD", good)
+        self.kept(full)  # not directly in site-packages
+        os.rename(site + "/vendor/certifi-1.0.dist-info", site + "/certifi-1.0.dist-info")
+        self.goes(APP)
+        os.rename(f"{site}/{rel}", site + "/certifi/real")
+        os.symlink("real", f"{site}/{rel}")
+        self.kept(full)
+
+    def test_a_list_that_is_too_long(self):
+        site = self.venv()
+        size = os.path.getsize(self.install(site, "certifi", "certifi/cacert.pem"))
+        self.assertEqual(self.tool.RECORD_MAX, 20 * 1000 * 1000)
+        for most, answer in ((size, self.goes), (size - 1, self.stays)):
+            with patch.object(self.tool, "RECORD_MAX", most):
+                answer(APP)
+
+    def test_a_look_at_a_list_is_no_use(self):
+        site = self.venv(CACHE)
+        record = self.install(site, "certifi", "certifi/cacert.pem")
+        for root, _, files in os.walk(self.home):
+            for name in files:  # macOS moves a read time only when the last change is later
+                os.utime(os.path.join(root, name), (5, 6))
+        before = self.scan()[1][CACHE]["last_used_epoch"]
+        with patch.object(self.tool, "_shipped", wraps=self.tool._shipped) as asked:
+            self.goes(CACHE)
+        self.assertTrue(asked.called)
+        for path in (record, site + "/certifi/cacert.pem"):
+            self.assertEqual(os.lstat(path).st_atime, 5, path)
+        self.assertEqual(self.scan()[1][CACHE]["last_used_epoch"], before)
+
+    def test_a_list_counts_only_in_site_packages(self):
+        self.venv(CACHE)
+        self.install(os.path.join(self.home, CACHE, "clone/.venv/share"), "certifi", "cacert.pem")
+        self.stays(CACHE, "/clone: it holds .venv/share/cacert.pem, which git ignores")
+
+    def test_a_certificate_no_list_names_is_not_opened(self):
+        site = self.venv(CACHE)
+        self.install(site, "certifi", "certifi/other.pem")
+        self.text(site + "/certifi/cacert.pem", "x")
+        with patch.object(self.tool, "_open_plain", wraps=self.tool._open_plain) as opened:
+            self.assertFalse(self.tool._shipped(site, "certifi/cacert.pem"))
+            self.assertFalse(self.tool._shipped(
+                os.path.dirname(site), "site-packages/certifi/cacert.pem"))
+        self.assertNotIn(site + "/certifi/cacert.pem", [c.args[0] for c in opened.call_args_list])
+        self.assertEqual(list(self.tool._named_hashes(site + "/none", "x")), [])
 
     def test_a_folder_that_is_only_named_like_build_output(self):
         repo = self.clone(APP + "/clone", ignore="target/\n")

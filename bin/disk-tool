@@ -8,9 +8,11 @@ Run `explain` for the plain-words version.
 """
 
 import argparse
+import base64
 import collections
 import concurrent.futures
 import contextlib
+import csv
 import ctypes
 import datetime
 import errno
@@ -5158,6 +5160,7 @@ WORKTREE_IGNORED_FILES = {".DS_Store"}
 GIT_FOLDER = {"objects", "refs"}  # what looks like a repository without files, whole or not
 # The lists of public certificates that packages ship (certifi, botocore; grpc).
 PUBLIC_CERTIFICATES = {"cacert.pem", "roots.pem"}
+RECORD_MAX = 20 * MB  # a longer list of the files of a package is not read
 # Names inside those folders that a person may still need: if one is there, it stays.
 WORKTREE_KEEP_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks",
                        "*.keystore", "*.mobileprovision", "*.provisionprofile", "id_rsa*",
@@ -5183,25 +5186,50 @@ def _hidden_from_status(out):
     return any(e[:1].islower() or e[:1] == "S" for e in out.split("\0") if e)
 
 
+def _named_hashes(site, rel):
+    """What the lists of the packages installed in the folder `site` say of the file `rel` in it:
+    a hash for each that names it. A list that is a link, too long or damaged says nothing."""
+    try:
+        with os.scandir(site) as entries:
+            lists = [os.path.join(e.path, "RECORD") for e in entries
+                     if e.name.endswith(".dist-info") and e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return
+    for path in lists:
+        try:
+            with _open_plain(path) as f:
+                data = f.read(RECORD_MAX + 1)
+            if len(data) <= RECORD_MAX and os.fsencode(rel) in data:
+                rows = list(csv.reader(io.StringIO(data.decode(), newline=""), strict=True))
+                yield from (row[1] for row in rows if row[0:1] == [rel] and len(row) > 1)
+        except (OSError, ValueError, csv.Error):
+            continue
+
+
+def _shipped(path, rel):
+    """Whether an installed Python package brought the file `rel` in the checkout `path`, as it is
+    now: the package's own list names it with its SHA-256."""
+    parts = rel.split("/")
+    named = {said for n, folder in enumerate(parts[:-1], 1) if folder == "site-packages"
+             for said in _named_hashes(os.path.join(path, *parts[:n]), "/".join(parts[n:]))}
+    if not named:
+        return False
+    digest = hashlib.sha256()
+    try:
+        with _open_plain(os.path.join(path, rel)) as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                digest.update(block)
+    except OSError:
+        return False
+    return "sha256=" + base64.urlsafe_b64encode(digest.digest()).decode().rstrip("=") in named
+
+
 def _may_be_needed(path, rel):
     """Whether the name of a file (`rel` in the checkout `path`) is one of WORKTREE_KEEP_NAMES. Not a
-    `cacert.pem` or `roots.pem` that an installed package ships: public certificates. The folders
-    between it and `node_modules` or `site-packages` say whether it is in a package."""
-    *folders, name = rel.split("/")
-    fits = [p for p in WORKTREE_KEEP_NAMES if fnmatch.fnmatchcase(name.lower(), p.lower())]
-    if name not in PUBLIC_CERTIFICATES:
-        return bool(fits)
-    top = max((n for n, folder in enumerate(folders) if folder in ("node_modules", "site-packages")),
-              default=None)
-
-    def marked(name, first, last):  # one of the folders at these depths
-        return any(os.path.lexists(os.path.join(path, *folders[:n], name))
-                   for n in range(first, last + 1))
-    if top is None:
-        return True
-    if folders[top] == "node_modules":
-        return not marked("package.json", top + 2, len(folders))
-    return not (marked("pyvenv.cfg", 1, top) and marked("__init__.py", top + 2, len(folders)))
+    `cacert.pem` or `roots.pem` as an installed Python package brought it: public certificates."""
+    name = os.path.basename(rel)
+    return any(fnmatch.fnmatchcase(name.lower(), p.lower()) for p in WORKTREE_KEEP_NAMES) and not (
+        name in PUBLIC_CERTIFICATES and _shipped(path, rel))
 
 
 def _submodule_problem(path, listed, checked=()):
@@ -9349,7 +9377,9 @@ What it never does
     exceptions: a project's gradle/libs.versions.toml (for its Kotlin version), the
     first {tag_length} bytes of a file named CACHEDIR.TAG (does it mark a cache?), a
     .git file (a git worktree or submodule has one, a pointer), the gitdir file a
-    worktree's repository keeps for it, and what git itself reads when `clean` or
+    worktree's repository keeps for it, git's own logs of a project in a cache, a
+    cacert.pem or roots.pem in an installed Python package and the package's list
+    (RECORD: did the package bring it?), and what git itself reads when `clean` or
     `suggest` checks a git project. None of that counts as a use of the file: the
     tool asks macOS not to move the read dates. git moves a few all the same; the tool
     notes which, and does not count them.

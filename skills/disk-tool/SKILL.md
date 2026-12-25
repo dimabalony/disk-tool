@@ -8,8 +8,9 @@ description: Walks the user through what fills their Mac's disk and cleans what 
 The tool is one script: `~/.local/share/disk-tool/bin/disk-tool` (below: `disk-tool`).
 It measures sizes only, never reads file contents (except a project's
 `gradle/libs.versions.toml`, the first 43 bytes of a `CACHEDIR.TAG`, a worktree's or
-submodule's `.git` file, the `gitdir` file a worktree's repository keeps for it, and what
-`git` reads during the checks of clean and suggest), never uses
+submodule's `.git` file, the `gitdir` file a worktree's repository keeps for it, git's own logs
+of a project in a cache, a `cacert.pem` or `roots.pem` in an installed Python package and the
+package's list `RECORD`, and what `git` reads during the checks of clean and suggest), never uses
 the network, and removes nothing without `clean --apply`. You never remove files yourself:
 no `rm`, no Finder, no other cleaners. Everything goes through the tool.
 It reads the whole home folder and keeps its scans in `~/.local/state/disk-tool`. If you run in a

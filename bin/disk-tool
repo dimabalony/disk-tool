@@ -4939,7 +4939,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
             for name, _reason in msg.get("x") or ():
                 part(root, rel + (name,))["unreadable"] = True
             # looks like a bare repository, and is no part of the repository around it
-            if {"objects", "refs"} <= {row[0].lower() for row in msg.get("e") or ()}:
+            if GIT_FOLDER <= {row[0].lower() for row in msg.get("e") or ()}:
                 around = next((n for n, name in enumerate(rel) if name.lower() == ".git"
                                and _is_repository(os.path.join(home, *rel[:n])) is not False), None)
                 kind = ("bare" if around is None else
@@ -5106,6 +5106,7 @@ def _repo_config_runs_programs(repo):
 # where its marker is, as the scan finds it, and what is marked as a cache) and Finder's .DS_Store.
 WORKTREE_IGNORED_DIRS = set(_PROJECT_BY_NAME) | {"__pycache__"}
 WORKTREE_IGNORED_FILES = {".DS_Store"}
+GIT_FOLDER = {"objects", "refs"}  # what looks like a repository without files, whole or not
 # The lists of public certificates that packages ship (certifi, botocore; grpc).
 PUBLIC_CERTIFICATES = {"cacert.pem", "roots.pem"}
 # Names inside those folders that a person may still need: if one is there, it stays.
@@ -5225,7 +5226,7 @@ def _ignored_problem(path, entries, checked=()):
         for folder, folders, names in os.walk(os.path.join(path, top), onerror=unread.append):
             held = {name.lower() for name in folders + names}
             if (".git" in held and _is_repository(folder) is not False
-                    or {"head", "objects", "refs"} <= held):
+                    or GIT_FOLDER <= held):
                 return (f"it holds another git project, {os.path.relpath(folder, path)}, in a "
                         "folder git ignores")
     return "could not look inside all that git ignores in it" if unread else None

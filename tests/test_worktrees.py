@@ -346,31 +346,35 @@ class WorktreeTest(HomeTestCase):
             f.write("Signature: 8a477f597d28d172789f06886806bc55\n")
         return folder
 
+    KINDS = ("bare", "ordinary", "damaged", "damaged-bare")
+
     def repository_in(self, folder, kind):
         """With the only copy of a commit."""
         repo = os.path.join(folder, "deep", "repo")
         git(self.outside, "clone", "-q", self.app, repo)
         git(repo, "commit", "-q", "--allow-empty", "-m", "only here")
-        if kind == "bare":
+        head = repo + "/.git/HEAD"
+        if "bare" in kind:
             git(folder, "clone", "-q", "--bare", repo, "backup.git")
             shutil.rmtree(folder + "/deep")
-        if kind == "damaged":  # git does not see it any more, but its commits are there
-            os.unlink(repo + "/.git/HEAD")
+            head = folder + "/backup.git/HEAD"
+        if "damaged" in kind:  # git does not see it any more, but its commits are there
+            os.unlink(head)
 
     def test_a_repository_in_a_marked_folder(self):
         self.run_tool("policy", "set", "git-worktree", "clean")
         self.scratch("ok")
-        for kind in ("bare", "ordinary", "damaged"):
+        for kind in self.KINDS:
             self.repository_in(self.scratch(kind), kind)
         remove, left = self.plan()
         self.assertEqual(remove, ["Developer/ok"])
-        for kind in ("bare", "ordinary", "damaged"):
+        for kind in self.KINDS:
             self.assertIn("it holds another git project", left["Developer/" + kind])
 
     def test_a_repository_in_a_marked_folder_directly_before_the_removal(self):
         self.run_tool("policy", "set", "git-worktree", "clean")
-        kinds = {self.scratch(kind): kind for kind in ("bare", "ordinary", "damaged")}
-        self.assertEqual(len(self.plan()[0]), 3)
+        kinds = {self.scratch(kind): kind for kind in self.KINDS}
+        self.assertEqual(len(self.plan()[0]), len(kinds))
         self.run_tool("clean")
         remove = self.tool.remove_worktree
 
@@ -380,7 +384,7 @@ class WorktreeTest(HomeTestCase):
         with patch.object(self.tool, "remove_worktree", late):
             out = self.run_tool("clean", "--apply")[1]
         self.assertEqual([kind for folder, kind in kinds.items() if not os.path.isdir(folder)], [])
-        self.assertEqual(out.count("it holds another git project"), 3, out)
+        self.assertEqual(out.count("it holds another git project"), len(kinds), out)
 
     def test_a_commit_that_only_the_worktree_remembers(self):
         self.run_tool("policy", "set", "git-worktree", "clean")

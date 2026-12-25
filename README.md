@@ -115,8 +115,8 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      - files git ignores that do not come back by themselves, such as a `.env`. As for a worktree,
        build output next to its project's file (`node_modules`, `build` ...), `__pycache__`, a folder
        marked with a `CACHEDIR.TAG` (`.pytest_cache`) and `.DS_Store` do not count, but a `.env` or a
-       key file inside them does (not a `*.pem` that an installed package ships). A git project in
-       an ignored folder is asked these questions itself;
+       key file inside them does (not a `cacert.pem` or `roots.pem` that an installed package ships:
+       public certificates). A git project in an ignored folder is asked these questions itself;
      - a worktree outside the folder that needs it, or its own files outside the folder;
      - a submodule with any of this, also one that is switched off (`git submodule deinit`), or
        with files in its folder while it is not checked out.

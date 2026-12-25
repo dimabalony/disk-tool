@@ -5094,6 +5094,8 @@ def _repo_config_runs_programs(repo):
 # where its marker is, as the scan finds it, and what is marked as a cache) and Finder's .DS_Store.
 WORKTREE_IGNORED_DIRS = set(_PROJECT_BY_NAME) | {"__pycache__"}
 WORKTREE_IGNORED_FILES = {".DS_Store"}
+# The lists of public certificates that packages ship (certifi, botocore; grpc).
+PUBLIC_CERTIFICATES = {"cacert.pem", "roots.pem"}
 # Names inside those folders that a person may still need: if one is there, it stays.
 WORKTREE_KEEP_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks",
                        "*.keystore", "*.mobileprovision", "*.provisionprofile", "id_rsa*",
@@ -5121,10 +5123,10 @@ def _hidden_from_status(out):
 
 def _may_be_needed(path, rel):
     """Whether the name of a file (`rel` in the checkout `path`) is one of WORKTREE_KEEP_NAMES. Not a
-    *.pem in installed packages: those ship lists of public certificates."""
+    `cacert.pem` or `roots.pem` that an installed package ships: public certificates."""
     *folders, name = rel.split("/")
     fits = [p for p in WORKTREE_KEEP_NAMES if fnmatch.fnmatchcase(name.lower(), p.lower())]
-    if fits != ["*.pem"]:
+    if name not in PUBLIC_CERTIFICATES:
         return bool(fits)
     return "node_modules" not in folders and not (
         "site-packages" in folders and any(
@@ -5539,9 +5541,9 @@ def _left_behind(repo, who, log):
 def _bare_problem(repo, name, inside, cache, own):
     """Why a git folder without files of its own keeps the folder it is in, or None. With a commit
     in it, it does. In a cache it may be a download: then what counts is that it came from a remote,
-    and that nothing elsewhere needs it. own: as in git_check."""
+    and that nothing elsewhere needs it. own: as in git_check; asked with their files already."""
     common = os.path.realpath(repo)
-    if cache and common in own:
+    if common in own:
         return None
     if (_git(repo, "rev-parse", "--is-bare-repository") or "").strip() == "false":
         return f"it holds the git folder of a project elsewhere, {name}"  # also of one just begun

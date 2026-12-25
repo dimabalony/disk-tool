@@ -195,12 +195,13 @@ class OuterFolderTest(HomeTestCase):
         repo = self.clone(APP + "/clone", ignore="node_modules/\n.venv/\n__pycache__/\n")
         packages = ".venv/lib/python3.12/site-packages/"
         self.text(repo + "/.venv/pyvenv.cfg", "")
-        for rel in (packages + "certifi/cacert.pem", "node_modules/dep/test/ca.pem"):
+        for rel in (packages + "certifi/cacert.pem", "node_modules/dep/roots.pem"):
             self.text(f"{repo}/{rel}", "x")
         self.goes(APP)
         for rel in (".venv/my.pem", "__pycache__/my.pem", "__pycache__/site-packages/my.pem",
                     packages + "certifi/my.key", packages + "id_rsa.pem",
-                    "node_modules/dep/.env"):
+                    packages + "local/client.pem", ".venv/share/cacert.pem",
+                    "node_modules/dep/test/ca.pem", "node_modules/dep/.env"):
             self.text(f"{repo}/{rel}", "x")
             with self.subTest(rel):
                 self.stays(APP, f"/clone: it holds {rel}, which git ignores")
@@ -648,11 +649,15 @@ class OuterFolderTest(HomeTestCase):
             self.stays(outer, "it holds the git folder of a project elsewhere, "
                               f"~/{outer}/work.git")
 
-    def test_a_git_folder_and_its_files_in_one_cache(self):
+    def test_a_git_folder_and_its_files_in_one_outer_folder(self):
         source = self.clone("elsewhere/clone")
-        git(self.home, "clone", "-q", "--separate-git-dir", self.mkdir(CACHE) + "/work.git",
-            said(source, "remote", "get-url", "origin"), f"{self.home}/{CACHE}/project")
-        self.goes(CACHE)
+        for outer in (APP, CACHE):
+            git(self.home, "clone", "-q", "--separate-git-dir", self.mkdir(outer) + "/work.git",
+                said(source, "remote", "get-url", "origin"), f"{self.home}/{outer}/project")
+        self.goes(APP, CACHE)
+        for outer in (APP, CACHE):
+            self.commit(f"{self.home}/{outer}/project")
+            self.stays(outer, f"git project ~/{outer}/project has commits that are not pushed")
 
     def test_a_git_folder_elsewhere(self):
         source = self.clone("elsewhere/clone")

@@ -733,7 +733,7 @@ class ChatScratchTest(HomeTestCase):
         for name in ("com.example.tests", "App.tests"):
             self.assertIn("has commits that are not pushed", left[name])
         for name in ("com.example.detached", "App.detached"):
-            self.assertIn("has commits on no branch", left[name])
+            self.assertIn("on no branch", left[name])
 
 
 if __name__ == "__main__":

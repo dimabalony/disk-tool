@@ -326,6 +326,32 @@ class WorktreeTest(HomeTestCase):
         self.assertIn("build/.env", left["Developer/envin"])
         self.assertIn("another git project", left["Developer/nested"])
 
+    def test_a_commit_that_only_the_worktree_remembers(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        self.worktree("looked")
+        done = self.worktree("done")
+        self.assertEqual(self.plan()[0], ["Developer/done", "Developer/looked"])
+        git(done, "commit", "-q", "--allow-empty", "-m", "left")
+        git(done, "reset", "-q", "--hard", "HEAD~1")
+        remove, left = self.plan()
+        self.assertEqual(remove, ["Developer/looked"])
+        self.assertIn("it made commit ", left["Developer/done"])
+        self.assertIn("`git reflog worktrees/done/HEAD` shows it", left["Developer/done"])
+
+    def test_files_in_the_folder_of_a_submodule_without_a_checkout(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        done = self.worktree("done")
+        head = subprocess.run(["git", "-C", done, "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+        git(done, "update-index", "--add", "--cacheinfo", f"160000,{head},lib")
+        git(done, "commit", "-q", "-m", "a submodule")
+        git(done, "push", "-q")
+        self.assertEqual(self.plan()[0], ["Developer/done"])
+        self.write("Developer/done/lib/notes", 10)
+        remove, left = self.plan()
+        self.assertEqual(remove, [])
+        self.assertIn("it holds files in lib, the folder of a submodule", left["Developer/done"])
+
     def test_a_locked_worktree_stays(self):
         self.run_tool("policy", "set", "git-worktree", "clean")
         done = self.worktree("done")
@@ -420,13 +446,13 @@ class WorktreeTest(HomeTestCase):
 
     def test_key_names_match_whatever_their_case(self):
         self.run_tool("policy", "set", "git-worktree", "clean")
-        for name, key in (("upper", "SERVER.PEM"), ("env", ".ENV"), ("ok", "Index.js")):
+        for name, key in (("upper", "SERVER.KEY"), ("env", ".ENV"), ("ok", "Index.js")):
             self.worktree(name)
             self.commit_file(name, "package.json")
             self.write(f"Developer/{name}/node_modules/dep/{key}", 10)
         remove, left = self.plan()
         self.assertEqual(remove, ["Developer/ok"])
-        self.assertIn("SERVER.PEM", left["Developer/upper"])
+        self.assertIn("SERVER.KEY", left["Developer/upper"])
         self.assertIn(".ENV", left["Developer/env"])
 
     def test_a_local_branch_upstream_is_not_a_push(self):

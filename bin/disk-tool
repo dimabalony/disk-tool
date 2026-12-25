@@ -555,7 +555,7 @@ def _not_ours(path, used, own):
 def _noting_git_reads(home):
     """Around what our git asks of repositories. Gives a function to call for each one before git
     looks into it: its git folder (wherever that is), what that borrows, and the files it tracks. It
-    returns what `git ls-files -v -z` says about those, or None when git cannot say."""
+    returns what `git ls-files -v -s -z` says about those, or None when git cannot say."""
     before, noted, one_by_one = {}, set(), threading.Lock()
 
     def read_times(paths):
@@ -579,8 +579,9 @@ def _noting_git_reads(home):
                     for line in (_git(git_dir, "count-objects", "-v") or "").split("\n"):
                         if line.startswith("alternate: "):
                             known(files(os.path.realpath(line[len("alternate: "):])))
-        listed = _git(repo, "ls-files", "-v", "-z") if repo else ""
-        known(os.path.join(repo, entry[2:]) for entry in (listed or "").split("\0") if entry)
+        listed = _git(repo, "ls-files", "-v", "-s", "-z") if repo else ""
+        known(os.path.join(repo, entry.partition("\t")[2])
+              for entry in (listed or "").split("\0") if entry)
         return listed
 
     own = _own_reads(home)
@@ -5081,12 +5082,14 @@ def _repo_config_runs_programs(repo):
     proc = _git_proc(repo, "config", "--show-scope", "--get-regexp", _RUNS_PROGRAMS)
     if proc is None or proc.returncode not in (0, 1):  # 1: no such setting
         return True
+    # core.fsmonitor may also say that there is none; SwiftPM writes that into its checkouts
     return any(line.split(None, 1)[0] not in ("global", "system", "command")
+               and not re.fullmatch(r"\S+\s+core\.fsmonitor (false|no|off|0|)", line, re.IGNORECASE)
                for line in proc.stdout.splitlines() if line.strip())
 
 
-# Ignored files `git worktree remove` may take with it: folders that rebuild (build
-# output only where its marker is, as the scan finds it) and Finder's .DS_Store.
+# Ignored files `git worktree remove` may take with it: folders that rebuild (build output only
+# where its marker is, as the scan finds it, and what is marked as a cache) and Finder's .DS_Store.
 WORKTREE_IGNORED_DIRS = set(_PROJECT_BY_NAME) | {"__pycache__"}
 WORKTREE_IGNORED_FILES = {".DS_Store"}
 # Names inside those folders that a person may still need: if one is there, it stays.
@@ -5110,8 +5113,41 @@ def _staged(repo):
 
 def _hidden_from_status(out):
     """Whether the index marks files assume-unchanged or skip-worktree: `git status`
-    does not look at those, so an edit to one would not show. out: `git ls-files -v -z`."""
+    does not look at those, so an edit to one would not show. out: `git ls-files -v -s -z`."""
     return any(e[:1].islower() or e[:1] == "S" for e in out.split("\0") if e)
+
+
+def _may_be_needed(path, rel):
+    """Whether the name of a file (`rel` in the checkout `path`) is one of WORKTREE_KEEP_NAMES. Not a
+    *.pem in installed packages: those ship lists of public certificates."""
+    *folders, name = rel.split("/")
+    fits = [p for p in WORKTREE_KEEP_NAMES if fnmatch.fnmatchcase(name.lower(), p.lower())]
+    if fits != ["*.pem"]:
+        return bool(fits)
+    return "node_modules" not in folders and not (
+        "site-packages" in folders and any(
+            os.path.lexists(os.path.join(path, *folders[:n], "pyvenv.cfg"))
+            for n in range(1, folders.index("site-packages") + 1)))
+
+
+def _submodule_problem(path, listed, checked=()):
+    """Why the folder of a submodule in the checkout `path` would be lost with it, or None: no git
+    command shows files there when it is not checked out. listed: `git ls-files -v -s -z`."""
+    for entry in listed.split("\0"):
+        about, _, rel = entry.partition("\t")
+        full = os.path.join(path, rel)
+        if about.split(" ")[1:2] != ["160000"] or full in checked:
+            continue
+        try:
+            files = (set(os.listdir(full)) - WORKTREE_IGNORED_FILES
+                     if stat.S_ISDIR(os.lstat(full).st_mode) else True)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return f"could not check {rel}, the folder of a submodule"
+        if files:
+            return f"it holds files in {rel}, the folder of a submodule that is not checked out"
+    return None
 
 
 def _ignored_problem(path, entries, checked=()):
@@ -5130,6 +5166,9 @@ def _ignored_problem(path, entries, checked=()):
         except OSError:
             return f"could not check {rel}, which git ignores"
         if name in WORKTREE_IGNORED_FILES and stat.S_ISREG(st.st_mode):
+            continue
+        if stat.S_ISDIR(st.st_mode) and _is_cache_tag(os.path.join(full, CACHE_TAG)):
+            dirs.append(rel.rstrip("/") + "/")
             continue
         if name in WORKTREE_IGNORED_DIRS and stat.S_ISDIR(st.st_mode):
             if name in _PROJECT_BY_NAME:
@@ -5161,8 +5200,7 @@ def _ignored_problem(path, entries, checked=()):
             continue
         if not any(f.startswith(d) for d in dirs):
             return f"it holds files git ignores that would be lost, such as {f}"
-        if any(fnmatch.fnmatchcase(os.path.basename(f).lower(), p.lower())
-               for p in WORKTREE_KEEP_NAMES):
+        if _may_be_needed(path, f):
             return (f"it holds {f}, which git ignores and a person may still need; remove "
                     "it yourself if it is not needed")
     return None
@@ -5179,8 +5217,8 @@ def _private_problem(home, path, private, what):
 def worktree_check(home, path, private=()):
     """(why this worktree must stay, None) or (None, {"upstream", "commit", "head",
     "git_dir"}). It may go when it is a linked worktree, not locked, nothing in it is
-    uncommitted, staged or untracked, the files git ignores are only build output, and
-    its branch has an upstream that holds every commit. Reads only: `git status` runs
+    uncommitted, staged or untracked, the files git ignores are only build output, its branch
+    has an upstream that holds every commit, and no other one was made in it and left there. Reads only: `git status` runs
     with GIT_OPTIONAL_LOCKS=0. Called when planning and again right before removal.
     private: private folders ("a/b" under home); neither the checkout nor its folder in
     the repository may be in, be or hold one."""
@@ -5232,13 +5270,13 @@ def worktree_check(home, path, private=()):
         ignored.append(entry[3:])
     if staged:
         return "it has staged changes", None
-    listed = _git(path, "ls-files", "-v", "-z")
+    listed = _git(path, "ls-files", "-v", "-s", "-z")
     if listed is None:
         return "git could not check it for changes", None
     if _hidden_from_status(listed):
         return ("git is told to skip some of its files when it looks for changes "
                 "(assume-unchanged or skip-worktree), so edits to them would not show"), None
-    problem = _ignored_problem(path, ignored)
+    problem = _submodule_problem(path, listed) or _ignored_problem(path, ignored)
     if problem:
         return problem, None
     upstream = _git(path, "rev-parse", "--symbolic-full-name", "@{upstream}")
@@ -5256,6 +5294,9 @@ def worktree_check(home, path, private=()):
         return "git could not compare it with its upstream", None
     if int(ahead) > 0:
         return f"it has {int(ahead)} commits not pushed to {upstream}", None
+    problem = _left_behind(path, "it", f"worktrees/{os.path.basename(git_dir)}/HEAD")
+    if problem:
+        return problem, None
     commit, head = last_commit(path), _git(path, "rev-parse", "--verify", "-q", "HEAD")
     if commit is None or not head:
         return "could not read its last commit", None
@@ -5324,7 +5365,7 @@ def _is_repository(folder):
 
 
 def _unsaved(repo, name, listed, checked):
-    """Why the files of a repository could be lost, or None. listed: `git ls-files -v -z`.
+    """Why the files of a repository could be lost, or None. listed: `git ls-files -v -s -z`.
     checked: as for _ignored_problem."""
     # Submodules are not entered here: each is a .git of its own in the walk, and
     # gets this same check, config gate first.
@@ -5339,17 +5380,29 @@ def _unsaved(repo, name, listed, checked):
     if _hidden_from_status(listed):
         return (f"git project {name} skips some of its files when it looks for changes "
                 "(assume-unchanged or skip-worktree)")
-    problem = _ignored_problem(repo, [entry[3:] for entry in entries], checked)
+    problem = _submodule_problem(repo, listed, checked) or _ignored_problem(
+        repo, [entry[3:] for entry in entries], checked)
     return problem and f"git project {name}: {problem}"
 
 
-def _unpushed(repo, name):
-    """Why commits on the branches of a repository, or its stash, could be lost, or None."""
+def _only_fetched(repo, common):
+    """Whether HEAD was only put on the commits that are on a branch and on no remote one, as uv
+    does with a commit it fetched by its id. What was made here is no such one, nor what the reflog
+    does not show. common: its git folder; with worktrees, others had a HEAD in it too."""
+    moves = None if os.path.lexists(os.path.join(common, "worktrees")) else _moves(repo, "HEAD")
+    return bool(moves and moves[1]) and _one_of(repo, moves[0], moves[2], "--remotes") == "" and _git(
+        repo, "log", "--branches", "--not", "--remotes", *dict.fromkeys(moves[1]), "-n", "1",
+        "--") == ""
+
+
+def _unpushed(repo, name, cache_dir=None):
+    """Why commits on the branches of a repository, or its stash, could be lost, or None. cache_dir:
+    in a cache its git folder, as a program may have fetched them (see _only_fetched)."""
     unpushed = _git(repo, "log", "--branches", "--not", "--remotes", "--oneline", "-n", "1")
     stashes = _git(repo, "for-each-ref", "refs/stash")  # `git stash list` needs the files
     if unpushed is None or stashes is None:
         return f"git project {name} could not be checked"
-    if unpushed.strip():
+    if unpushed.strip() and not (cache_dir and _only_fetched(repo, cache_dir)):
         return f"git project {name} has commits that are not pushed"
     if stashes.strip():
         return f"git project {name} has stashed changes"
@@ -5359,7 +5412,8 @@ def _unpushed(repo, name):
 def _on_no_branch(repo, name, common, inside, cache):
     """Why a worktree elsewhere, or a commit that is on no branch, needs the repository, or None.
     common: its git folder. inside: the folder that goes, with a / at the end. cache: that is a
-    cache, where a program checks out the tags it downloaded; elsewhere a tag shows no push."""
+    cache, where programs fetch a tag or a commit by its id: only one made there counts, which
+    _left_behind knows."""
     # its history is in this folder: moved, it is lost for the worktrees elsewhere, and so
     # is a commit that only a worktree still names, there or not
     if common.startswith(inside):
@@ -5389,42 +5443,64 @@ def _on_no_branch(repo, name, common, inside, cache):
     else:  # the other worktrees of a repository elsewhere lose nothing
         heads = {"HEAD"}
     loose = _git(repo, "log", "-n", "1", "--format=%h", *sorted(heads), "--not", "--branches",
-                 "--remotes", *(["--tags"] if cache else []), "--") if heads else ""
+                 "--remotes", "--") if heads and not cache else ""
     if loose is None:
         return f"git project {name} could not be checked"
     if loose.strip():
         return (f"git project {name} has commits on no branch (detached HEAD), not pushed, "
                 f"such as {loose.strip()}")
-    return _left_behind(repo, name)
+    return None
 
 
-def _left_behind(repo, name):
-    """Why a commit made here that only the reflog of HEAD still names keeps the repository, or
-    None: HEAD left it, or its branch is gone. Not one that was only looked at, as that came from
-    somewhere, nor one that an amend or a rebase replaced: both happen all the time."""
-    log = _git(repo, "log", "-g", "--format=%H %gs", "HEAD", "--")
-    if log is None:
-        empty = _git_proc(repo, "reflog", "exists", "HEAD")
-        return (None if empty is not None and empty.returncode == 1  # no commit yet
-                else f"git project {name} could not be checked")
-    made, replaced, before = [], {}, None
-    for line in reversed(list(filter(None, log.split("\n")))):  # the oldest first
+def _moves(repo, log):
+    """What the reflog of a HEAD tells: (commits made there, commits it was only put on, which came
+    from somewhere, commits that an amend or a rebase replaced). None: git cannot say."""
+    said = _git(repo, "log", "-g", "--format=%H %gs", log, "--")
+    if said is None:
+        empty = _git_proc(repo, "reflog", "exists", log)  # 1: no commit yet
+        return ([], [], []) if empty is not None and empty.returncode == 1 else None
+    made, looked_at, replaced, before = [], [], {}, None
+    for line in reversed(list(filter(None, said.split("\n")))):  # the oldest first
         commit, _, what = line.partition(" ")
         if before and what.startswith(("commit (amend)", "rebase", "pull")):
-            replaced["^" + before] = None
-        replaced.pop("^" + commit, None)  # HEAD is on it again, as after `git rebase --abort`
-        if not what.startswith(("checkout:", "clone:", "reset:")) and not what.endswith(
-                ": Fast-forward"):
+            replaced[before] = None
+        replaced.pop(commit, None)  # HEAD is on it again, as after `git rebase --abort`
+        if (what.startswith(("checkout:", "clone:", "reset:"))
+                or what.startswith(("merge ", "pull")) and what.endswith(": Fast-forward")
+                # `git worktree add` gives no reason
+                or not (before or what) and log.startswith("worktrees/")):
+            looked_at.append(commit)
+        else:
             made.append(commit)
         before = commit
-    if not made:
-        return None
-    left = _git_proc(repo, "rev-list", "-n", "1", "--abbrev-commit", "--stdin", "--not",
-                     "--branches", "--remotes", asked="\n".join([*made, *replaced]) + "\n")
-    if left is None or left.returncode:
-        return f"git project {name} could not be checked"
-    return (f"git project {name} made commit {left.stdout.strip()}, which is on no branch now and "
-            "not pushed (`git reflog` shows it)") if left.stdout.strip() else None
+    return made, looked_at, list(replaced)
+
+
+def _one_of(repo, commits, without, *refs):
+    """One of `commits` (or before them) that is in none of `without` and `refs`, "" when there is
+    none, or None when git cannot say."""
+    if not commits:
+        return ""
+    left = _git_proc(repo, "rev-list", "-n", "1", "--abbrev-commit", "--stdin", "--not", *refs,
+                     asked="\n".join([*commits, *("^" + c for c in without)]) + "\n")
+    return None if left is None or left.returncode else left.stdout.strip()
+
+
+def _left_behind(repo, who, log):
+    """Why a commit made here that only the reflog of a HEAD still names keeps the repository, or
+    None: HEAD left it, or its branch is gone. log: "HEAD", or "worktrees/<id>/HEAD" of a worktree,
+    there or not. Not one that was only looked at, nor one that an amend or a rebase replaced: both
+    happen all the time."""
+    moves = _moves(repo, log)
+    left = moves and _one_of(repo, moves[0], moves[2], "--branches", "--remotes")
+    if left is None:
+        # git shows no reflog of a worktree on a branch without a commit: is anything in one lost?
+        return (None if log != "HEAD" and _git(repo, "rev-list", "-n", "1", "--reflog", "--not",
+                                               "--branches", "--remotes") == ""
+                else f"{who} could not be checked")
+    shows = "git reflog" if log == "HEAD" else f"git reflog {log}"
+    return left and (f"{who} made commit {left}, which is on no branch now and not pushed "
+                     f"(`{shows}` shows it)") or None
 
 
 def _bare_problem(repo, name, inside, cache, seen):
@@ -5444,7 +5520,12 @@ def _bare_problem(repo, name, inside, cache, seen):
     if not cache or not (_git(repo, "remote") or "").strip() and _git(
             repo, "rev-list", "--all", "-n", "1", "--not", "--remotes") != "":
         return f"it holds a bare git repository, {name}"
-    return _on_no_branch(repo, name, common, inside, cache)
+    follows = _git(repo, "for-each-ref", "--count=1", "refs/remotes")
+    if follows is None:
+        return f"bare git repository {name} could not be checked"
+    # with only branches nothing tells a download from an own one
+    return (follows.strip() and _unpushed(repo, name)
+            or _on_no_branch(repo, name, common, inside, cache))
 
 
 GIT_AT_ONCE = 4  # repositories git is asked about at the same time
@@ -5462,50 +5543,82 @@ def git_check(home, path, git_dirs, bare=(), modules=(), item=None):
                 part.startswith("pytest-of-")
                 for part in os.path.relpath(repo, path).split(os.sep)[:-1])]
             for repos in (git_dirs, bare, modules))
-    inside, checked = os.path.realpath(path) + os.sep, set(filter(_is_repository, git_dirs))
-    seen = set()  # the git folders of the repositories that have their files in here
+    real_home, inside = os.path.realpath(home), os.path.realpath(path) + os.sep
+    checked = set(filter(_is_repository, git_dirs))
+    seen = set()  # the git folders of the repositories asked about
 
     def in_repository(repo):
         name, known = disp(os.path.relpath(repo, home)), _is_repository(repo)
-        if known is False:
-            return None
-        where = known and _git(repo, "rev-parse", "--git-common-dir", "--show-toplevel")
+        if known is False and repo not in checked:
+            return None  # one that was a repository just now is no "nothing here"
+        where = known and _git(repo, "rev-parse", "--absolute-git-dir", "--git-common-dir",
+                               "--show-toplevel")
         if not where:
             return f"git project {name} could not be checked"
         if _repo_config_runs_programs(repo):
             return f"git project {name} sets programs for git to run in its own config"
-        common, _, top = where[:-1].partition("\n")
+        git_dir, common, top = [*where[:-1].split("\n", 2), "", ""][:3]
         if not _same_place(top, repo):
             return f"git project {name} keeps its files in another folder"
         common = os.path.realpath(os.path.join(repo, common))
         seen.add(common)
-        return (_unsaved(repo, name, note(common, repo), checked) or _unpushed(repo, name)
-                or _on_no_branch(repo, name, common, inside, cache))
+        reason = (_unsaved(repo, name, note(common, repo), checked)
+                  or _unpushed(repo, name, common if cache else None)
+                  or _on_no_branch(repo, name, common, inside, cache))
+        linked = os.path.realpath(git_dir) != common
+        if reason or linked and common.startswith(inside):  # in_worktree asks about it
+            return reason
+        return _left_behind(repo, f"git project {name}", "HEAD" if not linked else
+                            f"worktrees/{os.path.basename(git_dir)}/HEAD")
 
     def in_module(repo):  # of a submodule without files now (`git submodule deinit`)
         common, name = os.path.realpath(repo), disp(os.path.relpath(repo, home))
         if common in seen:
             return None
+        seen.add(common)
         note(common)
-        return _unpushed(repo, name) or _on_no_branch(repo, name, common, inside, cache)
+        return (_unpushed(repo, name) or _on_no_branch(repo, name, common, inside, cache)
+                or _left_behind(repo, f"git project {name}", "HEAD"))
 
     def in_bare(repo):
         if not os.path.lexists(os.path.join(repo, "HEAD")):
             return None
         note(os.path.realpath(repo))
-        return _bare_problem(repo, disp(os.path.relpath(repo, home)), inside, cache, seen)
+        reason = _bare_problem(repo, disp(os.path.relpath(repo, home)), inside, cache, seen)
+        seen.add(os.path.realpath(repo))
+        return reason
+
+    def in_worktree(folder):  # there or not: its reflog is in the repository, and goes with that
+        common = os.path.dirname(os.path.dirname(folder))
+        repo = os.path.dirname(common) if common.lower().endswith(os.sep + ".git") else common
+        return _left_behind(common, f"git project {disp(os.path.relpath(repo, real_home))}",
+                            f"worktrees/{os.path.basename(folder)}/HEAD")
+
+    def worktrees():
+        for common in sorted(seen):
+            if common.startswith(inside):
+                with contextlib.suppress(FileNotFoundError):
+                    folder = os.path.join(common, "worktrees")
+                    yield from (os.path.join(folder, name) for name in sorted(os.listdir(folder)))
 
     with _noting_git_reads(home) as note, \
             concurrent.futures.ThreadPoolExecutor(GIT_AT_ONCE) as pool:
-        for ask, repos in ((in_repository, git_dirs), (in_module, modules), (in_bare, bare)):
-            answers = [pool.submit(ask, repo) for repo in repos]
+        def first(ask, folders):
+            answers = [pool.submit(ask, folder) for folder in folders]
             try:
-                reason = next(filter(None, (answer.result() for answer in answers)), None)
+                return next(filter(None, (answer.result() for answer in answers)), None)
             finally:
                 for answer in answers:
                     answer.cancel()
-            if reason:
-                return reason
+
+        reason = (first(in_repository, git_dirs) or first(in_module, modules)
+                  or first(in_bare, bare))
+        try:
+            reason = reason or first(in_worktree, worktrees())
+        except OSError:
+            reason = "could not look at the worktrees of a git project in it"
+        if reason:
+            return reason
     parent = os.path.dirname(path)
     while True:
         if (os.path.lexists(os.path.join(parent, ".git"))
@@ -8996,17 +9109,18 @@ What it does
            names it (`{name} policy set git-worktree clean`, 60 days unless you say),
            and only when it is not locked, everything in it is committed and pushed to a
            remote-tracking branch (as far as this Mac knows: git does not ask the server),
-           and it holds no ignored files beyond build output (no .env or key file, inside
-           build output either); `git worktree remove` removes it.
+           and it holds no ignored files beyond build output and marked caches (no .env or
+           key file, inside those either); `git worktree remove` removes it.
            Git work inside a folder keeps the whole folder, whichever rule would clean it
            (a cache, a part of one, an app's data, a chat folder, one you name): changes,
            a stash, commits that are not pushed, are on no branch or are only in the
            reflog (not what an amend or a rebase replaced), and files git ignores that do
-           not come back by themselves, such as a .env. Build output does not count, but a
-           .env or key file in it does. A worktree elsewhere that needs a repository in the
+           not come back by themselves, such as a .env. Build output and folders marked as a
+           cache do not count, but a .env or key file in them does. A worktree elsewhere that needs a repository in the
            folder keeps it too, and so do a bare repository with a commit and anything
-           git cannot read. In a cache, a bare repository with a remote and a checkout of a
-           tag count as downloads. The reason names the project and the file or commit.
+           git cannot read. In a cache, a bare repository with a remote counts as a download,
+           and so does a commit that was not made there, when it is on no branch or the
+           reflog shows that. The reason names the project and the file or commit.
            `clean --path <item>` is your own pick: no wait for the days and no clean
            rule needed (a worktree too); a keep rule and the git checks still hold.
            Docker volumes: test containers can leave one unnamed volume per run inside

@@ -96,11 +96,11 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
    - A git worktree made with `git worktree add` is *ask* until you name it
      (`policy set git-worktree clean`, 60 days unless you give `--older-than-days`).
      Then it is offered only when it is not locked, nothing in it is uncommitted, staged
-     or untracked, it holds no ignored files beyond build output (a `.env` or a key file
-     keeps it, inside build output too), no file is marked assume-unchanged or
+     or untracked, it holds no ignored files beyond build output and marked caches (a `.env` or a key
+     file keeps it, inside those too), no file is marked assume-unchanged or
      skip-worktree, its branch has a remote-tracking upstream with every commit (as far
-     as this Mac knows: git does not ask the server), and no commit or file changed for
-     N days. Its repository must be inside your home
+     as this Mac knows: git does not ask the server), no other commit was made in it and left
+     there, and no commit or file changed for N days. Its repository must be inside your home
      folder. `--apply` checks all of this again right before it runs `git worktree
      remove`, which removes it instead of moving it to the Trash; the branch stays.
    - **Git work inside a folder keeps the whole folder**, whichever rule would clean it: a cache, a
@@ -109,18 +109,21 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      The folder stays when a git project in it has
      - changes that are not committed, or a stash;
      - commits that are not pushed (all of them, when there is no remote), are on no branch
-       (detached HEAD), also in a worktree that is gone but that git still lists, or were made there
-       and are now only in `git reflog`. An older version that an amend or a rebase replaced does not
+       (detached HEAD), or were made there and are now only in `git reflog`; also in a worktree that is
+       gone but that git still lists. An older version that an amend or a rebase replaced does not
        count, and neither does a commit that only a tag names, unless it was made there;
      - files git ignores that do not come back by themselves, such as a `.env`. As for a worktree,
-       build output next to its project's file (`node_modules`, `build` ...), `__pycache__` and
-       `.DS_Store` do not count, but a `.env` or a key file inside them does. A git project in an
-       ignored folder is asked these questions itself;
+       build output next to its project's file (`node_modules`, `build` ...), `__pycache__`, a folder
+       marked with a `CACHEDIR.TAG` (`.pytest_cache`) and `.DS_Store` do not count, but a `.env` or a
+       key file inside them does (not a `*.pem` that an installed package ships). A git project in
+       an ignored folder is asked these questions itself;
      - a worktree outside the folder that needs it, or its own files outside the folder;
-     - a submodule with any of this, also one that is switched off (`git submodule deinit`).
+     - a submodule with any of this, also one that is switched off (`git submodule deinit`), or
+       with files in its folder while it is not checked out.
 
      A bare repository (one without files) with a commit keeps the folder too. Only in a cache does
-     it count as a download when it has a remote, and so does a checkout of a tag. When git cannot
+     it count as a download when it has a remote (and no branch of its own, if it follows that), and so
+     does a commit that was not made there, when it is on no branch or `git reflog` shows that. When git cannot
      read a project, for example because another account owns it, the folder stays. What the tool
      cannot see is a project elsewhere that borrows objects from one in the folder
      (`git clone --shared`).

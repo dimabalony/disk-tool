@@ -1,6 +1,8 @@
 """`disk-tool report`: the text a person pastes when something went wrong. Every word of it is
 one we chose or a number: no name from the disk, whatever is on it."""
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -8,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from helpers import HAS_GIT, HomeTestCase, git, load_tool
 from test_schedule import ScheduleCase
@@ -146,6 +149,48 @@ class FaultReportTest(NamesCase, ScheduleCase):
         self.assertIn("Schedule: not known", out)
         self.assert_only_known_words(out)
 
+    def test_a_crontab_in_another_encoding(self):
+        with open(self.file, "wb") as f:
+            f.write(b"0 1 * * * /backup/caf\xe9\n0 10 * * * /x/bin/disk-tool watch # disk-tool schedule\n")
+        out = self.report()
+        self.assertIn("Schedule: on, cron", out)
+        self.assert_only_known_words(out)
+
+    def failed_report(self, *argv):
+        """A report that could not be made: one line, and nothing else is touched."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = self.tool.main(["report", *argv])
+        self.assertEqual(rc, 1)
+        self.assertRegex(out.getvalue(), r"\Adisk-tool \d+\.\d+\.\d+: the report failed \(\w+ in line "
+                                         r"\d+ of the tool\)\. Nothing was sent\. .*\n\Z")
+        self.assertNotIn(SECRET, out.getvalue())
+        return out.getvalue()
+
+    def test_a_report_that_fails_says_so_without_a_name(self):
+        with patch.object(self.tool, "latest_scan", side_effect=KeyError(SECRET)), \
+                self.assertRaises(KeyError):
+            self.run_tool("undecided")
+        path = os.path.join(self.tool.state_dir(self.home), "last-error.json")
+        with open(path) as f:
+            before = f.read()
+        for name, error in (("_report_exits", KeyError(SECRET)),
+                            ("_report_scan", self.tool.PolicyError(SECRET)),
+                            ("_report_crash", FileNotFoundError(2, "gone", "/" + SECRET)),
+                            ("tool_commit", UnicodeDecodeError("utf-8", b"\xe9", 0, 1, SECRET))):
+            with self.subTest(name=name), patch.object(self.tool, name, side_effect=error) as asked:
+                if name == "tool_commit":  # the first call is for --version
+                    asked.side_effect = [None, error]
+                said = self.failed_report("--home", self.home)
+                self.assertIn(f"({type(error).__name__} in line ", said)
+        line = int(re.search(r"line (\d+)", said)[1])
+        with open(self.tool.__file__) as f:
+            self.assertIn("tool_commit()", f.read().splitlines()[line - 1])
+        self.failed_report("--home", os.path.join(self.home, SECRET, "nowhere"))
+        with open(path) as f:  # the crash it is there to tell about
+            self.assertEqual(f.read(), before)
+        self.assertIn("Last crash: KeyError in undecided", self.report())
+
     def test_another_home_does_not_ask_the_real_schedule(self):
         del os.environ["DISK_TOOL_CRONTAB"]
         self.tool.read_crontab = lambda: self.fail("asked the real crontab")
@@ -168,6 +213,27 @@ class FaultReportTest(NamesCase, ScheduleCase):
         with self.assertRaises(KeyboardInterrupt):
             self.run_tool("scan")
         self.assertIn("scan exit 130", self.report())
+
+    def test_the_exit_code_of_a_scheduled_run_with_a_time_limit_of_its_own(self):
+        self.assertEqual(self.run_tool("policy", "init")[0], 0)
+        os.environ["DISK_TOOL_RUN_BY"] = "cron"
+        limit = ("--time-limit", "300")
+        with patch.object(self.tool, "scan_home", wraps=self.tool.scan_home) as asked:
+            self.assertEqual(self.run_tool("scan", *limit)[0], 0)
+        self.assertEqual(asked.call_args.args[1], 300)
+        self.assertEqual(self.run_tool("watch", "--no-notify", "--min-free-gb", "9e9", *limit)[0], 3)
+        self.assertEqual(self.run_tool("clean", *limit)[0], 0)
+        self.assertEqual(self.run_tool("clean", "--apply", *limit)[0], 0)
+        self.assertEqual(self.run_tool("suggest")[0], 0)  # no step of a schedule
+        self.assertIn("Last scheduled runs: scan exit 0, watch exit 3, clean exit 0, "
+                      "clean --apply exit 0", self.report())
+        state = self.tool.state_dir(self.home)
+        self.assertEqual({n for n in os.listdir(state) if n.startswith("last-exit-")},
+                         {f"last-exit-{n}.json" for n in ("scan", "watch", "clean", "clean-apply")})
+        for name in ("scan", "watch"):
+            os.unlink(os.path.join(state, f"last-exit-{name}.json"))
+        self.assertEqual(self.run_tool("watch", "--log", *limit)[0], 0)  # reads only
+        self.assertNotIn("watch", self.report())
 
     def test_report_writes_nothing(self):
         self.report()

@@ -129,6 +129,22 @@ class ScheduleCase(HomeTestCase):
 
 
 class CronTest(ScheduleCase):
+    def test_a_line_in_another_encoding_stays_as_it_is(self):
+        line = b"0 1 * * * /backup/caf\xe9\n"
+        with open(self.file, "wb") as f:
+            f.write(line)
+        for command, count in (("on", 2), ("off", 1)):
+            rc, out = self.run_tool("schedule", command, "--yes")
+            self.assertEqual(rc, 0, out)
+            with open(self.file, "rb") as f:
+                lines = f.read().splitlines(keepends=True)
+            self.assertEqual((lines[0], len(lines)), (line, count))
+
+    def test_a_fingerprint_of_a_line_in_another_encoding(self):
+        with open(self.file, "wb") as f:
+            f.write(b"0 1 * * * /caf\xe9/bin/disk-tool watch\n")
+        self.assertRegex(self.tool.schedule_config(self.home, "cron"), r"\A[0-9a-f]{64}\Z")
+
     def test_show_reads_only(self):
         rc, out = self.run_tool("schedule", "show")
         self.assertEqual(rc, 0, out)

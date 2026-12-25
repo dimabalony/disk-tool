@@ -8188,9 +8188,11 @@ _HAND_LINE = re.compile(r"^\s*(\S+\s+){5}(\S*/)?bin/" + re.escape(NAME)
 
 
 def _run_program(argv, timeout=60, **more):
+    """What it prints may be in any encoding (a crontab is): bytes that are no UTF-8 come back as
+    surrogates and go out as the same bytes, so a line that is not ours is written as it was."""
     try:
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                              **(more or {"stdin": subprocess.DEVNULL}))
+                              errors="surrogateescape", **(more or {"stdin": subprocess.DEVNULL}))
     except (OSError, subprocess.SubprocessError) as exc:
         raise PolicyError(f"could not run {os.path.basename(argv[0])}: {exc}")
 
@@ -9005,7 +9007,7 @@ def schedule_config(home, by):
     launcher. None when it runs nothing. A scan's numbers count only for the schedule they
     came from."""
     if by == "cron":
-        parts = [line.encode() for line in read_crontab() if _is_ours(line)]
+        parts = [os.fsencode(line) for line in read_crontab() if _is_ours(line)]
     else:
         parts = [data for data in (_read_bytes(agent_path(home, job)) for job in JOB_STEPS)
                  if data is not None]
@@ -9495,21 +9497,26 @@ def last_exit_path(home, step):
     return os.path.join(state_dir(home), f"last-exit-{step.replace(' --', '-')}.json")
 
 
-def note_crash(home, command, exc):
-    """Keep what `report` shows of a crash: which error and which lines of this file, never
-    its text or any value. Never raises: the crash itself is what the person must see."""
+def _own_lines(exc):
+    """[line, function] of this file for each step on the way to an error."""
     lines, step = [], exc.__traceback__
     while step:
         code = step.tb_frame.f_code
         if code.co_filename == main.__code__.co_filename:
             lines.append([step.tb_lineno, code.co_name])
         step = step.tb_next
+    return lines
+
+
+def note_crash(home, command, exc):
+    """Keep what `report` shows of a crash: which error and which lines of this file, never
+    its text or any value. Never raises: the crash itself is what the person must see."""
     with contextlib.suppress(Exception):
         _write_json(last_error_path(home), {
             "at_epoch": time.time(), "version": VERSION, "commit": tool_commit(),
             "command": command, "type": type(exc).__name__,
             "errno": errno.errorcode.get(exc.errno) if isinstance(exc, OSError) else None,
-            "lines": lines})
+            "lines": _own_lines(exc)})
 
 
 def note_exit(home, step, by, code):
@@ -9623,6 +9630,18 @@ def cmd_report(args, home):
     print(f"\nNothing was sent. To tell us, paste the text above into {FAULT_PAGE}",
           file=sys.stderr)
     return 0
+
+
+def _safe_report(args):
+    """`report`, or one line about why there is none: a traceback or the text of an error may
+    name something. It is not kept as a crash, or the one to tell about would be gone."""
+    try:
+        return cmd_report(args, resolve_home(args.home))
+    except (Exception, SystemExit) as exc:
+        print(f"{NAME} {VERSION}: the report failed ({type(exc).__name__} in line "
+              f"{_own_lines(exc)[-1][0]} of the tool). Nothing was sent. To tell us, paste this "
+              f"line into {FAULT_PAGE}", file=sys.stderr)
+        return 1
 
 
 # ----------------------------------------------------------------------------- main
@@ -9779,11 +9798,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.argv = list(argv) if argv is not None else None
     by = "terminal"
-    if getattr(args, "time_limit", 0) is None:
+    if hasattr(args, "time_limit"):  # what a schedule may run
         by = run_by()
-        args.time_limit = DEFAULT_TIME_LIMIT if by == "terminal" else SCHEDULED_TIME_LIMIT
+        if args.time_limit is None:
+            args.time_limit = DEFAULT_TIME_LIMIT if by == "terminal" else SCHEDULED_TIME_LIMIT
     _damaged.clear()
     _leave_read_times()
+    if args.cmd == "report":
+        return _safe_report(args)
     home = resolve_home(args.home)
     code = 1
     try:
@@ -9799,8 +9821,8 @@ def main(argv=None):
         note_crash(home, args.cmd, exc)
         raise
     finally:
-        if by != "terminal" and getattr(args, "log", None) is None:
-            step = "clean --apply" if args.cmd == "clean" and args.apply else args.cmd
+        step = "clean --apply" if args.cmd == "clean" and args.apply else args.cmd
+        if by != "terminal" and step in SCHEDULED_STEPS and getattr(args, "log", None) is None:
             note_exit(home, step, by, code)
 
 

@@ -76,3 +76,6 @@ What can be in it is a fixed list, and everything else stays out:
 - whether a schedule is on and which way (cron or launchd), and the exit code of its last runs;
 - the last crash: the kind of error, the command, how many days ago, and the lines of this
   tool's own file it went through. Never the text of the error: that can name a folder.
+
+If the report itself fails, it prints one line instead: the version, the kind of error and the line
+of the tool.

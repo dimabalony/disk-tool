@@ -354,6 +354,37 @@ class LastLookTest(HomeTestCase):
         self.assertEqual(self.there("work/app/store", build), [build], out)
         self.assertIn("its project ~/work/app was in use 0 days ago", out)
 
+    def on_day_40(self, function, times=2):
+        """`function` of the tool, which changes the project folder today the first `times`."""
+        real, calls = getattr(self.tool, function), []
+
+        def called(*args, **kwargs):
+            answer = real(*args, **kwargs)
+            calls.append(args)
+            if len(calls) <= times:
+                os.unlink(self.write("work/app/lock", 10))  # there and gone: the same names
+                os.utime(os.path.join(self.home, "work/app"), (time.time() + 40 * 86400,) * 2)
+            return answer
+        return patch.object(self.tool, function, called)
+
+    def test_a_file_that_came_and_went_during_the_last_look_is_a_use(self):
+        both = [self.project("app", "build.gradle", "build"), self.project("app")]
+        shutil.rmtree(os.path.join(self.home, "Library/Caches/first"))
+        with self.on_day_40("check_again", times=1), self.on_day_40("remove_item"):
+            out = self.applied()
+        self.assertEqual(len(self.there(*both)), 1, out)
+        self.assertIn("its project ~/work/app was in use 0 days ago", out)
+
+    def test_after_a_deletion_the_other_output_stays(self):
+        """It may take minutes, and nobody knows what else happened in the folder meanwhile."""
+        both = [self.project("app", "build.gradle", "build"), self.project("app")]
+        shutil.rmtree(os.path.join(self.home, "Library/Caches/first"))
+        with self.on_day_40("remove_item"), patch.object(
+                self.tool, "_into_trash", side_effect=OSError):
+            out = self.applied()
+        self.assertEqual(len(self.there(*both)), 1, out)
+        self.assertIn("its project ~/work/app was in use 0 days ago", out)
+
     def test_only_the_approved_thing_goes(self):
         """Another one that takes its place after the last look stays, whatever the Trash does."""
         rel, trash = "Library/Caches/example", os.path.join(self.home, ".Trash")

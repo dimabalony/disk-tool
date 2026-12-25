@@ -7780,6 +7780,7 @@ def cmd_clean(args, home):
         before = _changed(around)
         how, reason = None, check_again(home, scan, row, only, in_use=in_use, ours=ours,
                                         time_limit=args.time_limit, stall_limit=args.stall_limit)
+        untouched = before is not None and _changed(around) == before
         if reason is None and row["id"] == WORKTREE.id:
             how, reason, part = remove_worktree(home, row["path"], row["identity"], planned, private)
         elif reason is None:
@@ -7787,9 +7788,12 @@ def cmd_clean(args, home):
                                       trash_only=row["id"] == CHAT_SCRATCH)
             if "identity" in extra:
                 extra["looked"] = looked
-        if how:
-            after = _changed(around)  # its time is ours when nothing else in it came or went
-            if (names and None not in (before, after)
+        # The folder's new time is ours when nobody touched it before and nothing else came or went.
+        # Only a move is over in a moment: a deletion or `git worktree remove` can take minutes, in
+        # which others may use the folder too.
+        if how == "moved to the Trash" and untouched:
+            after = _changed(around)
+            if (names and after is not None
                     and _names_in(around) == names - {os.path.basename(row["path"])}):
                 ours[folder] = after, _before_us(ours, folder, before)
         record(row, how, reason, extra)

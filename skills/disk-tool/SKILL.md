@@ -176,14 +176,16 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    delete for good from the Trash": show that part separately. It never covers what the
    user put in the Trash, or anything that changed since the move; "Stays in the Trash"
    names the reason. Never empty the Trash yourself.
-6. Run `disk-tool clean --apply` only after the user says yes to that list. A yes earlier in
-   the conversation, or to a different list, does not count. Then report how much is free
+6. Only after the user says yes to that list, run the command the list ends with (`disk-tool clean
+   --apply --plan <id>`; in `--json`, `plan` is the id). A yes earlier in the conversation, or to a
+   different list, does not count. If it says the id is not the newest list, it removed nothing:
+   run `disk-tool clean` again, show the list and ask again. Never leave out `--plan`. Then report how much is free
    now, how much waits in the Trash, and when the tool deletes it, or that the user must
    empty the Trash (the output says which). Space in the Trash is not free yet.
 7. "You can remove X now": for single items the policy says `ask`, suggest them by path and
    size, never `user` items. On a yes, run `disk-tool clean --path <rel>` (rel as `scan`
    shows it, repeat `--path` for several), show the dry run, and on a yes to that list run
-   the same command with `--apply`.
+   the command it ends with.
 
 ## Regular scans
 

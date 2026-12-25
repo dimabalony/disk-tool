@@ -158,6 +158,8 @@ class CronTest(ScheduleCase):
             limits.append(next(a for a in args if type(a) in (int, float)))
             raise self.tool.PolicyError("seen")
         for by, limit in (("terminal", 600), ("cron", 3600), ("launchd", 3600)):
+            with patch.dict(os.environ, {"DISK_TOOL_RUN_BY": by}):
+                self.run_tool("clean")  # a list for --apply
             with patch.object(self.tool, "scan_home", stop), \
                     patch.object(self.tool, "build_plan", stop), \
                     patch.dict(os.environ, {"DISK_TOOL_RUN_BY": by}):

@@ -6529,6 +6529,13 @@ def _plan_file(home, by="terminal"):
                         else f"clean-plan-{by}.json")
 
 
+def _plan_id(plan):
+    """Names what a dry run's list would remove: the same things have the same id, whenever the
+    list was made and whatever it leaves alone."""
+    plan = {k: v for k, v in plan.items() if k not in ("created_epoch", "notes")}
+    return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:12]
+
+
 def _rename_new(path, dest):
     """os.rename, but FileExistsError when something is at `dest`: os.rename replaces a file
     or an empty folder there."""
@@ -7701,13 +7708,24 @@ def cmd_clean(args, home):
     only = [p[2:] if p.startswith("~/") else os.path.relpath(p, home) if os.path.isabs(p)
             else p for p in (args.path or [])]
     only = [_as_on_disk(home, p.rstrip("/")) for p in only]
+    by = run_by()
+    plan_file = _plan_file(home, by)
+    if args.apply:
+        saved = _read_json(plan_file)
+        if (not saved or saved.get("home") != home
+                or not -60 <= _now() - saved.get("created_epoch", 0) <= PLAN_MAX_AGE):
+            print(f"Run `{NAME} clean` without --apply first, check its list, then apply "
+                  "within a day.")
+            return 1
+        if args.plan and args.plan != _plan_id(saved):
+            raise PolicyError(f"{args.plan} is not the newest list: another `{NAME} clean` made "
+                              f"one since. Nothing removed. Run `{NAME} clean` again and check "
+                              "its list.")
     looked = time.time()  # before the first look: files get their times from this clock
     in_use = in_use_check()
     blocks = {}
     rows, recent = build_plan(home, scan, policy, only, args.time_limit, args.stall_limit,
                               fresh=args.apply, in_use=in_use, blocks=blocks)
-    by = run_by()
-    plan_file = _plan_file(home, by)
     docker_rule = rule_for(policy, DOCKER_VOLUMES)
     test_rule = rule_for(policy, DOCKER_TESTCONTAINERS)
     trash_rule = rule_for(policy, TRASHED)
@@ -7751,13 +7769,8 @@ def cmd_clean(args, home):
         if notes:
             plan["notes"] = notes
         _write_json(plan_file, plan)
-        return _report_plan(args, policy, scan, rows, recent, docker, containers, trash, blocks)
-    saved = _read_json(plan_file)
-    if (not saved or saved.get("home") != home
-            or not -60 <= _now() - saved.get("created_epoch", 0) <= PLAN_MAX_AGE):
-        print(f"Run `{NAME} clean` without --apply first, check its list, then apply "
-              "within a day.")
-        return 1
+        return _report_plan(args, policy, scan, rows, recent, docker, containers, trash, blocks,
+                            _plan_id(plan))
     shown = set(saved.get("remove", []))
     listed = saved.get("identities")
     listed = listed if isinstance(listed, dict) else {}
@@ -8017,7 +8030,7 @@ def _why_text(r):
     return f"{text}; {r['comes_back']}"
 
 
-def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, blocks):
+def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, blocks, plan_id):
     keep = [r for r in rows if r["remove"]]
     left = [r for r in rows if not r["remove"]]
     immediate, moved = [], []
@@ -8032,7 +8045,7 @@ def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, bl
     volumes = docker["remove"] if docker else {}
     ids = containers["remove"] if containers else []
     if args.json:
-        print(json.dumps({"applied": False, "scan_from": scan["scanned_at"],
+        print(json.dumps({"applied": False, "plan": plan_id, "scan_from": scan["scanned_at"],
                           "remove": keep, "remove_bytes": total, "frees_now": now,
                           "frees_after_trash": later, "left_alone": left,
                           "used_recently": recent,
@@ -8109,8 +8122,10 @@ def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, bl
         # the selectors as given: a container's parts are not items `--path` takes, and
         # --apply removes only what this list shows anyway
         extra = "".join(" --path " + shlex.quote(p) for p in args.path or ())
+        extra += f" --apply --plan {plan_id}"
+        extra += " --home " + shlex.quote(args.home) if args.home else ""
         print()
-        print(f"To remove exactly the {count} above: {NAME} clean{extra} --apply")
+        print(f"To remove exactly the {count} above: {NAME} clean{extra}")
         if keep or due:
             print(f"Estimated space freed now: {_estimate(now, _minimum(immediate + due, blocks))}.")
         if moved:
@@ -9268,9 +9283,9 @@ What it does
            changed or used to history.jsonl; {history_days} days are kept.
   clean    Lists what your rules would remove and estimates what that frees now
            and when the Trash is emptied. Shared space returns only with the last copy.
-           Nothing is removed until you run it again with --apply, which checks each thing
-           again right before it moves it. What a running program uses stays, and so does
-           the build output of a project that one works in.
+           Nothing is removed until you run the command it prints (clean --apply), which
+           checks each thing again right before it moves it. What a running program uses
+           stays, and so does the build output of a project that one works in.
            Some caches are cleaned part by part (Xcode DerivedData, ~/.konan, JetBrains,
            Swift packages, Gradle versions): each version or project folder inside goes
            when nothing in it changed or was read for the rule's days; the rest stays. A Kotlin/Native
@@ -9414,7 +9429,8 @@ Where it keeps its files
 
 How cleaning works
   1. `{name} clean` shows the list and the space it frees.
-  2. `{name} clean --apply` removes only that list, checking each item again first and
+  2. The command it prints (`{name} clean --apply --plan <id>`) removes only that list, and
+     nothing when a newer `clean` listed something else since. It checks each item again first,
      skipping anything that changed (also a project used since, a Kotlin version a
      catalog names now, a worktree's git state); what it cannot check again stays.
      Items go to the Trash when possible: empty the Trash to get the space back, or turn
@@ -9665,6 +9681,9 @@ def main(argv=None):
     p = sub.add_parser("clean", parents=[common],
                        help="list what the policy would remove; --apply removes it")
     p.add_argument("--apply", action="store_true", help="really remove the dry-run list")
+    p.add_argument("--plan", metavar="ID",
+                   help="with --apply: do it only if the newest list is still the one shown with "
+                        "this id (the list prints it)")
     p.add_argument("--log", type=int, nargs="?", const=WATCH_LOG_SHOW, metavar="N",
                    help="show the last N cleans (default 10), without cleaning")
     p.add_argument("--path", action="append", metavar="PATH",

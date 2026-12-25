@@ -57,7 +57,7 @@ The whole list, and folders whose contents must not show up anywhere: [privacy](
 |---|---|
 | "What's on my disk?" | `disk-tool scan`; later it leads with what changed since last time |
 | "Why is my disk full again?" | `disk-tool why` |
-| "Free up some space." | `disk-tool clean`, which only lists; `disk-tool clean --apply` after your yes |
+| "Free up some space." | `disk-tool clean`, which only lists; the command it prints (`clean --apply --plan <id>`) after your yes |
 | "Tell me before my disk is full." | `disk-tool schedule on`, which only shows the plan; `--yes` after your yes |
 
 `why` compares two days on which `watch` ran, so it needs a few days on a schedule first.
@@ -82,7 +82,7 @@ The tool is `~/.local/share/disk-tool/bin/disk-tool`. `disk-tool <command> --hel
 | `explain` | how it works, in plain words |
 | `scan` | what is on the disk, and what changed since the last scan |
 | `policy init` | write the safe default rules; `policy show` and `policy set` show and change them |
-| `clean` | what the rules would remove; `clean --apply` removes exactly that list |
+| `clean` | what the rules would remove, and the command that removes exactly that list (`clean --apply --plan <id>`) |
 | `clean --log` | what the last 10 cleans removed or left alone |
 | `suggest` | which caches and project folders are worth a rule |
 | `undecided` | what nothing decided yet, biggest first (`--since 30d`: only what is new) |

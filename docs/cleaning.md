@@ -64,6 +64,11 @@ returns only when the last copy goes. For partly rewritten copies with an unknow
 count, “at least” includes only their own blocks. The clean log also shows measured
 free space.
 
+The list ends with the command for it, `clean --apply --plan <id>`. The id belongs to that list:
+when another `clean` listed something else in between, in another window or for another agent,
+the command removes nothing, says so and exits with 2. Without `--plan`, `clean --apply` takes the
+newest list there is.
+
 `--apply` asks everything again for each thing right before it moves it: its size and dates,
 that it is the very folder the dry run listed, the git checks, the running programs (that
 look is at most five seconds old), your policy.

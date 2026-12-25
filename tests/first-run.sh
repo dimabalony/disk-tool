@@ -114,7 +114,8 @@ step "policy init" 0 "$TOOL" policy init
 step "clean (dry run)" 0 "$TOOL" clean
 step "clean --path (dry run)" 0 "$TOOL" clean --path "$CACHE"
 says "clean --path (dry run)" "$NAME-first-run"
-step "clean --path --apply" 0 "$TOOL" clean --path "$CACHE" --apply
+plan=$(sed -n 's/^To remove exactly.* --plan //p' "$OUT")
+step "clean --path --apply --plan" 0 "$TOOL" clean --path "$CACHE" --apply --plan "$plan"
 step "the cache is in the Trash" 0 trashed
 step "why" 1 "$TOOL" why
 step "undecided" 0 "$TOOL" undecided

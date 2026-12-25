@@ -12,4 +12,21 @@ jobs:
       - name: Run tests
         run: python3 -m unittest discover -s tests -v
       - name: Check the installer
-        run: sh -n install.sh
+        run: sh -n install.sh && sh -n tests/first-run.sh
+
+  # What README.md says to a new user, word for word, on a Mac that has never seen the tool.
+  # The oldest and the newest macOS that GitHub offers to public repositories: macOS 27 has no
+  # label of its own yet, its image is called xcode-27.
+  # A push to a branch with a pull request starts both events: only one of them runs this.
+  first-run:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15  # two scans of up to 300 seconds have to fit
+    steps:
+      - uses: actions/checkout@v4
+      - name: The first ten minutes of a new user
+        run: tests/first-run.sh

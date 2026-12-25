@@ -11,7 +11,7 @@ import os
 import shutil
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from helpers import HAS_GIT, HomeTestCase, ends_within, git
 
@@ -330,6 +330,49 @@ class OuterFolderTest(HomeTestCase):
                 os.path.dirname(site), "site-packages/certifi/cacert.pem"))
         self.assertNotIn(site + "/certifi/cacert.pem", [c.args[0] for c in opened.call_args_list])
         self.assertEqual(list(self.tool._named_hashes(site + "/none", "x")), [])
+
+    def test_no_proof_for_a_certificate_after_the_end(self):
+        site = self.venv()
+        rel = "certifi/cacert.pem"
+        self.install(site, "certifi", rel)
+        self.install(site, "other", "other/x.py")
+        path, name = os.path.dirname(site), "site-packages/" + rel
+        with open(f"{site}/{rel}", "ab") as f:
+            f.write(b"x" * (3 << 20))  # more than one block
+        self.text(f"{site}/certifi-1.0.dist-info/RECORD", f"{rel},{self.hashed(site, rel)},\n")
+        self.assertTrue(self.tool._shipped(path, name))
+        real, opened, blocks = self.tool._open_plain, [], []
+
+        def ends(at_list, at_block):
+            """The time ends while a list is read, or while a block of the file is."""
+            opened.clear()
+            blocks.clear()
+
+            def opening(where):
+                f = real(where)
+                opened.append(os.path.basename(where))
+                if where.endswith("RECORD"):
+                    if len(opened) == at_list:
+                        self.tool._git_end = 0
+                    return f
+                read = f.read
+
+                def reading(size):
+                    blocks.append(size)
+                    if len(blocks) == at_block:
+                        self.tool._git_end = 0
+                    return read(size)
+                f = MagicMock(wraps=f, read=reading)
+                f.__enter__.return_value = f
+                return f
+            with self.tool._git_until(math.inf), patch.object(self.tool, "_open_plain", opening):
+                return self.tool._shipped(path, name)
+        self.assertTrue(ends(0, 0))
+        self.assertGreater(len(blocks), 3)
+        self.assertFalse(ends(1, 0))
+        self.assertEqual((opened.count("RECORD"), blocks[1:]), (1, []))
+        self.assertFalse(ends(0, 2))
+        self.assertEqual(len(blocks), 2)
 
     def test_a_folder_that_is_only_named_like_build_output(self):
         repo = self.clone(APP + "/clone", ignore="target/\n")

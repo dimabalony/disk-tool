@@ -5198,7 +5198,8 @@ def _hidden_from_status(out):
 
 def _named_hashes(site, rel):
     """What the lists of the packages installed in the folder `site` say of the file `rel` in it:
-    a hash for each that names it. A list that is a link, too long or damaged says nothing."""
+    a hash for each that names it. A list that is a link, too long or damaged says nothing, and
+    neither does one whose turn comes when the time for a plan is over."""
     try:
         with os.scandir(site) as entries:
             lists = [os.path.join(e.path, "RECORD") for e in entries
@@ -5206,6 +5207,8 @@ def _named_hashes(site, rel):
     except OSError:
         return
     for path in lists:
+        if _git_over():
+            return
         try:
             with _open_plain(path) as f:
                 data = f.read(RECORD_MAX + 1)
@@ -5218,7 +5221,7 @@ def _named_hashes(site, rel):
 
 def _shipped(path, rel):
     """Whether an installed Python package brought the file `rel` in the checkout `path`, as it is
-    now: the package's own list names it with its SHA-256."""
+    now: the package's own list names it with its SHA-256. No when the time for a plan is over."""
     parts = rel.split("/")
     named = {said for n, folder in enumerate(parts[:-1], 1) if folder == "site-packages"
              for said in _named_hashes(os.path.join(path, *parts[:n]), "/".join(parts[n:]))}
@@ -5228,6 +5231,8 @@ def _shipped(path, rel):
     try:
         with _open_plain(os.path.join(path, rel)) as f:
             for block in iter(lambda: f.read(1 << 20), b""):
+                if _git_over():
+                    return False
                 digest.update(block)
     except OSError:
         return False

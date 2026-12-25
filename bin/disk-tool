@@ -9422,8 +9422,9 @@ What it never does
     files that do not come back by themselves (except test repositories below
     pytest-of-* in an Orca chat's scratch folder, and in a cache the commits of a
     repository that counts as a download: git's own logs show that nobody worked in
-    it, or it holds no files, has a remote and no branch that git shows as not pushed;
-    a stash keeps it all the same). Its git
+    it, or it holds no files, has a remote and no branch that git shows as not pushed.
+    A copy made with `git clone --bare` or `--mirror` never shows one, so a commit that
+    is only there goes with it. A stash keeps a repository in both cases). Its git
     checks only read (`git status` does not even refresh the index); the one git
     command that changes anything is `git worktree remove`, for a listed worktree.
     It never removes Docker's disk image, and never runs `docker system prune`,

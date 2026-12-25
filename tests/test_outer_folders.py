@@ -749,6 +749,9 @@ class OuterFolderTest(HomeTestCase):
             self.stays(outer, "/work.git has stashed changes")
             git(bare, "update-ref", "-d", "refs/stash")
             self.goes(outer)
+            self.commit(source)  # on a branch only there: git cannot show it, as the pages say
+            git(source, "push", "-q", bare, "HEAD:refs/heads/mine")
+            self.goes(outer)
 
     def test_an_own_branch_in_a_bare_repository_that_follows_its_remote(self):
         source = self.clone("elsewhere/clone")

@@ -11,7 +11,8 @@ The first version with a number to go by. What it can do now:
 - Leave alone what a running program uses and every folder with git work that is not saved
   elsewhere. In a cache, a repository counts as a download when git's own logs show that nobody
   worked in it, or when it holds no files, has a remote and no branch that git shows as not
-  pushed. A stash keeps it all the same.
+  pushed. A copy made with `git clone --bare` or `--mirror` never shows one: a commit that is
+  only there goes with it. A stash keeps a repository in both cases.
 - Watch the disk every day if you switch that on, and warn you before it is full.
 - Say why the disk is full again, how one thing grew over time, and which rule would be worth it.
 - Keep folders private: only their size shows, never what is in them.

@@ -22,7 +22,8 @@
   exceptions: test repositories below `pytest-of-*` in an Orca chat's scratch folder, and in a
   cache the commits of a repository that counts as a download (git's own logs show that nobody
   worked in it, or it holds no files, has a remote and no branch that git shows as not pushed).
-  A stash keeps it all the same.
+  A copy made with `git clone --bare` or `--mirror` never shows one, so a commit that is only
+  there goes with it. A stash keeps a repository in both cases.
 - Run `docker system prune`, `docker volume prune` or anything with `--force`. With the
   `docker-volumes` rule on, it reads through the `docker` command and removes only listed
   volumes with `docker volume rm`, never on a Docker on another computer. The separate

@@ -5483,22 +5483,26 @@ def _on_no_branch(repo, name, common, inside):
 
 
 def _moves(repo, log):
-    """What the reflog of a HEAD tells: (commits made there, not only looked at; commits that an
-    amend or a rebase replaced). None: git cannot say."""
-    said = _git(repo, "log", "-g", "--format=%H %gs", log, "--")
+    """What the reflog of a HEAD tells, or those of all branches ("--branches"): (commits made
+    there, not only looked at or fetched, each with the name of its log; commits that an amend or a
+    rebase replaced). None: git cannot say."""
+    said = _git(repo, "log", "-g", "--format=%H%x00%gD%x00%gs", log, "--")
     if said is None:
         empty = _git_proc(repo, "reflog", "exists", log)  # 1: no commit yet
-        return ([], []) if empty is not None and empty.returncode == 1 else None
-    made, replaced, before = [], {}, None
+        return ({}, []) if empty is not None and empty.returncode == 1 else None
+    made, replaced, last = {}, {}, {}
     for line in reversed(list(filter(None, said.split("\n")))):  # the oldest first
-        commit, _, what = line.partition(" ")
+        commit, name, what = line.split("\0", 2)
+        name = name.rpartition("@{")[0]
+        before = last.get(name)
         if before and what.startswith(("commit (amend)", "rebase", "pull")):
             replaced[before] = None
         replaced.pop(commit, None)  # HEAD is on it again, as after `git rebase --abort`
-        # `git worktree add` gives no reason
-        if not (_LOOKED_AT.match(what) or not (before or what) and log.startswith("worktrees/")):
-            made.append(commit)
-        before = commit
+        if not (_LOOKED_AT.match(what) or what.startswith(("branch: ", "Branch: ", "fetch"))
+                # `git worktree add` gives no reason
+                or not (before or what) and log.startswith("worktrees/")):
+            made[commit] = name
+        last[name] = commit
     return made, list(replaced)
 
 
@@ -5513,17 +5517,20 @@ def _one_of(repo, commits, without, *refs):
 
 
 def _left_behind(repo, who, log):
-    """Why a commit made here that only the reflog of a HEAD still names keeps the repository, or
-    None: HEAD left it, or its branch is gone. log: "HEAD", or "worktrees/<id>/HEAD" of a worktree,
-    there or not. Not one that was only looked at, nor one that an amend or a rebase replaced: both
-    happen all the time."""
+    """Why a commit made here that only a reflog still names keeps the repository, or None: HEAD
+    or its branch left it, or its branch is gone. log: "HEAD"; "worktrees/<id>/HEAD" of a worktree,
+    there or not; or "--branches", for what was made on one in a worktree that is gone. Not one
+    that was only looked at, nor one that an amend or a rebase replaced: both happen all the
+    time."""
     moves = _moves(repo, log)
     left = moves and _one_of(repo, *moves, "--branches", "--remotes")
     if left is None:
         # git shows no reflog of a worktree on a branch without a commit: is anything in one lost?
-        return (None if log != "HEAD" and _git(repo, "rev-list", "-n", "1", "--reflog", "--not",
-                                               "--branches", "--remotes") == ""
+        return (None if log.startswith("worktrees/") and _git(
+            repo, "rev-list", "-n", "1", "--reflog", "--not", "--branches", "--remotes") == ""
                 else f"{who} could not be checked")
+    if log == "--branches":
+        log = "show " + next((moves[0][c] for c in moves[0] if left and c.startswith(left)), "")
     shows = "git reflog" if log == "HEAD" else f"git reflog {log}"
     return left and (f"{who} made commit {left}, which is on no branch now and not pushed "
                      f"(`{shows}` shows it)") or None
@@ -5533,16 +5540,16 @@ def _bare_problem(repo, name, inside, cache, own):
     """Why a git folder without files of its own keeps the folder it is in, or None. With a commit
     in it, it does. In a cache it may be a download: then what counts is that it came from a remote,
     and that nothing elsewhere needs it. own: as in git_check."""
+    common = os.path.realpath(repo)
+    if cache and common in own:
+        return None
+    if (_git(repo, "rev-parse", "--is-bare-repository") or "").strip() == "false":
+        return f"it holds the git folder of a project elsewhere, {name}"  # also of one just begun
     commit = _git(repo, "rev-list", "--all", "-n", "1")
     if commit is None:
         return f"bare git repository {name} could not be checked"
     if not commit.strip():
         return None
-    common = os.path.realpath(repo)
-    if cache and common in own:
-        return None
-    if (_git(repo, "rev-parse", "--is-bare-repository") or "").strip() == "false":
-        return f"it holds the git folder of a project elsewhere, {name}"
     if not cache or not (_git(repo, "remote") or "").strip() and _git(
             repo, "rev-list", "--all", "-n", "1", "--not", "--remotes") != "":
         return f"it holds a bare git repository, {name}"
@@ -5577,7 +5584,7 @@ def git_check(home, path, git_dirs, bare=(), modules=(), item=None):
         if cache and log == "HEAD" and _is_download(repo, common):
             return _stashed(repo, name)
         reason = _unpushed(repo, name) or _on_no_branch(repo, name, common, inside)
-        if reason or log != "HEAD" and common.startswith(inside):  # in_worktree asks about it
+        if reason or log != "HEAD" and common.startswith(inside):  # in_log asks about it
             return reason
         return _left_behind(repo, f"git project {name}", log)
 
@@ -5618,18 +5625,18 @@ def git_check(home, path, git_dirs, bare=(), modules=(), item=None):
         seen.add(os.path.realpath(repo))
         return reason
 
-    def in_worktree(folder):  # there or not: its reflog is in the repository, and goes with that
-        common = os.path.dirname(os.path.dirname(folder))
+    def in_log(where):
+        common, log = where
         repo = os.path.dirname(common) if common.lower().endswith(os.sep + ".git") else common
-        return _left_behind(common, f"git project {disp(os.path.relpath(repo, real_home))}",
-                            f"worktrees/{os.path.basename(folder)}/HEAD")
+        return _left_behind(common, f"git project {disp(os.path.relpath(repo, real_home))}", log)
 
-    def worktrees():
+    def logs():  # of worktrees, there or not, and of branches: they go with the repository
         for common in sorted(seen):
             if common.startswith(inside):
+                yield common, "--branches"
                 with contextlib.suppress(FileNotFoundError):
-                    folder = os.path.join(common, "worktrees")
-                    yield from (os.path.join(folder, name) for name in sorted(os.listdir(folder)))
+                    for name in sorted(os.listdir(os.path.join(common, "worktrees"))):
+                        yield common, f"worktrees/{name}/HEAD"
 
     with _noting_git_reads(home) as note, \
             concurrent.futures.ThreadPoolExecutor(GIT_AT_ONCE) as pool:
@@ -5644,7 +5651,7 @@ def git_check(home, path, git_dirs, bare=(), modules=(), item=None):
         reason = (first(in_repository, git_dirs) or first(in_module, modules)
                   or first(in_bare, bare))
         try:
-            reason = reason or first(in_worktree, worktrees())
+            reason = reason or first(in_log, logs())
         except OSError:
             reason = "could not look at the worktrees of a git project in it"
         if reason:

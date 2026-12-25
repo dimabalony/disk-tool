@@ -344,6 +344,34 @@ class OuterFolderTest(HomeTestCase):
                               f"branch now and not pushed (`git reflog worktrees/{where}/HEAD` "
                               "shows it)")
 
+    def test_a_commit_that_only_the_log_of_its_branch_names(self):
+        for n, outer in enumerate(OUTER):
+            repo, tree = self.clone(outer + "/clone"), f"{self.outside}/tree-{n}"
+            git(repo, "worktree", "add", "-q", "-b", "side", tree)
+            commit = self.commit(tree)
+            git(tree, "reset", "-q", "--hard", "HEAD~1")
+            git(repo, "worktree", "remove", tree)
+            with self.subTest(outer):
+                self.stays(outer, f"git project ~/{outer}/clone made commit {commit}, which is on "
+                                  "no branch now and not pushed (`git reflog show side` shows it)")
+
+    def test_what_the_log_of_a_branch_names_and_is_no_loss(self):
+        repo, tree = self.clone(APP + "/clone"), self.outside + "/tree"
+        made = self.fetched(repo)
+        git(repo, "branch", "looked", made)  # and moved in each way that commits nothing
+        git(repo, "branch", "-m", "looked", "side")
+        git(repo, "branch", "-f", "side", "main")
+        git(repo, "fetch", "-q", "origin", "refs/pull/1/head:side")
+        git(repo, "branch", "-f", "side", "main")
+        git(repo, "worktree", "add", "-q", tree, "side")
+        self.commit(tree, "a")
+        git(tree, "commit", "-q", "--allow-empty", "--amend", "-m", "b")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "c")
+        git(tree, "rebase", "-q", "main")
+        git(repo, "push", "-q", "origin", "main", "side")
+        git(repo, "worktree", "remove", tree)
+        self.goes(APP)
+
     def test_a_commit_left_in_a_worktree_on_a_branch_without_one(self):
         repo, tree = self.clone(APP + "/clone"), self.outside + "/tree"
         git(repo, "worktree", "add", "-q", "--detach", tree)
@@ -609,6 +637,22 @@ class OuterFolderTest(HomeTestCase):
                 os.path.join(self.outside, os.path.basename(outer)))
             self.stays(outer, "it holds the git folder of a project elsewhere, "
                               f"~/{outer}/work.git")
+
+    def test_a_git_folder_of_a_project_elsewhere_without_a_commit(self):
+        for outer in (APP, CACHE):  # what is staged there is nowhere else
+            project = os.path.join(self.outside, os.path.basename(outer))
+            git(self.home, "init", "-q", "--separate-git-dir", self.mkdir(outer) + "/work.git",
+                project)
+            self.text(project + "/note", "x")
+            git(project, "add", "note")
+            self.stays(outer, "it holds the git folder of a project elsewhere, "
+                              f"~/{outer}/work.git")
+
+    def test_a_git_folder_and_its_files_in_one_cache(self):
+        source = self.clone("elsewhere/clone")
+        git(self.home, "clone", "-q", "--separate-git-dir", self.mkdir(CACHE) + "/work.git",
+            said(source, "remote", "get-url", "origin"), f"{self.home}/{CACHE}/project")
+        self.goes(CACHE)
 
     def test_a_git_folder_elsewhere(self):
         source = self.clone("elsewhere/clone")

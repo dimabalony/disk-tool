@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from helpers import HAS_GIT, HomeTestCase, git
+from helpers import HAS_GIT, HomeTestCase, ends_within, git
 
 
 @unittest.skipUnless(HAS_GIT, "needs git")
@@ -326,6 +326,14 @@ class WorktreeTest(HomeTestCase):
         self.assertIn("would be lost, such as build", left["Developer/file"])
         self.assertIn("build/.env", left["Developer/envin"])
         self.assertIn("another git project", left["Developer/nested"])
+
+    def test_a_pipe_where_its_repository_names_it(self):
+        path = self.worktree("one")
+        os.unlink(self.app + "/.git/worktrees/one/gitdir")
+        os.mkfifo(self.app + "/.git/worktrees/one/gitdir")
+        with ends_within(20):
+            self.assertEqual(self.tool.worktree_check(self.home, path)[0],
+                             "its repository does not list it as a worktree")
 
     def scratch(self, name):
         """A folder git ignores in a worktree, marked as a cache."""

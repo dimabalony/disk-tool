@@ -125,10 +125,10 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      when it has a remote, no stash, and no branch of its own if it follows that remote. In a cache,
      commits count as downloaded when the whole `git reflog` of their project (no entry expired, no
      worktrees) tells only of a clone, checkouts, resets and fast-forwards; so does a commit made
-     with git's inner commands (`commit-tree`, then `reset`) or fetched from a folder that is gone
-     since. When git cannot read a project, for example because another account owns it, the folder
-     stays. What the tool cannot see is a project elsewhere that borrows objects from one in the
-     folder (`git clone --shared`).
+     with git's inner commands (`commit-tree`, then `reset`), fetched from a folder that is gone
+     since, or whose log somebody rewrote (`git reflog expire --rewrite`). When git cannot read a
+     project, for example because another account owns it, the folder stays. What the tool cannot
+     see is a project elsewhere that borrows objects from one in the folder (`git clone --shared`).
    - `clean --path <item>` is your own pick: it skips the *unused for N days* wait and
      works on an *ask* item, so a worktree needs no `git-worktree` rule then. A *keep*
      rule still holds, and so do every git check above.

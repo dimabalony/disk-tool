@@ -6,6 +6,7 @@ import importlib.util
 import io
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -26,6 +27,20 @@ def load_tool():
         setattr(module, name, "/nonexistent/" + name.lower())  # never the real programs
     module.DOCKER_PLACES = ()  # never the real docker: tests set DISK_TOOL_DOCKER to a fake
     return module
+
+
+@contextlib.contextmanager
+def ends_within(seconds):
+    """Fail instead of waiting for ever, as on a pipe that nobody writes to."""
+    def late(*_):
+        raise AssertionError(f"still waiting after {seconds} seconds")
+    before = signal.signal(signal.SIGALRM, late)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
 
 
 class HomeTestCase(unittest.TestCase):

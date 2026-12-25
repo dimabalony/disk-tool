@@ -9,7 +9,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from helpers import HAS_GIT, HomeTestCase, git
+from helpers import HAS_GIT, HomeTestCase, ends_within, git
 
 APP = "Library/Containers/com.example.app"
 CACHE = "Library/Caches/com.example"
@@ -524,6 +524,15 @@ class OuterFolderTest(HomeTestCase):
                 with self.subTest(cut, branch=branch):
                     self.stays(outer, *(["has commits that are not pushed"] if branch else
                                         ["has commits on no branch", commit]))
+
+    def test_a_pipe_in_place_of_a_reflog(self):
+        repo = self.downloaded(CACHE)
+        self.assertTrue(self.tool._is_download(repo, repo + "/.git"))
+        for log in ("refs/heads/main", "HEAD"):
+            os.unlink(f"{repo}/.git/logs/{log}")
+            os.mkfifo(f"{repo}/.git/logs/{log}")
+            with ends_within(20):
+                self.assertFalse(self.tool._is_download(repo, repo + "/.git"))
 
     def test_a_branch_of_a_download_that_nothing_vouches_for(self):
         """HEAD was only put on it, and where it came from its own reflog does not say."""

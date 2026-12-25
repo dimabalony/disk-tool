@@ -1023,21 +1023,25 @@ def _read_version_catalog(path, st):
         return None
 
 
+def _open_plain(path):
+    """The plain file at `path`, open to read bytes. Anything else is an OSError: opening a pipe
+    waits for ever, and reading a file that only a cloud has fetches it."""
+    if os.lstat(path).st_flags & SF_DATALESS:
+        raise OSError(errno.EINVAL, "not on this disk", path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(errno.EINVAL, "not a plain file", path)
+    return os.fdopen(fd, "rb")
+
+
 def _is_cache_tag(path):
     """Whether `path` is a plain file that starts with the line that marks a cache."""
     try:
-        if os.lstat(path).st_flags & SF_DATALESS:
-            return False
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with _open_plain(path) as f:
+            return f.read(len(CACHE_TAG_START)) == CACHE_TAG_START
     except OSError:
         return False
-    try:
-        return (stat.S_ISREG(os.fstat(fd).st_mode)
-                and os.read(fd, len(CACHE_TAG_START)) == CACHE_TAG_START)
-    except OSError:
-        return False
-    finally:
-        os.close(fd)
 
 
 # Folders of the home folder with a person's own files, some of them in a cloud.
@@ -5260,8 +5264,8 @@ def worktree_check(home, path, private=()):
     if problem:
         return problem, None
     try:  # the repository must name this folder as its worktree, too
-        with open(os.path.join(git_dir, "gitdir"), encoding="utf-8", errors="replace") as f:
-            back = f.read(4096).strip()
+        with _open_plain(os.path.join(git_dir, "gitdir")) as f:
+            back = os.fsdecode(f.read(4096)).strip()
     except OSError:
         back = ""
     # git --relative-paths writes it relative to the repository's folder for it
@@ -5415,7 +5419,7 @@ def _is_download(repo, common):
     folder."""
     def only_moved(ref, now):
         try:
-            with open(os.path.join(common, "logs", ref), "rb") as f:
+            with _open_plain(os.path.join(common, "logs", ref)) as f:
                 lines = os.fsdecode(f.read()).split("\n")
         except OSError:
             return False

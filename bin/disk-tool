@@ -8,9 +8,11 @@ Run `explain` for the plain-words version.
 """
 
 import argparse
+import base64
 import collections
 import concurrent.futures
 import contextlib
+import csv
 import ctypes
 import datetime
 import errno
@@ -22,6 +24,7 @@ import itertools
 import json
 import math
 import os
+import platform
 import plistlib
 import re
 import shlex
@@ -41,7 +44,7 @@ import uuid
 from collections import namedtuple
 
 NAME = "disk-tool"  # the product name lives here and only here
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 ENV_HOME = NAME.upper().replace("-", "_") + "_HOME"  # measure another folder instead of ~
 
 MB = 1000 * 1000
@@ -561,7 +564,8 @@ def _not_ours(path, used, own):
 def _noting_git_reads(home):
     """Around what our git asks of repositories. Gives a function to call for each one before git
     looks into it: its git folder (wherever that is), what that borrows, and the files it tracks. It
-    returns what `git ls-files -v -s -z` says about those, or None when git cannot say."""
+    returns what `git ls-files -v -s -z` says about those, or None when git cannot say. The look at
+    the read times stops when the time for git is over: no git runs then that could move one."""
     before, noted, one_by_one = {}, set(), threading.Lock()
 
     def read_times(paths):
@@ -574,10 +578,14 @@ def _noting_git_reads(home):
 
     def known(paths):
         for path, used in read_times(paths):
+            if _git_over():
+                return
             before.setdefault(path, used)
 
     def note(git_dir, repo=None):
         with one_by_one:  # nobody asks git before the times are known
+            if _git_over():  # while it waited
+                return None
             if git_dir not in noted:  # worktrees share one
                 noted.add(git_dir)
                 known(files(git_dir))
@@ -643,6 +651,35 @@ def state_dir(home):
 
 def tool_dir():
     return os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+def tool_commit():
+    """The commit of the checkout this file is in, seven characters, or None. Read from
+    git's files: a Mac without git gets no window that offers to install it."""
+    def text(*parts):
+        with open(os.path.join(*parts)) as f:
+            return f.read().strip()
+    folder = os.path.join(tool_dir(), ".git")
+    try:
+        if not os.path.isdir(folder):  # a worktree: a file that names the folder
+            folder = os.path.join(tool_dir(), text(folder)[len("gitdir: "):])
+        head, common = text(folder, "HEAD"), folder
+        if os.path.exists(os.path.join(folder, "commondir")):
+            common = os.path.join(folder, text(folder, "commondir"))
+        if head.startswith("ref: "):
+            ref = head[len("ref: "):]
+            if os.path.exists(os.path.join(common, ref)):
+                head = text(common, ref)
+            else:
+                packed = [row.split() for row in text(common, "packed-refs").splitlines()]
+                head = next((row[0] for row in packed if row[1:] == [ref]), "")
+    except (OSError, ValueError):
+        return None
+    return head[:7] if re.fullmatch(r"[0-9a-f]{40,64}", head) else None
+
+
+def version_text(version, commit):
+    return f"{NAME} {version}" + (f" ({commit})" if commit else "")
 
 
 def _remove_temps(folder, name=None):
@@ -5068,6 +5105,11 @@ def _git_until(end):
         _git_end = before
 
 
+def _git_over():
+    """Whether no git runs any more: once this is so, it stays so until the plan is made."""
+    return time.monotonic() >= _git_end
+
+
 def _git_proc(repo, *argv, timeout=60, asked=None):
     left = _git_end - time.monotonic()
     if left <= 0:
@@ -5128,6 +5170,7 @@ WORKTREE_IGNORED_FILES = {".DS_Store"}
 GIT_FOLDER = {"objects", "refs"}  # what looks like a repository without files, whole or not
 # The lists of public certificates that packages ship (certifi, botocore; grpc).
 PUBLIC_CERTIFICATES = {"cacert.pem", "roots.pem"}
+RECORD_MAX = 20 * MB  # a longer list of the files of a package is not read
 # Names inside those folders that a person may still need: if one is there, it stays.
 WORKTREE_KEEP_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks",
                        "*.keystore", "*.mobileprovision", "*.provisionprofile", "id_rsa*",
@@ -5153,25 +5196,59 @@ def _hidden_from_status(out):
     return any(e[:1].islower() or e[:1] == "S" for e in out.split("\0") if e)
 
 
+def _named_hashes(site, rel):
+    """What the lists of the packages installed in the folder `site` say of the file `rel` in it:
+    a hash for each that names it. A list that is a link, too long or damaged says nothing, and
+    neither does one whose turn comes when the time for a plan is over."""
+    if _git_over():
+        return
+    try:
+        with os.scandir(site) as entries:
+            lists = [os.path.join(e.path, "RECORD") for e in entries
+                     if e.name.endswith(".dist-info") and e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return
+    for path in lists:
+        if _git_over():
+            return
+        try:
+            with _open_plain(path) as f:
+                data = f.read(RECORD_MAX + 1)
+            if len(data) <= RECORD_MAX and os.fsencode(rel) in data:
+                rows = list(csv.reader(io.StringIO(data.decode(), newline=""), strict=True))
+                yield from (row[1] for row in rows if row[0:1] == [rel] and len(row) > 1)
+        except (OSError, ValueError, csv.Error):
+            continue
+
+
+def _shipped(path, rel):
+    """Whether an installed Python package brought the file `rel` in the checkout `path`, as it is
+    now: the package's own list names it with its SHA-256. No when the time for a plan is over."""
+    parts = rel.split("/")
+    named = {said for n, folder in enumerate(parts[:-1], 1) if folder == "site-packages"
+             for said in _named_hashes(os.path.join(path, *parts[:n]), "/".join(parts[n:]))}
+    if not named or _git_over():
+        return False
+    digest = hashlib.sha256()
+    try:
+        with _open_plain(os.path.join(path, rel)) as f:
+            block = True
+            while block:
+                if _git_over():
+                    return False
+                block = f.read(1 << 20)
+                digest.update(block)
+    except OSError:
+        return False
+    return "sha256=" + base64.urlsafe_b64encode(digest.digest()).decode().rstrip("=") in named
+
+
 def _may_be_needed(path, rel):
     """Whether the name of a file (`rel` in the checkout `path`) is one of WORKTREE_KEEP_NAMES. Not a
-    `cacert.pem` or `roots.pem` that an installed package ships: public certificates. The folders
-    between it and `node_modules` or `site-packages` say whether it is in a package."""
-    *folders, name = rel.split("/")
-    fits = [p for p in WORKTREE_KEEP_NAMES if fnmatch.fnmatchcase(name.lower(), p.lower())]
-    if name not in PUBLIC_CERTIFICATES:
-        return bool(fits)
-    top = max((n for n, folder in enumerate(folders) if folder in ("node_modules", "site-packages")),
-              default=None)
-
-    def marked(name, first, last):  # one of the folders at these depths
-        return any(os.path.lexists(os.path.join(path, *folders[:n], name))
-                   for n in range(first, last + 1))
-    if top is None:
-        return True
-    if folders[top] == "node_modules":
-        return not marked("package.json", top + 2, len(folders))
-    return not (marked("pyvenv.cfg", 1, top) and marked("__init__.py", top + 2, len(folders)))
+    `cacert.pem` or `roots.pem` as an installed Python package brought it: public certificates."""
+    name = os.path.basename(rel)
+    return any(fnmatch.fnmatchcase(name.lower(), p.lower()) for p in WORKTREE_KEEP_NAMES) and not (
+        name in PUBLIC_CERTIFICATES and _shipped(path, rel))
 
 
 def _submodule_problem(path, listed, checked=()):
@@ -5691,8 +5768,11 @@ def git_check(home, path, git_dirs, bare=(), modules=(), item=None):
 
     with _noting_git_reads(home) as note, \
             concurrent.futures.ThreadPoolExecutor(GIT_AT_ONCE) as pool:
+        def in_time(ask, folder):
+            return OUT_OF_TIME if _git_over() else ask(folder)
+
         def first(ask, folders):
-            answers = [pool.submit(ask, folder) for folder in folders]
+            answers = [pool.submit(in_time, ask, folder) for folder in folders]
             try:
                 return next(filter(None, (answer.result() for answer in answers)), None)
             finally:
@@ -6458,6 +6538,13 @@ def _plan_file(home, by="terminal"):
                         else f"clean-plan-{by}.json")
 
 
+def _plan_id(plan):
+    """Names what a dry run's list would remove: the same things have the same id, whenever the
+    list was made and whatever it leaves alone."""
+    plan = {k: v for k, v in plan.items() if k not in ("created_epoch", "notes")}
+    return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()[:12]
+
+
 def _rename_new(path, dest):
     """os.rename, but FileExistsError when something is at `dest`: os.rename replaces a file
     or an empty folder there."""
@@ -6590,10 +6677,10 @@ def remove_item(home, path, rel, approved, record, trash_only=False):
 
 # ----------------------------------------------------------------------------- docker volumes
 # The rule `docker-volumes` (off until the policy names it). Everything goes through the
-# `docker` command, so it works with whatever that command talks to (Docker Desktop,
-# Colima, ...). Only `volume ls`, `system df -v` and `volume inspect` read; the one call
-# that changes anything is `docker volume rm <names>`: never prune, never --force. Docker
-# itself refuses to remove a volume a container uses. Any failure skips the rule only.
+# `docker` command and a socket on this Mac (Docker Desktop, Colima, ...), never to a Docker
+# on another computer (see _local_docker). Only `volume ls`, `system df -v` and `volume
+# inspect` read; the one call that changes anything is `docker volume rm <names>`: never
+# prune, never --force. Docker itself refuses to remove a volume a container uses. Any failure skips the rule only.
 
 ENV_DOCKER = NAME.upper().replace("-", "_") + "_DOCKER"  # tests: a fake docker
 # cron and launchd start the tool with a short PATH; these are where docker usually is
@@ -6653,10 +6740,9 @@ def _docker_failed(err, code):
     return DockerSkipped("docker failed: " + said[:200])
 
 
-def _docker_unused(program):
+def _docker_unused(call):
     """Names of the volumes no container refers to, running or stopped."""
-    code, out, err = _docker(program, ["volume", "ls", "-q", "--filter", "dangling=true"],
-                             DOCKER_TIMEOUT)
+    code, out, err = call(["volume", "ls", "-q", "--filter", "dangling=true"])
     if code != 0:
         raise _docker_failed(err, code)
     return [line.strip() for line in out.splitlines() if line.strip()]
@@ -6697,15 +6783,14 @@ def _docker_sizes(call):
     return {v.get("Name"): docker_size(v.get("Size")) for v in volumes if isinstance(v, dict)}
 
 
-def _docker_inspect(program, names):
+def _docker_inspect(call, names):
     """{name: (made, epoch or None; marked, bool)} for the names docker could describe.
     marked: Docker's own label for a volume nobody named; a 64-hex name alone does not
     prove that, since anyone may name a volume so."""
     found = {}
     for i in range(0, len(names), DOCKER_BATCH):
         # a volume removed meanwhile makes docker exit 1, but it still prints the others
-        _code, out, _err = _docker(program, ["volume", "inspect"] + names[i:i + DOCKER_BATCH],
-                                   DOCKER_TIMEOUT)
+        _code, out, _err = call(["volume", "inspect"] + names[i:i + DOCKER_BATCH])
         try:
             rows = json.loads(out) if out.strip() else []
         except ValueError:
@@ -6718,12 +6803,12 @@ def _docker_inspect(program, names):
     return found
 
 
-def _docker_judge(program, names, days, now):
+def _docker_judge(call, names, days, now):
     """{name: (why it stays or None, bytes or None)} for unused volumes, read now: it may
     go only when docker marks it as unnamed, its name is the 64-hex id Docker gave it, its
     size is known and under DOCKER_MAX_BYTES, and it was made at least `days` ago.
     Reasons: named, unknown (size or age), big, new."""
-    sizes = _docker_sizes(lambda args: _docker(program, args, DOCKER_SLOW_TIMEOUT))
+    sizes = _docker_sizes(lambda args: call(args, DOCKER_SLOW_TIMEOUT))
     judged, small = {}, []
     for name in names:
         size = sizes.get(name)
@@ -6735,7 +6820,7 @@ def _docker_judge(program, names, days, now):
             judged[name] = ("big", size)
         else:
             small.append(name)
-    info = _docker_inspect(program, small)
+    info = _docker_inspect(call, small)
     for name in small:
         made, marked = info.get(name, (None, False))
         if name in info and not marked:
@@ -6758,13 +6843,10 @@ def _no_docker():
 def docker_volume_plan(days, now, notes):
     """What the rule would remove: {"remove": {name: bytes}, "left": {...}}. Raises
     DockerSkipped. Only volumes no container refers to, judged by _docker_judge."""
-    program = find_docker()
-    if program is None:
-        raise _no_docker()
+    call = _local_docker()
     left = {"named": [0, 0], "big": [0, 0], "new": [0, 0], "unknown": 0}
     remove = {}
-    for name, (reason, size) in _docker_judge(program, _docker_unused(program), days,
-                                              now).items():
+    for name, (reason, size) in _docker_judge(call, _docker_unused(call), days, now).items():
         if reason:
             notes.append(_volume_left(name, size, reason, days))
         if reason is None:
@@ -6789,16 +6871,14 @@ def docker_volume_remove(planned, days, now, log):
     rule's days now. Returns {"removed": {name: bytes}, "not_unused", "now": {reason:
     count}, "refused", "not_known", "not_tried", "stopped"}. Raises DockerSkipped when
     nothing could be checked."""
-    program = find_docker()
-    if program is None:
-        raise _no_docker()
-    unused = set(_docker_unused(program))
+    call = _local_docker()
+    unused = set(_docker_unused(call))
     still = sorted(n for n in planned if n in unused)
     now_reasons, ready = {}, {}
     left = [dict(kind="volume", name=n, bytes=b, status="in use or gone")
             for n, b in planned.items() if n not in unused]
     if still:
-        for name, (reason, size) in _docker_judge(program, still, days, now).items():
+        for name, (reason, size) in _docker_judge(call, still, days, now).items():
             if reason is None:
                 ready[name] = size
             else:
@@ -6812,8 +6892,7 @@ def docker_volume_remove(planned, days, now, log):
     for i in range(0, len(names), DOCKER_BATCH):
         batch = names[i:i + DOCKER_BATCH]
         try:
-            _code, out, _err = _docker(program, ["volume", "rm"] + batch,
-                                       DOCKER_SLOW_TIMEOUT)
+            _code, out, _err = call(["volume", "rm"] + batch, DOCKER_SLOW_TIMEOUT)
         except DockerSkipped as exc:  # some of this batch may be gone, which is not known
             result["stopped"] = str(exc)
             result["not_known"] = len(batch)
@@ -6888,8 +6967,8 @@ def _local_docker():
             or (os.environ.get("DOCKER_HOST") and os.environ["DOCKER_HOST"] != host)):
         raise DockerSkipped("only local Docker over a Unix socket is supported")
 
-    def call(args):
-        return _docker(program, ["--host", host] + args, DOCKER_TIMEOUT)
+    def call(args, timeout=None):
+        return _docker(program, ["--host", host] + args, timeout or DOCKER_TIMEOUT)
 
     return call
 
@@ -7638,13 +7717,24 @@ def cmd_clean(args, home):
     only = [p[2:] if p.startswith("~/") else os.path.relpath(p, home) if os.path.isabs(p)
             else p for p in (args.path or [])]
     only = [_as_on_disk(home, p.rstrip("/")) for p in only]
+    by = run_by()
+    plan_file = _plan_file(home, by)
+    if args.apply:
+        saved = _read_json(plan_file)
+        if (not saved or saved.get("home") != home
+                or not -60 <= _now() - saved.get("created_epoch", 0) <= PLAN_MAX_AGE):
+            print(f"Run `{NAME} clean` without --apply first, check its list, then apply "
+                  "within a day.")
+            return 1
+        if args.plan and args.plan != _plan_id(saved):
+            raise PolicyError(f"{args.plan} is not the newest list: another `{NAME} clean` made "
+                              f"one since. Nothing removed. Run `{NAME} clean` again and check "
+                              "its list.")
     looked = time.time()  # before the first look: files get their times from this clock
     in_use = in_use_check()
     blocks = {}
     rows, recent = build_plan(home, scan, policy, only, args.time_limit, args.stall_limit,
                               fresh=args.apply, in_use=in_use, blocks=blocks)
-    by = run_by()
-    plan_file = _plan_file(home, by)
     docker_rule = rule_for(policy, DOCKER_VOLUMES)
     test_rule = rule_for(policy, DOCKER_TESTCONTAINERS)
     trash_rule = rule_for(policy, TRASHED)
@@ -7688,13 +7778,8 @@ def cmd_clean(args, home):
         if notes:
             plan["notes"] = notes
         _write_json(plan_file, plan)
-        return _report_plan(args, policy, scan, rows, recent, docker, containers, trash, blocks)
-    saved = _read_json(plan_file)
-    if (not saved or saved.get("home") != home
-            or not -60 <= _now() - saved.get("created_epoch", 0) <= PLAN_MAX_AGE):
-        print(f"Run `{NAME} clean` without --apply first, check its list, then apply "
-              "within a day.")
-        return 1
+        return _report_plan(args, policy, scan, rows, recent, docker, containers, trash, blocks,
+                            _plan_id(plan))
     shown = set(saved.get("remove", []))
     listed = saved.get("identities")
     listed = listed if isinstance(listed, dict) else {}
@@ -7954,7 +8039,7 @@ def _why_text(r):
     return f"{text}; {r['comes_back']}"
 
 
-def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, blocks):
+def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, blocks, plan_id):
     keep = [r for r in rows if r["remove"]]
     left = [r for r in rows if not r["remove"]]
     immediate, moved = [], []
@@ -7969,7 +8054,7 @@ def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, bl
     volumes = docker["remove"] if docker else {}
     ids = containers["remove"] if containers else []
     if args.json:
-        print(json.dumps({"applied": False, "scan_from": scan["scanned_at"],
+        print(json.dumps({"applied": False, "plan": plan_id, "scan_from": scan["scanned_at"],
                           "remove": keep, "remove_bytes": total, "frees_now": now,
                           "frees_after_trash": later, "left_alone": left,
                           "used_recently": recent,
@@ -8046,8 +8131,10 @@ def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, bl
         # the selectors as given: a container's parts are not items `--path` takes, and
         # --apply removes only what this list shows anyway
         extra = "".join(" --path " + shlex.quote(p) for p in args.path or ())
+        extra += f" --apply --plan {plan_id}"
+        extra += " --home " + shlex.quote(args.home) if args.home else ""
         print()
-        print(f"To remove exactly the {count} above: {NAME} clean{extra} --apply")
+        print(f"To remove exactly the {count} above: {NAME} clean{extra}")
         if keep or due:
             print(f"Estimated space freed now: {_estimate(now, _minimum(immediate + due, blocks))}.")
         if moved:
@@ -8110,9 +8197,11 @@ _HAND_LINE = re.compile(r"^\s*(\S+\s+){5}(\S*/)?bin/" + re.escape(NAME)
 
 
 def _run_program(argv, timeout=60, **more):
+    """What it prints may be in any encoding (a crontab is): bytes that are no UTF-8 come back as
+    surrogates and go out as the same bytes, so a line that is not ours is written as it was."""
     try:
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                              **(more or {"stdin": subprocess.DEVNULL}))
+                              errors="surrogateescape", **(more or {"stdin": subprocess.DEVNULL}))
     except (OSError, subprocess.SubprocessError) as exc:
         raise PolicyError(f"could not run {os.path.basename(argv[0])}: {exc}")
 
@@ -8762,13 +8851,17 @@ def _schedule_show(home, cron_ours, others, agents):
     return 0
 
 
-def cmd_schedule(args, home):
+def _refuse_other_home(args):
     args.home_given = args.home is not None or ENV_HOME in os.environ
     programs = (ENV_CRONTAB, ENV_LAUNCHCTL, ENV_CODESIGN, ENV_CC)
     if args.home_given and not all(os.environ.get(p) for p in programs):
         raise PolicyError("schedule writes your real crontab and launchd agents, so it does "
                           f"not take --home or ${ENV_HOME} (tests set "
                           + ", ".join("$" + p for p in programs) + ")")
+
+
+def cmd_schedule(args, home):
+    _refuse_other_home(args)
     if args.schedule_cmd == "check":
         return schedule_check(home)
     if getattr(args, "yes", False):
@@ -8923,7 +9016,7 @@ def schedule_config(home, by):
     launcher. None when it runs nothing. A scan's numbers count only for the schedule they
     came from."""
     if by == "cron":
-        parts = [line.encode() for line in read_crontab() if _is_ours(line)]
+        parts = [os.fsencode(line) for line in read_crontab() if _is_ours(line)]
     else:
         parts = [data for data in (_read_bytes(agent_path(home, job)) for job in JOB_STEPS)
                  if data is not None]
@@ -9201,9 +9294,9 @@ What it does
            changed or used to history.jsonl; {history_days} days are kept.
   clean    Lists what your rules would remove and estimates what that frees now
            and when the Trash is emptied. Shared space returns only with the last copy.
-           Nothing is removed until you run it again with --apply, which checks each thing
-           again right before it moves it. What a running program uses stays, and so does
-           the build output of a project that one works in.
+           Nothing is removed until you run the command it prints (clean --apply), which
+           checks each thing again right before it moves it. What a running program uses
+           stays, and so does the build output of a project that one works in.
            Some caches are cleaned part by part (Xcode DerivedData, ~/.konan, JetBrains,
            Swift packages, Gradle versions): each version or project folder inside goes
            when nothing in it changed or was read for the rule's days; the rest stays. A Kotlin/Native
@@ -9217,7 +9310,8 @@ What it does
            remote-tracking branch (as far as this Mac knows: git does not ask the server),
            and it holds no ignored files beyond build output and marked caches (no .env, key
            file or other git project, inside those either); `git worktree remove` removes it.
-           Git work inside a folder keeps the whole folder, whichever rule would clean it
+           Git work inside a folder keeps the whole folder, but for two exceptions (see
+           "What it never does" below), whichever rule would clean it
            (a cache, a part of one, an app's data, a chat folder, one you name): changes,
            a stash, commits that are not pushed, are on no branch or are only in the
            reflog (not what an amend or a rebase replaced), and files git ignores that do
@@ -9238,10 +9332,10 @@ What it does
            older than the days and each under {docker_max}, and `--apply` removes those
            with `docker volume rm`, each checked again first (still unused, labelled,
            under {docker_max}, older than the days now). This rule skips named volumes
-           and anything of {docker_max} or more. It uses the docker command, whatever
-           Docker it talks to; if docker is missing, not running or does not answer,
-           only this step is skipped. The space is freed inside Docker's disk image;
-           the Mac gets it back when Docker shrinks the image.
+           and anything of {docker_max} or more. It uses the docker command and only the
+           Docker on this Mac; if docker is on another computer, missing, not running or
+           does not answer, only this step is skipped. The space is freed inside Docker's
+           disk image; the Mac gets it back when Docker shrinks the image.
            Stopped test containers are a separate opt-in. With
            `{name} policy set docker-testcontainers clean`, clean lists local Docker
            containers labelled exactly org.testcontainers=true, in state exited, dead
@@ -9261,8 +9355,8 @@ What it does
            name alone. What you put in the Trash, what changed since, and what a running
            program uses, stays. A rule for one thing there (~/.Trash/name) comes first.
   private  Folders whose contents must never be named, such as an employer's code or
-           client work: `{name} private add ~/Developer/Acme`. For each one the
-           report shows only its path and total size. Nothing inside it is listed,
+           client work: `{name} private add ~/Developer/Acme`. For each one a
+           scan shows only its path and total size. Nothing inside it is listed,
            saved, shown while scanning, or ever cleaned; adding one also removes what
            earlier saved scans recorded inside it. If the private folder list changes
            during a scan or watch, nothing is saved. Run the command again.
@@ -9306,26 +9400,35 @@ What it does
                                    it too: add /usr/sbin/cron under Full Disk Access
            `schedule check` says whether the schedule that is on now had full coverage in
            its last run: yes, no, or not known.
+  report   A short text to paste when something went wrong: versions, counts, sizes and
+           the lines of this tool where it stopped, without a single name from your disk.
+           It sends nothing.
 
 What it never does
   - It never opens or reads your files: it looks at sizes and dates only. The
     exceptions: a project's gradle/libs.versions.toml (for its Kotlin version), the
     first {tag_length} bytes of a file named CACHEDIR.TAG (does it mark a cache?), a
     .git file (a git worktree or submodule has one, a pointer), the gitdir file a
-    worktree's repository keeps for it, and what git itself reads when `clean` or
+    worktree's repository keeps for it, git's own logs of a project in a cache, a
+    cacert.pem or roots.pem in an installed Python package and the package's list
+    (RECORD: did the package bring it?), and what git itself reads when `clean` or
     `suggest` checks a git project. None of that counts as a use of the file: the
     tool asks macOS not to move the read dates. git moves a few all the same; the tool
     notes which, and does not count them.
-  - It never uses the network and sends nothing anywhere. (With docker-volumes on,
-    the docker command talks to the Docker it is set up for, normally this Mac's.)
+  - It never uses the network and sends nothing anywhere.
   - It never removes your own files (user) or anything it does not recognise (unknown).
   - It never opens another account's folder, and never removes anything outside your
     home folder; it never follows links out of it,
     and never touches a git project with uncommitted or unpushed work, or with ignored
     files that do not come back by themselves (except test repositories below
-    pytest-of-* in an Orca chat's scratch folder). Its git
-    checks only read (`git status` does not even refresh the index); the one git
-    command that changes anything is `git worktree remove`, for a listed worktree.
+    pytest-of-* in an Orca chat's scratch folder, and in a cache the commits of a
+    repository that counts as a download: git's own logs show that nobody worked in
+    it, or it holds no files, has a remote and no branch that git shows as not pushed.
+    A copy made with `git clone --bare` or `--mirror` shows none unless somebody
+    changed its settings, so a commit that is only there goes with it. A stash keeps
+    a repository in both cases). Its git checks only read (`git status` does not even
+    refresh the index); the one git command that changes anything is
+    `git worktree remove`, for a listed worktree.
     It never removes Docker's disk image, and never runs `docker system prune`,
     `docker volume prune` or anything with --force. Only `docker volume rm` for
     listed volumes and `docker rm -v` for listed test containers change anything.
@@ -9338,11 +9441,13 @@ Where it keeps its files
   Scans:       {state}
   Change log:  {changelog}
   Record:      {history}
+  Last crash:  {error}
   The tool:    {tool}
 
 How cleaning works
   1. `{name} clean` shows the list and the space it frees.
-  2. `{name} clean --apply` removes only that list, checking each item again first and
+  2. The command it prints (`{name} clean --apply --plan <id>`) removes only that list, and
+     nothing when a newer `clean` listed something else since. It checks each item again first,
      skipping anything that changed (also a project used since, a Kotlin version a
      catalog names now, a worktree's git state); what it cannot check again stays.
      Items go to the Trash when possible: empty the Trash to get the space back, or turn
@@ -9360,7 +9465,7 @@ Privacy prompts and time limits
 A scan takes a few minutes, prints which folder it is in every few seconds (never file
 names), and stops after {limit} at most ({scheduled} when a schedule started it),
 reporting what it measured and what it did not reach. The disk line splits the used
-space into your home folder, the folders outside it listed in the report, and the rest it
+space into your home folder, the folders outside it that the scan lists, and the rest it
 could not measure (other accounts, system data your account may not read).
 """
 
@@ -9371,6 +9476,7 @@ def cmd_explain(args, home):
                          min_free=WATCH_MIN_FREE_GB, max_drop=WATCH_MAX_DROP_GB,
                          max_item=WATCH_MAX_ITEM_GROWTH_GB, within=SUGGEST_WITHIN,
                          history=history_path(home), history_days=HISTORY_DAYS,
+                         error=last_error_path(home),
                          tag_length=len(CACHE_TAG_START),
                          watch_at=SCHEDULE_WATCH_AT, clean_at=SCHEDULE_CLEAN_AT,
                          tag=SCHEDULE_TAG,
@@ -9389,14 +9495,184 @@ def cmd_explain(args, home):
     return 0
 
 
+# ----------------------------------------------------------------------------- report
+
+# What a person pastes when something went wrong. An allow-list: each field is named here and
+# is a number or one of the tool's own words, also when a saved file holds something else.
+FAULT_PAGE = "https://github.com/dimabalony/disk-tool/issues/new?template=fault.yml"
+SCHEDULED_STEPS = ("scan", "watch", "clean", "clean --apply")
+_CODE_BLOCKS = {"<module>", "<lambda>", "<genexpr>", "<listcomp>", "<dictcomp>", "<setcomp>"}
+
+
+def last_error_path(home):
+    return os.path.join(state_dir(home), "last-error.json")
+
+
+def last_exit_path(home, step):
+    return os.path.join(state_dir(home), f"last-exit-{step.replace(' --', '-')}.json")
+
+
+def _own_lines(exc):
+    """[line, function] of this file for each step on the way to an error."""
+    lines, step = [], exc.__traceback__
+    while step:
+        code = step.tb_frame.f_code
+        if code.co_filename == main.__code__.co_filename:
+            lines.append([step.tb_lineno, code.co_name])
+        step = step.tb_next
+    return lines
+
+
+def note_crash(home, command, exc):
+    """Keep what `report` shows of a crash: which error and which lines of this file, never
+    its text or any value. Never raises: the crash itself is what the person must see."""
+    with contextlib.suppress(Exception):
+        _write_json(last_error_path(home), {
+            "at_epoch": time.time(), "version": VERSION, "commit": tool_commit(),
+            "command": command, "type": type(exc).__name__,
+            "errno": errno.errorcode.get(exc.errno) if isinstance(exc, OSError) else None,
+            "lines": _own_lines(exc)})
+
+
+def note_exit(home, step, by, code):
+    """Keep the exit code of a run that a schedule started: cron and launchd drop it. One
+    file per step, so runs at the same time lose nothing. Never raises."""
+    with contextlib.suppress(Exception):
+        _write_json(last_exit_path(home, step),
+                    {"by": by, "exit": code if type(code) is int else 0 if code is None else 1})
+
+
+def _saved(path):
+    """A saved file, {} when there is none or it is damaged. Says nothing: a message would
+    name the path."""
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            data = _read_json(path)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _is_number(n):
+    return type(n) in (int, float) and 0 <= n < 1e15
+
+
+def _allowed(word, words):
+    return word if isinstance(word, str) and word in words else "other"
+
+
+def _report_scan(home):
+    path = os.path.join(state_dir(home), "latest.json")
+    scan = _saved(path)
+    if not scan:
+        return ["Last scan: " + ("damaged" if os.path.lexists(path) else "none")]
+    seconds, complete = scan.get("seconds"), scan.get("complete")
+    out = ["Last scan: took " + (f"{seconds:.1f} s" if _is_number(seconds) else "not known")
+           + (", complete" if complete is True else ", not complete" if complete is False else "")]
+    for kind in KINDS:
+        rows = [r for r in scan["items"] if r["kind"] == kind]
+        if rows:
+            out.append(f"  {kind}: {len(rows)} item{'s' if len(rows) != 1 else ''}, "
+                       + fmt_bytes(sum(map(_disk, rows))))
+    reasons = collections.Counter()
+    for r in scan.get("not_measured", []):
+        reasons[_allowed(r["reason"], NOT_MEASURED_TEXT)] += int(r.get("count", 1))
+    n = sum(reasons.values())
+    why = ", ".join(f"{reason} {reasons[reason]}" for reason in [*NOT_MEASURED_TEXT, "other"]
+                    if reasons[reason])
+    return out + [f"Not measured: {n} folder{'s' if n != 1 else ''}" + (f" ({why})" if n else "")]
+
+
+def _report_schedule(args, home):
+    """Which way a schedule runs the tool. For another home than your own it does not ask."""
+    try:
+        _refuse_other_home(args)
+        ways = ["cron"] * any(map(_is_ours, read_crontab())) + ["launchd"] * bool(agents_there(home))
+    except PolicyError:
+        return "not known"
+    return ", ".join(["on"] + ways) if ways else "off"
+
+
+def _report_exits(home):
+    runs = {step: _saved(last_exit_path(home, step)).get("exit") for step in SCHEDULED_STEPS}
+    return ", ".join(f"{step} exit {code}" for step, code in runs.items()
+                     if type(code) is int) or "none"
+
+
+def _report_crash(home):
+    path = last_error_path(home)
+    crash = _saved(path)
+    if not crash:
+        return ["Last crash: " + ("damaged" if os.path.lexists(path) else "none")]
+    errors = {name for module in [globals(), *map(vars, list(sys.modules.values()))]
+              for name, value in list(module.items())
+              if isinstance(value, type) and issubclass(value, BaseException)}
+    code = crash.get("errno")
+    text = "Last crash: " + _allowed(crash.get("type"), errors)
+    if code in errno.errorcode.values():
+        text += " " + code
+    text += " in " + _allowed(crash.get("command"), COMMANDS)
+    if _is_number(crash.get("at_epoch")):
+        days = days_since(crash["at_epoch"])
+        text += f", {days} day{'s' if days != 1 else ''} ago"
+    version, commit = crash.get("version"), crash.get("commit")
+    if isinstance(version, str) and re.fullmatch(r"[0-9]+(\.[0-9]+)*", version):
+        text += ", " + version_text(version, commit if isinstance(commit, str) and re.fullmatch(
+            "[0-9a-f]{7}", commit) else None)
+    with open(os.path.realpath(__file__), encoding="utf-8") as f:
+        ours = _CODE_BLOCKS.union(re.findall(r"^\s*def (\w+)", f.read(), re.MULTILINE))
+    lines = crash.get("lines")
+    return [text] + [f"  line {row[0]} in {row[1]}" for row in
+                     (lines if isinstance(lines, list) else [])
+                     if isinstance(row, list) and len(row) == 2 and type(row[0]) is int
+                     and _allowed(row[1], ours) == row[1]]
+
+
+def cmd_report(args, home):
+    system = os.uname()
+    usage = shutil.disk_usage(home)
+    print("\n".join([
+        version_text(VERSION, tool_commit()),
+        f"macOS {platform.mac_ver()[0] or 'not known'}, "
+        f"Python {'.'.join(map(str, sys.version_info[:3]))}, "
+        f"{_allowed(system.machine, ('arm64', 'x86_64'))} processor",
+        f"Disk: {round(usage.total / GB)} GB, {round(usage.free / GB)} GB free",
+        *_report_scan(home),
+        "Schedule: " + _report_schedule(args, home),
+        "Last scheduled runs: " + _report_exits(home),
+        *_report_crash(home)]))
+    sys.stdout.flush()
+    print(f"\nNothing was sent. To tell us, paste the text above into {FAULT_PAGE}",
+          file=sys.stderr)
+    return 0
+
+
+def _safe_report(args):
+    """`report`, or one line about why there is none: a traceback or the text of an error may
+    name something. It is not kept as a crash, or the one to tell about would be gone."""
+    try:
+        return cmd_report(args, resolve_home(args.home))
+    except (Exception, SystemExit) as exc:
+        print(f"{NAME} {VERSION}: the report failed ({type(exc).__name__} in line "
+              f"{_own_lines(exc)[-1][0]} of the tool). Nothing was sent. To tell us, paste this "
+              f"line into {FAULT_PAGE}", file=sys.stderr)
+        return 1
+
+
 # ----------------------------------------------------------------------------- main
+
+COMMANDS = {"scan": cmd_scan, "explain": cmd_explain, "policy": cmd_policy, "clean": cmd_clean,
+            "private": cmd_private, "watch": cmd_watch, "why": cmd_why, "history": cmd_history,
+            "suggest": cmd_suggest, "undecided": cmd_undecided, "schedule": cmd_schedule,
+            "report": cmd_report}
+
 
 def main(argv=None):
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--home", help=f"folder to treat as home (default: ~ or ${ENV_HOME})")
     parser = argparse.ArgumentParser(
         prog=NAME, description="See what fills your home folder, and clean what rebuilds itself.")
-    parser.add_argument("--version", action="version", version=f"{NAME} {VERSION}")
+    parser.add_argument("--version", action="version", version=version_text(VERSION, tool_commit()))
     sub = parser.add_subparsers(dest="cmd", metavar="command")
     sub.required = True
 
@@ -9439,6 +9715,9 @@ def main(argv=None):
     p = sub.add_parser("clean", parents=[common],
                        help="list what the policy would remove; --apply removes it")
     p.add_argument("--apply", action="store_true", help="really remove the dry-run list")
+    p.add_argument("--plan", metavar="ID",
+                   help="with --apply: do it only if the newest list is still the one shown with "
+                        "this id (the list prints it)")
     p.add_argument("--log", type=int, nargs="?", const=WATCH_LOG_SHOW, metavar="N",
                    help="show the last N cleans (default 10), without cleaning")
     p.add_argument("--path", action="append", metavar="PATH",
@@ -9528,17 +9807,41 @@ def main(argv=None):
     q.add_argument("--yes", action="store_true", help="really do it")
     q.add_argument("--plan", metavar="ID", help=plan_help)
 
+    sub.add_parser("report", parents=[common],
+                   help="a text without any name from your disk, to tell us about a fault")
+
     args = parser.parse_args(argv)
     args.argv = list(argv) if argv is not None else None
-    if getattr(args, "time_limit", 0) is None:
-        args.time_limit = DEFAULT_TIME_LIMIT if run_by() == "terminal" else SCHEDULED_TIME_LIMIT
+    by = "terminal"
+    if hasattr(args, "time_limit"):  # what a schedule may run
+        by = run_by()
+        if args.time_limit is None:
+            args.time_limit = DEFAULT_TIME_LIMIT if by == "terminal" else SCHEDULED_TIME_LIMIT
     _damaged.clear()
     _leave_read_times()
+    if args.cmd == "report":
+        return _safe_report(args)
     home = resolve_home(args.home)
-    handler = {"scan": cmd_scan, "explain": cmd_explain, "policy": cmd_policy,
-               "clean": cmd_clean, "private": cmd_private, "watch": cmd_watch, "why": cmd_why,
-               "history": cmd_history, "suggest": cmd_suggest, "undecided": cmd_undecided,
-               "schedule": cmd_schedule}[args.cmd]
+    code = 1
+    try:
+        code = _command(args, home)
+        return code
+    except KeyboardInterrupt:
+        code = 130
+        raise
+    except SystemExit as exc:
+        code = exc.code
+        raise
+    except Exception as exc:
+        note_crash(home, args.cmd, exc)
+        raise
+    finally:
+        step = "clean --apply" if args.cmd == "clean" and args.apply else args.cmd
+        if by != "terminal" and step in SCHEDULED_STEPS and getattr(args, "log", None) is None:
+            note_exit(home, step, by, code)
+
+
+def _command(args, home):
     try:
         private = args.cmd == "private" and args.private_cmd != "list"
         clean = args.cmd == "clean" and args.log is None
@@ -9561,7 +9864,7 @@ def main(argv=None):
             if args.cmd == "scan" or args.cmd == "watch" and args.log is None:
                 args.folders = load_private(home)
                 args.lock = lock
-            return handler(args, home)
+            return COMMANDS[args.cmd](args, home)
     except PolicyError as exc:
         print(f"{NAME}: {exc}", file=sys.stderr)
         return 2

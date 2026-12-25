@@ -1,0 +1,37 @@
+name: Something went wrong
+description: The tool stopped, or did something you did not expect.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This page is public. Names of your folders, files, projects or people do not belong here:
+        write "a folder" instead.
+        For a security problem, use the
+        [private way](https://github.com/dimabalony/disk-tool/security/advisories/new).
+  - type: textarea
+    id: asked
+    attributes:
+      label: What did you ask or run?
+      placeholder: I asked "what's on my disk?", or I ran disk-tool scan
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: The text of `disk-tool report`
+      description: |
+        Run `~/.local/share/disk-tool/bin/disk-tool report` and paste what it prints. It holds
+        versions, counts and sizes, no names from your disk. Leave this empty if it does not run.
+      render: text

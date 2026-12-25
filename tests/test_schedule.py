@@ -129,6 +129,22 @@ class ScheduleCase(HomeTestCase):
 
 
 class CronTest(ScheduleCase):
+    def test_a_line_in_another_encoding_stays_as_it_is(self):
+        line = b"0 1 * * * /backup/caf\xe9\n"
+        with open(self.file, "wb") as f:
+            f.write(line)
+        for command, count in (("on", 2), ("off", 1)):
+            rc, out = self.run_tool("schedule", command, "--yes")
+            self.assertEqual(rc, 0, out)
+            with open(self.file, "rb") as f:
+                lines = f.read().splitlines(keepends=True)
+            self.assertEqual((lines[0], len(lines)), (line, count))
+
+    def test_a_fingerprint_of_a_line_in_another_encoding(self):
+        with open(self.file, "wb") as f:
+            f.write(b"0 1 * * * /caf\xe9/bin/disk-tool watch\n")
+        self.assertRegex(self.tool.schedule_config(self.home, "cron"), r"\A[0-9a-f]{64}\Z")
+
     def test_show_reads_only(self):
         rc, out = self.run_tool("schedule", "show")
         self.assertEqual(rc, 0, out)
@@ -158,6 +174,8 @@ class CronTest(ScheduleCase):
             limits.append(next(a for a in args if type(a) in (int, float)))
             raise self.tool.PolicyError("seen")
         for by, limit in (("terminal", 600), ("cron", 3600), ("launchd", 3600)):
+            with patch.dict(os.environ, {"DISK_TOOL_RUN_BY": by}):
+                self.run_tool("clean")  # a list for --apply
             with patch.object(self.tool, "scan_home", stop), \
                     patch.object(self.tool, "build_plan", stop), \
                     patch.dict(os.environ, {"DISK_TOOL_RUN_BY": by}):

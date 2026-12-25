@@ -160,6 +160,16 @@ class HomeTestCase(unittest.TestCase):
         os.chmod(f.name, 0o755)
         return patch.dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"])
 
+    def slow_walk(self):
+        """A look through the folders of a repository that takes a third of a second for each."""
+        real = os.walk
+
+        def slow(top, *args, **kwargs):
+            for step in real(top, *args, **kwargs):
+                time.sleep(0.3)
+                yield step
+        return patch.object(os, "walk", slow)
+
     def waits(self):
         """A list that gets, for each folder that does not answer, how long the scan waited
         for it: what a busy Mac does not change, unlike the time a scan takes."""
@@ -193,6 +203,16 @@ def git(cwd, *argv):
     cmd = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
            "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"] + list(argv)
     subprocess.run(cmd, cwd=cwd, check=True, capture_output=True)
+
+
+def plain_git(case):
+    """The person's own git settings, such as a hook for every commit, stay out of a test that is no
+    HomeTestCase. Returns the variables that do this."""
+    env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    patcher = patch.dict(os.environ, env)
+    patcher.start()
+    case.addCleanup(patcher.stop)
+    return env
 
 
 HAS_GIT = shutil.which("git") is not None and subprocess.run(

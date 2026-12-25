@@ -8,10 +8,14 @@ description: Walks the user through what fills their Mac's disk and cleans what 
 The tool is one script: `~/.local/share/disk-tool/bin/disk-tool` (below: `disk-tool`).
 It measures sizes only, never reads file contents (except a project's
 `gradle/libs.versions.toml`, the first 43 bytes of a `CACHEDIR.TAG`, a worktree's or
-submodule's `.git` file, the `gitdir` file a worktree's repository keeps for it, and what
-`git` reads during the checks of clean and suggest), never uses
+submodule's `.git` file, the `gitdir` file a worktree's repository keeps for it, git's own logs
+of a project in a cache, a `cacert.pem` or `roots.pem` in an installed Python package and the
+package's list `RECORD`, and what `git` reads during the checks of clean and suggest), never uses
 the network, and removes nothing without `clean --apply`. You never remove files yourself:
 no `rm`, no Finder, no other cleaners. Everything goes through the tool.
+It reads the whole home folder and keeps its scans in `~/.local/state/disk-tool`. If you run in a
+sandbox that does not allow this, ask the user to allow the command; do not point the tool at
+another folder. What a sandbox hides would show as "macOS privacy protection".
 
 ## Where did the space go?
 
@@ -39,13 +43,14 @@ history, say so and start the walk-through below.
    minutes). Otherwise skip the explanation.
    On the first run, before the first scan, ask once: "Is there a folder whose contents
    must not show up, such as an employer's code or client work?" For each one they name,
-   run `disk-tool private add <path>`. The report then shows only that folder's path
+   run `disk-tool private add <path>`. A scan then shows only that folder's path
    and total size. Never look inside a private folder yourself (no `ls`, `du`, `find`),
    and never guess what it holds. `disk-tool private list` shows them;
    `disk-tool private add` works any time later too.
    If `scan` or `watch` says the private folders changed during the scan, it saved
    nothing. Run that command again with the new list.
-2. Run `disk-tool scan --json --time-limit 540` (give the shell call a 10-minute timeout).
+2. Run `disk-tool scan --json --time-limit 540` (it can take 10 minutes: let the
+   command run that long, or run it in the background and wait for it).
    Never pass `--home`: that is for tests. macOS may show the user a prompt asking whether
    the terminal may open a folder; tell them before the scan that they can answer it or
    ignore it. A folder macOS holds for more than 20 seconds is skipped, never waited on;
@@ -149,7 +154,7 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    each under 100 MB. This rule skips named volumes and anything of 100 MB or more. Say
    that their space is freed inside Docker's disk image, and the Mac gets it back only when
    Docker shrinks it. A "Docker volumes: skipped" line means docker was missing, not
-   running or slow; the rest of the clean is not affected. Never run `docker` yourself to
+   running, slow or on another computer; the rest of the clean is not affected. Never run `docker` yourself to
    remove volumes.
    Stopped test containers need a separate opt-in, `disk-tool policy set
    docker-testcontainers clean`. Show the listed ids and explain that the rule covers
@@ -171,14 +176,16 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    delete for good from the Trash": show that part separately. It never covers what the
    user put in the Trash, or anything that changed since the move; "Stays in the Trash"
    names the reason. Never empty the Trash yourself.
-6. Run `disk-tool clean --apply` only after the user says yes to that list. A yes earlier in
-   the conversation, or to a different list, does not count. Then report how much is free
+6. Only after the user says yes to that list, run the command the list ends with (`disk-tool clean
+   --apply --plan <id>`; in `--json`, `plan` is the id). A yes earlier in the conversation, or to a
+   different list, does not count. If it says the id is not the newest list, it removed nothing:
+   run `disk-tool clean` again, show the list and ask again. Never leave out `--plan`. Then report how much is free
    now, how much waits in the Trash, and when the tool deletes it, or that the user must
    empty the Trash (the output says which). Space in the Trash is not free yet.
 7. "You can remove X now": for single items the policy says `ask`, suggest them by path and
    size, never `user` items. On a yes, run `disk-tool clean --path <rel>` (rel as `scan`
    shows it, repeat `--path` for several), show the dry run, and on a yes to that list run
-   the same command with `--apply`.
+   the command it ends with.
 
 ## Regular scans
 
@@ -242,6 +249,13 @@ behind each group left alone.
 
 ## If something fails
 
+- The tool stops with a traceback, or does what this page does not say: run `disk-tool report` and
+  show the user its text. It holds versions, counts, sizes and the lines of the tool where it
+  stopped, no names from the disk, and it sends nothing. Offer to open an issue with it at
+  https://github.com/dimabalony/disk-tool/issues/new?template=fault.yml and do that only after
+  their yes to that very text. Add what they asked, what happened and what they expected, without
+  names of folders, files, people or projects. Never paste the traceback itself: it names their
+  account. For a security problem use the private way in SECURITY.md, not an issue.
 - `no policy yet`: run step 4.
 - `No scan yet`: run step 2.
 - Exit code 2 with a policy message: show the message; the policy file is

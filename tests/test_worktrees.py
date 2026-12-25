@@ -64,6 +64,25 @@ class WorktreeTest(HomeTestCase):
         self.assertIn("it was replaced since the dry run", self.run_tool("clean", "--apply")[1])
         self.assertTrue(os.path.isdir(path))
 
+    def test_a_certificate_goes_only_as_its_package_brought_it(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        path = self.worktree("one")
+        with open(os.path.join(path, ".gitignore"), "a") as f:
+            f.write(".venv/\n")
+        git(path, "commit", "-q", "-a", "-m", "ignore it")
+        git(path, "push", "-q")
+        self.write("Developer/one/.venv/pyvenv.cfg", 1)
+        site = "Developer/one/.venv/lib/python3.12/site-packages/"
+        shipped = self.write(site + "certifi/cacert.pem", 0)
+        with open(self.write(site + "certifi-1.0.dist-info/RECORD", 0), "w") as f:
+            f.write("certifi/cacert.pem,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0\n")
+        self.assertEqual(self.plan()[0], ["Developer/one"])
+        self.run_tool("clean")
+        with open(shipped, "w") as f:
+            f.write("mine")
+        self.assertIn("cacert.pem, which git ignores", self.run_tool("clean", "--apply")[1])
+        self.assertTrue(os.path.exists(shipped))
+
     def test_out_of_time_before_git_is_asked(self):
         self.run_tool("policy", "set", "git-worktree", "clean")
         self.worktree("one")

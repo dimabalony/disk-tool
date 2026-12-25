@@ -171,6 +171,16 @@ class DockerVolumesTest(DockerTestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.run_tool("scan")[0], 0)
 
+    def calls(self):
+        """Without the socket of this Mac, which each call but the question for it must name."""
+        calls = []
+        for argv in super().calls():
+            if argv[:2] != ["context", "inspect"]:
+                self.assertEqual(argv[:2], ["--host", "unix:///fake.sock"], argv)
+                argv = argv[2:]
+            calls.append(argv)
+        return calls
+
     # ------------------------------------------------------------------ the tests
 
     def test_off_by_default_and_not_through_its_kind(self):
@@ -228,7 +238,8 @@ class DockerVolumesTest(DockerTestCase):
         self.assertIn("Named volumes and volumes of 100 MB or more are never removed", out)
         # the dry run only reads
         for argv in self.calls():
-            self.assertIn(argv[:2], (["volume", "ls"], ["system", "df"], ["volume", "inspect"]))
+            self.assertIn(argv[:2], (["context", "inspect"], ["volume", "ls"], ["system", "df"],
+                                     ["volume", "inspect"]))
 
     def test_a_hex_name_someone_chose_is_never_removed(self):
         self.volume(anon(1))
@@ -378,6 +389,36 @@ class DockerVolumesTest(DockerTestCase):
         self.assert_skipped_and_the_rest_goes_on("docker was not found")
         self.assertNotIn("docker_volumes", self.plan())
 
+    def test_a_docker_on_another_computer_is_left_alone(self):
+        def elsewhere(host=None, variable=None):
+            self.load()
+            self.state["host"] = host or "unix:///fake.sock"
+            self.save()
+            os.environ.pop("DOCKER_HOST", None)  # setUp puts it back
+            if variable:
+                os.environ["DOCKER_HOST"] = variable
+        self.volume(anon(1))
+        self.an_old_cache()
+        self.turn_on()
+        remote = ({"host": "ssh://me@example.invalid"}, {"host": "tcp://example.invalid:2375"},
+                  {"variable": "tcp://example.invalid:2375"})
+        for where in remote:
+            elsewhere(**where)
+            self.assert_skipped_and_the_rest_goes_on("only local Docker")
+            self.assertNotIn("docker_volumes", self.plan())
+        self.assertEqual({tuple(argv[:2]) for argv in self.calls()}, {("context", "inspect")})
+        for where in remote:  # changed between the list and the yes
+            elsewhere()
+            self.assertEqual(self.run_tool("clean")[0], 0)
+            self.assertIn("docker_volumes", self.plan())
+            before = len(self.calls())
+            elsewhere(**where)
+            rc, out = self.run_tool("clean", "--apply")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Docker volumes: skipped, only local Docker", out)
+            self.assertEqual([argv[:2] for argv in self.calls()[before:]], [["context", "inspect"]])
+        self.assertIn(anon(1), self.load()["volumes"])
+
     def test_docker_not_running_skips_the_rule(self):
         self.an_old_cache()
         self.state["fail"] = {"ls": "Cannot connect to the Docker daemon at "
@@ -442,3 +483,4 @@ class DockerVolumesTest(DockerTestCase):
         self.assertIn("docker-volumes", out)
         self.assertIn("named volumes", out.lower())
         self.assertIn("100 MB", out)
+        self.assertIn("It never uses the network and sends nothing anywhere.\n", out)

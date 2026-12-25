@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -103,6 +104,68 @@ class CleanTest(HomeTestCase):
 
         rc, out = self.run_tool("clean", "--apply")  # the dry run is used up
         self.assertEqual(rc, 1)
+
+    def printed_command(self, out):
+        """What the dry run says to run, as the words after the tool's name."""
+        line, = [line for line in out.splitlines() if line.startswith("To remove exactly the ")]
+        return shlex.split(line.partition(": disk-tool ")[2])
+
+    def test_the_yes_belongs_to_one_list(self):
+        self.write("Library/Caches/com.example.one/blob", 300 * 1024)
+        self.write("Library/Logs/two/blob", 300 * 1024)
+        self.run_tool("policy", "init")
+        self.run_tool("scan")
+        shown = self.printed_command(self.run_tool("clean")[1])
+        self.assertEqual(shown[:3], ["clean", "--apply", "--plan"])
+        self.assertRegex(shown[3], r"\A[0-9a-f]{12}\Z")
+        self.run_tool("policy", "set", "~/Library/Logs/two", "clean")  # another session
+        rc, out = self.run_tool("clean")
+        self.assertIn("Logs/two", out)
+        newer = self.printed_command(out)
+        with patch.object(self.tool, "build_plan") as asked:
+            rc, out = self.run_tool(*shown)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("not the newest list", out)
+        self.assertIn("Nothing removed", out)
+        self.assertFalse(asked.called)
+        self.assertTrue(self.exists("Library/Caches/com.example.one"))
+        self.assertTrue(self.exists("Library/Logs/two"))
+        rc, out = self.run_tool(*newer)  # that list is still there
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(self.exists("Library/Caches/com.example.one"))
+        self.assertFalse(self.exists("Library/Logs/two"))
+        self.assertEqual(self.run_tool(*newer)[0], 1)  # used up
+
+    def test_the_same_list_once_more_is_still_the_one_you_said_yes_to(self):
+        self.write("Library/Caches/com.example.one/blob", 300 * 1024)
+        self.run_tool("policy", "init")
+        self.run_tool("scan")
+        shown = self.printed_command(self.run_tool("clean")[1])
+        self.shift_clock(0.01)
+        self.assertEqual(json.loads(self.run_tool("clean", "--json")[1])["plan"], shown[3])
+        self.assertEqual(self.run_tool(*shown)[0], 0)
+        self.assertFalse(self.exists("Library/Caches/com.example.one"))
+
+    def test_another_thing_at_the_same_path_is_another_list(self):
+        path = self.write("Library/Caches/com.example.one/blob", 300 * 1024)
+        self.run_tool("policy", "init")
+        self.run_tool("scan")
+        shown = self.printed_command(self.run_tool("clean")[1])
+        os.rename(os.path.dirname(path), self.outside + "/kept")
+        self.write("Library/Caches/com.example.one/blob", 300 * 1024)
+        self.run_tool("scan")
+        self.assertNotEqual(self.printed_command(self.run_tool("clean")[1]), shown)
+
+    def test_the_printed_command_names_what_the_dry_run_was_given(self):
+        self.write("Library/Caches/one and two/blob", 300 * 1024)
+        self.run_tool("policy", "init")
+        self.run_tool("scan")
+        shown = self.printed_command(self.run_tool("clean", "--path", "~/Library/Caches/one and two")[1])
+        self.assertEqual(shown[:5], ["clean", "--path", "~/Library/Caches/one and two", "--apply",
+                                     "--plan"])
+        self.assertEqual(shown[6:], ["--home", self.home])
+        self.assertEqual(self.run_tool(*shown[:6])[0], 0)
+        self.assertFalse(self.exists("Library/Caches/one and two"))
 
     def test_a_scheduled_clean_applies_only_its_own_dry_run(self):
         self.write("Library/Caches/com.example.one/blob", 300 * 1024)

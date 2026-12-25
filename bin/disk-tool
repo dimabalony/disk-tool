@@ -5136,15 +5136,23 @@ def _hidden_from_status(out):
 
 def _may_be_needed(path, rel):
     """Whether the name of a file (`rel` in the checkout `path`) is one of WORKTREE_KEEP_NAMES. Not a
-    `cacert.pem` or `roots.pem` that an installed package ships: public certificates."""
+    `cacert.pem` or `roots.pem` that an installed package ships: public certificates. The folders
+    between it and `node_modules` or `site-packages` say whether it is in a package."""
     *folders, name = rel.split("/")
     fits = [p for p in WORKTREE_KEEP_NAMES if fnmatch.fnmatchcase(name.lower(), p.lower())]
     if name not in PUBLIC_CERTIFICATES:
         return bool(fits)
-    return "node_modules" not in folders and not (
-        "site-packages" in folders and any(
-            os.path.lexists(os.path.join(path, *folders[:n], "pyvenv.cfg"))
-            for n in range(1, folders.index("site-packages") + 1)))
+    top = max((n for n, folder in enumerate(folders) if folder in ("node_modules", "site-packages")),
+              default=None)
+
+    def marked(name, first, last):  # one of the folders at these depths
+        return any(os.path.lexists(os.path.join(path, *folders[:n], name))
+                   for n in range(first, last + 1))
+    if top is None:
+        return True
+    if folders[top] == "node_modules":
+        return not marked("package.json", top + 2, len(folders))
+    return not (marked("pyvenv.cfg", 1, top) and marked("__init__.py", top + 2, len(folders)))
 
 
 def _submodule_problem(path, listed, checked=()):

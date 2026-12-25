@@ -195,13 +195,25 @@ class OuterFolderTest(HomeTestCase):
         repo = self.clone(APP + "/clone", ignore="node_modules/\n.venv/\n__pycache__/\n")
         packages = ".venv/lib/python3.12/site-packages/"
         self.text(repo + "/.venv/pyvenv.cfg", "")
-        for rel in (packages + "certifi/cacert.pem", "node_modules/dep/roots.pem"):
+        for package in ("certifi", "botocore", "pip", "pip/_vendor", "pip/_vendor/certifi", "grpc"):
+            self.text(f"{repo}/{packages}{package}/__init__.py", "")
+        for package in ("dep", "@scope/name", "dep/node_modules/inner"):
+            self.text(f"{repo}/node_modules/{package}/package.json", "{}")
+        for rel in (packages + "certifi/cacert.pem", packages + "botocore/cacert.pem",
+                    packages + "pip/_vendor/certifi/cacert.pem",
+                    packages + "grpc/_cython/_credentials/roots.pem",
+                    "node_modules/dep/roots.pem", "node_modules/@scope/name/etc/roots.pem",
+                    "node_modules/dep/node_modules/inner/cacert.pem"):
             self.text(f"{repo}/{rel}", "x")
         self.goes(APP)
         for rel in (".venv/my.pem", "__pycache__/my.pem", "__pycache__/site-packages/my.pem",
                     packages + "certifi/my.key", packages + "id_rsa.pem",
                     packages + "local/client.pem", ".venv/share/cacert.pem",
-                    "node_modules/dep/test/ca.pem", "node_modules/dep/.env"):
+                    "node_modules/dep/test/ca.pem", "node_modules/dep/.env",
+                    # in no package, so somebody put it there
+                    "node_modules/cacert.pem", "node_modules/@scope/cacert.pem",
+                    "node_modules/own/etc/roots.pem", "node_modules/dep/node_modules/cacert.pem",
+                    packages + "cacert.pem", packages + "own/roots.pem"):
             self.text(f"{repo}/{rel}", "x")
             with self.subTest(rel):
                 self.stays(APP, f"/clone: it holds {rel}, which git ignores")

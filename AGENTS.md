@@ -51,7 +51,8 @@ stops because files were changed there, show the user what `git status` says; do
 
 It removes both skill links, the policy (`~/.config/disk-tool`), the saved scans
 (`~/.local/state/disk-tool`) and the tool folder, and prints each. Items an earlier clean
-moved to the Trash stay there.
+moved to the Trash stay there. If it stops, tell the user what it says; do not remove
+anything by hand or discard what it found.
 
 ## If you are changing the code
 

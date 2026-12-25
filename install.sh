@@ -80,6 +80,29 @@ if [ "${1:-}" = "--uninstall" ]; then
          exit 1 ;;
     esac
   fi
+  # the checkout goes with all that is in it: work of the person's own must be somewhere else
+  if [ -e "$DEST/.git" ]; then
+    asked() { GIT_OPTIONAL_LOCKS=0 git -C "$DEST" --git-dir=.git --work-tree=. "$@"; }
+    if CHANGES=$(asked status --porcelain --untracked-files=normal) &&
+       COMMITS=$(asked log --no-color --no-show-signature --format='%h %s' \
+                 --exclude=refs/stash --all --not --remotes) &&
+       STASHES=$(asked stash list --no-color --no-show-signature); then
+      if [ -n "$CHANGES$COMMITS$STASHES" ]; then
+        echo "$DEST holds work that would be lost:" >&2
+        show() { [ -z "$2" ] || printf '%s\n' "$1" "$2" | sed '2,$s/^/  /' >&2; }
+        show "changed files:" "$CHANGES"
+        show "commits on no remote:" "$COMMITS"
+        show "stashes:" "$STASHES"
+        echo "Save it somewhere else or undo it, then run this again." >&2
+        echo "Nothing removed." >&2
+        exit 1
+      fi
+    else
+      echo "git could not read $DEST, so it is not known whether it holds work of yours." >&2
+      echo "Nothing removed." >&2
+      exit 1
+    fi
+  fi
   for link in "$CLAUDE_LINK" "$AGENTS_LINK"; do
     if ours "$link"; then
       if rm "$link"; then
@@ -88,7 +111,9 @@ if [ "${1:-}" = "--uninstall" ]; then
         # only when they are empty
         rmdir "$above" 2>/dev/null && rmdir "$(dirname "$above")" 2>/dev/null || :
       else
-        echo "could not remove $link" >&2
+        echo "Could not remove $link, so the tool, its rules and its scans stay." >&2
+        echo "Make its folder writable for you (or remove the link yourself), then run this again." >&2
+        exit 1
       fi
     elif [ -e "$link" ] || [ -L "$link" ]; then
       echo "left $link alone: it is not a link this script made"

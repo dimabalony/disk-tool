@@ -99,7 +99,10 @@ echo "Apple's $(/usr/bin/python3 --version), python3 here is $(python3 --version
 mkdir -p "$CACHE" && dd if=/dev/zero of="$CACHE/blob" bs=1048576 count=5 2>/dev/null &&
   touch -t 202001010000 "$CACHE/blob" "$CACHE" || exit 1
 
-step "clone" 0 git clone "$SOURCE" "$DEST"
+# CI has its commit on no branch, and a new user clones a branch
+git clone -q "$SOURCE" "$WORK/source" && git -C "$WORK/source" checkout -q -B main || exit 1
+
+step "clone" 0 git clone "$WORK/source" "$DEST"
 step "the same commit" 0 test "$(git -C "$DEST" rev-parse HEAD)" = "$(git -C "$SOURCE" rev-parse HEAD)"
 step "install.sh" 0 "$DEST/install.sh"
 step "both links lead to the skill" 0 both_links

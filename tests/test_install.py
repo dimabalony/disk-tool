@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from helpers import ROOT
+from helpers import HAS_GIT, ROOT, git, plain_git
 
 
 class InstallTest(unittest.TestCase):
@@ -24,6 +24,7 @@ class InstallTest(unittest.TestCase):
         self.table("crontab: no crontab for test", 1)
         self.env = {"HOME": self.home, "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "DISK_TOOL_CRONTAB": self.crontab}  # never the real crontab
+        self.env.update(plain_git(self))
         self.link = os.path.join(self.home, ".claude/skills/disk-tool")
         self.agents_link = os.path.join(self.home, ".agents/skills/disk-tool")
         self.links = (self.link, self.agents_link)
@@ -183,15 +184,90 @@ class InstallTest(unittest.TestCase):
         self.assertTrue(os.path.islink(shared))
         self.assertTrue(os.path.isdir(os.path.join(self.home, ".claude/skills/other")))
 
-    def test_a_link_that_cannot_be_removed_does_not_stop_the_uninstall(self):
-        self.assertEqual(self.run_sh(self.script).returncode, 0)
-        folder = os.path.dirname(self.link)
-        os.chmod(folder, 0o500)
-        self.addCleanup(os.chmod, folder, 0o700)
+    def test_a_link_that_cannot_be_removed_stops_the_uninstall(self):
+        state = os.path.join(self.home, ".local/state/disk-tool")
+        os.makedirs(state)
+        for link in self.links:
+            with self.subTest(link=link):
+                self.assertEqual(self.run_sh(self.script).returncode, 0)
+                folder = os.path.dirname(link)
+                os.chmod(folder, 0o500)
+                try:
+                    result = self.run_sh(self.script, "--uninstall")
+                finally:
+                    os.chmod(folder, 0o700)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"Could not remove {link}", result.stderr)
+                self.assertIn("run this again", result.stderr)
+                self.assertNotIn("Done", result.stdout)
+                for path in (link, state, self.dest):
+                    self.assertTrue(os.path.lexists(path), path)
+        result = self.run_sh(self.script, "--uninstall")  # as it says
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path in (*self.links, state, self.dest):
+            self.assertFalse(os.path.lexists(path), path)
+
+    def checkout(self):
+        """Make the tool's folder what `git clone` leaves: a clone of a remote that has it all."""
+        remote = os.path.join(self.home, "remote.git")
+        git(self.home, "init", "--bare", remote)
+        shutil.copy(os.path.join(ROOT, ".gitignore"), self.dest)
+        for argv in (["init"], ["add", "."], ["commit", "-m", "the tool"],
+                     ["remote", "add", "origin", remote], ["push", "-u", "origin", "main"]):
+            git(self.dest, *argv)
+
+    def assert_nothing_removed(self, *said):
+        before = sorted(os.listdir(self.dest))
         result = self.run_sh(self.script, "--uninstall")
-        self.assertIn(f"could not remove {self.link}", result.stderr)
-        self.assertFalse(os.path.lexists(self.agents_link))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        for words in (*said, "Nothing removed."):
+            self.assertIn(words, result.stderr)
+        self.assertEqual(result.stdout, "")
+        for link in self.links:
+            self.assertTrue(os.path.islink(link))
+        self.assertEqual(sorted(os.listdir(self.dest)), before)
+        return result.stderr
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_work_in_the_checkout_stops_the_uninstall(self):
+        self.checkout()
+        self.assertEqual(self.run_sh(self.script).returncode, 0)
+        skill = os.path.join(self.target, "SKILL.md")
+        with open(skill, "a") as f:
+            f.write("mine\n")
+        self.assert_nothing_removed("M skills/disk-tool/SKILL.md")
+        git(self.dest, "stash")
+        said = self.assert_nothing_removed("stashes:", "stash@{0}")
+        for empty in ("changed files", "commits on no remote"):
+            self.assertNotIn(empty, said)
+        git(self.dest, "stash", "drop")
+        own = os.path.join(self.dest, "notes.txt")
+        open(own, "w").close()
+        git(self.dest, "config", "status.showUntrackedFiles", "no")
+        self.assert_nothing_removed("?? notes.txt")
+        git(self.dest, "checkout", "-b", "mine")
+        git(self.dest, "add", ".")
+        git(self.dest, "commit", "-m", "my own rule")
+        git(self.dest, "checkout", "main")
+        self.assert_nothing_removed("my own rule")
+        git(self.dest, "checkout", "--detach", "mine")
+        git(self.dest, "branch", "-D", "mine")
+        self.assert_nothing_removed("my own rule")
+        git(self.dest, "push", "origin", "HEAD:refs/heads/mine")  # saved now
+        os.makedirs(os.path.join(self.dest, "bin/__pycache__"), exist_ok=True)
+        for rel in ("bin/__pycache__/x.pyc", ".DS_Store"):  # what comes by itself
+            open(os.path.join(self.dest, rel), "w").close()
+        self.env["GIT_DIR"] = os.path.join(self.home, "remote.git")  # of something else
+        result = self.run_sh(self.script, "--uninstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(os.path.exists(self.dest))
+
+    @unittest.skipUnless(HAS_GIT, "needs git")
+    def test_a_checkout_git_cannot_read_stops_the_uninstall(self):
+        self.checkout()
+        self.assertEqual(self.run_sh(self.script).returncode, 0)
+        os.unlink(os.path.join(self.dest, ".git/HEAD"))
+        self.assert_nothing_removed("not known whether")
 
     def test_uninstall_leaves_what_is_not_ours(self):
         self.assertEqual(self.run_sh(self.script).returncode, 0)

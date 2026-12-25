@@ -29,6 +29,8 @@ class FirstRunTest(unittest.TestCase):
         git(self.repo, "init")
         git(self.repo, "add", ".")
         git(self.repo, "commit", "-m", "x")
+        git(self.repo, "checkout", "--detach")  # as CI leaves it: a commit on no branch
+        git(self.repo, "branch", "-D", "main")
         fake = os.path.join(self.tmp, "fake")  # for crontab, launchctl, codesign and cc
         with open(fake, "w") as f:
             f.write("#!/bin/sh\necho 'crontab: no crontab for test' >&2\nexit 1\n")

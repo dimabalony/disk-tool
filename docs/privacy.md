@@ -61,7 +61,9 @@ them and `private remove` undoes one. They live in `~/.config/disk-tool/private.
 It removes the skill links for Claude Code and Codex, your policy, the saved scans, both logs, the record and the tool itself. If the
 tool runs on a schedule, first run `~/.local/share/disk-tool/bin/disk-tool schedule off
 --yes`; the uninstaller stops and says so while its crontab lines, the app or its launchd
-agents are there, or when it cannot read your crontab.
+agents are there, or when it cannot read your crontab. It also removes nothing, and says what is
+there, when you have work of your own in the tool's folder: a change, a stash, or a commit that is
+on no remote.
 
 ## Telling us about a fault
 

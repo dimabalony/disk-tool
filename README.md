@@ -121,10 +121,11 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      - a submodule with any of this, also one that is switched off (`git submodule deinit`), or
        with files in its folder while it is not checked out.
 
-     A bare repository (one without files) with a commit keeps the folder too. Only in a cache does
-     it count as a download when it has a remote (and no branch of its own, if it follows that), and so
-     does a commit that was not made there, when it is on no branch or `git reflog` shows that. When git cannot
-     read a project, for example because another account owns it, the folder stays. What the tool
+     A bare repository (one without files) with a commit keeps the folder too; in a cache it may go
+     when it has a remote, no stash, and no branch of its own if it follows that remote. In a cache,
+     commits count as downloaded when the whole `git reflog` of their project (no entry expired, no
+     worktrees) tells only of a clone, checkouts, resets and fast-forwards. When git cannot read
+     a project, for example because another account owns it, the folder stays. What the tool
      cannot see is a project elsewhere that borrows objects from one in the folder
      (`git clone --shared`).
    - `clean --path <item>` is your own pick: it skips the *unused for N days* wait and

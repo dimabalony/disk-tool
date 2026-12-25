@@ -644,6 +644,7 @@ class ChatScratchTest(HomeTestCase):
         seen = {name: "x" for name in self.tool.GIT_LOCAL_ENV}
         with patch.dict(os.environ, seen), \
                 patch.object(self.tool.subprocess, "run") as run:
+            run.return_value.stdout = run.return_value.stderr = b""
             self.tool._git_proc(clean, "status")
         env = run.call_args.kwargs["env"]
         self.assertFalse(set(seen) & set(env))

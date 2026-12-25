@@ -111,10 +111,8 @@ class OuterFolderTest(HomeTestCase):
         remove, left = self.plan()
         self.assertEqual(remove, set())
         for outer in OUTER:
-            says = (f"has commits on no branch (detached HEAD), not pushed, such as {commits[outer]}"
-                    if outer in (APP, CHAT) else f"made commit {commits[outer]}, which is on no "
-                    "branch now and not pushed (`git reflog` shows it)")
-            self.assertEqual(left[outer], f"git project ~/{outer}/clone {says}")
+            self.assertEqual(left[outer], f"git project ~/{outer}/clone has commits on no branch "
+                                          f"(detached HEAD), not pushed, such as {commits[outer]}")
 
     def test_the_same_in_a_worktree_of_a_repository_elsewhere(self):
         repo = self.clone("elsewhere/clone")
@@ -370,9 +368,11 @@ class OuterFolderTest(HomeTestCase):
         for tree in ("tree", "empty"):
             shutil.rmtree(f"{self.outside}/{tree}")
         self.goes(APP)
-        os.chmod(repo + "/.git/worktrees", 0)
+        ask = lambda: self.tool.git_check(self.home, f"{self.home}/{APP}", [repo])
+        self.assertIsNone(ask())
+        os.chmod(repo + "/.git/worktrees", 0)  # the walk before git is asked would stop here too
         self.addCleanup(os.chmod, repo + "/.git/worktrees", 0o700)
-        self.assertNotIn(APP, self.plan()[0])
+        self.assertEqual(ask(), "could not look at the worktrees of a git project in it")
 
     def test_a_new_line_of_history_without_a_commit(self):
         repo = self.clone(APP + "/clone")
@@ -414,7 +414,7 @@ class OuterFolderTest(HomeTestCase):
         checkout, _mirror = self.packages(PART)
         commit = self.commit(checkout)
         git(checkout, "tag", "mine")
-        self.stays(PART, f"/checkouts/dep made commit {commit}")
+        self.stays(PART, "/checkouts/dep has commits on no branch", commit)
 
     def test_a_commit_fetched_by_its_id_into_a_cache(self):
         for outer in (CACHE, APP):  # as pre-commit does
@@ -427,7 +427,7 @@ class OuterFolderTest(HomeTestCase):
         self.goes(CACHE)
         self.stays(APP, "/shallow has commits on no branch")
         commit = self.commit(os.path.join(self.home, CACHE, "shallow"))
-        self.stays(CACHE, f"/shallow made commit {commit}")
+        self.stays(CACHE, "/shallow has commits on no branch", commit)
 
     def test_a_branch_that_was_only_put_on_a_fetched_commit(self):
         for outer in (CACHE, APP):  # as uv does: a store, and a clone of that without a branch
@@ -451,13 +451,95 @@ class OuterFolderTest(HomeTestCase):
         self.stays(CACHE, "/checkout has commits that are not pushed")
 
     def test_a_branch_made_in_a_worktree_of_a_cache(self):
-        repo = self.clone(CACHE + "/clone")
-        git(repo, "worktree", "add", "-q", "-b", "side", self.outside + "/tree")
-        self.commit(self.outside + "/tree")
-        shutil.rmtree(self.outside + "/tree")
-        git(repo, "reset", "-q", "--hard", "side")
-        git(repo, "reset", "-q", "--hard", "origin/main")
+        repo, tree = self.clone(CACHE + "/clone"), self.outside + "/tree"
+        git(repo, "worktree", "add", "-q", "-b", "side", tree)
+        self.commit(tree)
+        shutil.rmtree(tree)
         self.stays(CACHE, "/clone has commits that are not pushed")
+        git(repo, "worktree", "prune")
+        git(repo, "checkout", "-q", "side")  # now HEAD of the repository was on it, too
+        git(repo, "checkout", "-q", "main")
+        self.stays(CACHE, "/clone has commits that are not pushed")
+
+    def downloaded(self, outer):
+        """A clone made by git itself, so that its reflogs begin with that."""
+        source = self.clone("elsewhere/" + os.path.basename(outer))
+        repo = self.mkdir(outer) + "/clone"
+        git(self.home, "clone", "-q", said(source, "remote", "get-url", "origin"), repo)
+        return repo
+
+    def test_own_work_in_a_cache_whose_reflog_is_cut(self):
+        """git drops what is older than 90 days, or than 30 when it is on no branch now."""
+        for branch in (True, False):
+            for cut in ("all", "off", "middle", "end", "moved on"):
+                outer = f"{CACHE}.{branch}.{cut.replace(' ', '-')}"
+                repo = self.downloaded(outer)
+                git(repo, "checkout", "-q", *(["-b", "own"] if branch else ["--detach"]))
+                commit = self.commit(repo)
+                log = repo + "/.git/logs/HEAD"
+                if cut in ("all", "moved on"):  # the second: main got its entry later
+                    git(repo, "reflog", "expire", "--expire=now",
+                        "--all" if cut == "all" else "HEAD")
+                elif cut == "off":
+                    shutil.rmtree(repo + "/.git/logs")
+                if cut in ("moved on", "middle"):
+                    git(repo, "checkout", "-q", "main")
+                    git(repo, "checkout", "-q", "own" if branch else commit)
+                if cut in ("middle", "end"):
+                    with open(log) as f:
+                        lines = f.readlines()
+                    with open(log, "w") as f:
+                        f.writelines(line for line in lines if "\tcommit: " not in line)
+                    if branch:  # as if that one were whole
+                        shutil.copy(log, repo + "/.git/logs/refs/heads/own")
+                with self.subTest(cut, branch=branch):
+                    self.stays(outer, *(["has commits that are not pushed"] if branch else
+                                        ["has commits on no branch", commit]))
+
+    def test_a_branch_of_a_download_that_nothing_vouches_for(self):
+        """HEAD was only put on it, and where it came from its own reflog does not say."""
+        repo = self.downloaded(CACHE)
+        made = self.fetched(repo)
+        git(repo, "checkout", "-q", made)
+        self.goes(CACHE)
+        git(repo, "branch", "side")
+        self.stays(CACHE, "/clone has commits that are not pushed")
+        git(repo, "branch", "-q", "-D", "side")
+        self.goes(CACHE)
+        git(repo, "update-ref", "refs/heads/side", made)
+        os.unlink(repo + "/.git/logs/refs/heads/side")
+        self.stays(CACHE, "/clone has commits that are not pushed")
+
+    def test_the_only_copy_of_a_commit_that_an_amend_replaced(self):
+        repo = self.downloaded(CACHE)
+        self.commit(repo)
+        git(repo, "checkout", "-q", "-b", "save")
+        git(repo, "checkout", "-q", "main")
+        git(repo, "commit", "-q", "--allow-empty", "--amend", "-m", "better")
+        git(repo, "push", "-q", "origin", "main")
+        self.stays(CACHE, "/clone has commits that are not pushed")
+
+    def test_a_stash_in_a_download(self):
+        repo = self.downloaded(CACHE)
+        git(repo, "checkout", "-q", self.fetched(repo))
+        self.goes(CACHE)
+        self.text(repo + "/package.json", "changed")
+        git(repo, "stash", "-q")
+        self.stays(CACHE, "/clone has stashed changes")
+
+    def test_a_stash_in_a_bare_repository(self):
+        source = self.clone("elsewhere/clone")
+        for n, how in enumerate(("--bare", "--mirror")):
+            outer, tree = f"{CACHE}.{n}", f"{self.outside}/tree-{n}"
+            bare = self.mkdir(outer) + "/work.git"
+            git(self.home, "clone", "-q", how, said(source, "remote", "get-url", "origin"), bare)
+            git(bare, "worktree", "add", "-q", tree)
+            self.text(tree + "/package.json", "changed")
+            git(tree, "stash", "-q")
+            git(bare, "worktree", "remove", "--force", tree)
+            self.stays(outer, "/work.git has stashed changes")
+            git(bare, "update-ref", "-d", "refs/stash")
+            self.goes(outer)
 
     def test_an_own_branch_in_a_bare_repository_that_follows_its_remote(self):
         source = self.clone("elsewhere/clone")
@@ -503,6 +585,21 @@ class OuterFolderTest(HomeTestCase):
         _checkout, mirror = self.packages(PART)
         git(mirror, "worktree", "add", "-q", "--detach", self.outside + "/other")
         self.stays(PART, "/repositories/dep has a worktree outside this folder")
+
+    def test_a_worktree_with_a_line_end_in_its_name(self):
+        for n, end in enumerate("\r\n"):
+            outer, tree = f"{APP}.{n}", f"{self.outside}/line{end}end"
+            repo = self.clone(outer + "/clone")
+            git(repo, "worktree", "add", "-q", "--detach", tree)
+            self.stays(outer, "/clone has a worktree outside this folder")
+            shutil.rmtree(tree)
+            self.goes(outer)
+
+    def test_a_worktree_elsewhere_needs_a_download(self):
+        repo = self.downloaded(CACHE)
+        self.goes(CACHE)
+        git(repo, "worktree", "add", "-q", "--detach", self.outside + "/tree")
+        self.stays(CACHE, "/clone has a worktree outside this folder")
 
     def test_a_git_folder_whose_files_are_elsewhere(self):
         source = self.clone("elsewhere/clone")
@@ -560,6 +657,46 @@ class OuterFolderTest(HomeTestCase):
         self.goes(APP)
         self.text(top + "/sub", "x")
         self.stays(APP, "it holds files in sub")
+
+    def test_a_submodule_with_a_line_end_in_its_name(self):
+        source = self.clone("elsewhere/clone")
+        for n, end in enumerate("\r\n"):
+            outer, name = f"{APP}.{n}", f"lib{end}data"
+            top = self.clone(outer + "/clone")
+            git(top, "-c", "protocol.file.allow=always", "submodule", "add", "-q", "--name", "lib",
+                said(source, "remote", "get-url", "origin"), name)
+            git(top, "commit", "-q", "-m", "with a submodule")
+            git(top, "push", "-q", "origin", "main")
+            git(top, "submodule", "deinit", "-q", "-f", "--all")
+            self.goes(outer)
+            self.text(f"{top}/{name}/notes", "x")
+            self.stays(outer, f"/clone: it holds files in {name}, the folder of a submodule")
+
+    def test_a_commit_left_in_a_submodule_that_a_worktree_shares(self):
+        source = self.clone("elsewhere/clone")
+        for outer in (CACHE, APP):
+            top = self.clone(outer + "/clone")
+            git(top, "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+                said(source, "remote", "get-url", "origin"), "lib")
+            git(top, "commit", "-q", "-m", "with a submodule")
+            git(top, "push", "-q", "origin", "main")
+            git(top + "/lib", "checkout", "-q", "--detach")
+            git(top + "/lib", "worktree", "add", "-q", "--detach", f"{self.home}/{outer}/tree")
+            git(top, "submodule", "deinit", "-q", "-f", "lib")
+            self.goes(outer)
+            git(top, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init")
+            commit = self.commit(top + "/lib")
+            git(top + "/lib", "reset", "-q", "--hard", "HEAD~1")
+            git(top, "submodule", "deinit", "-q", "-f", "lib")
+            self.stays(outer, f"/clone/.git/modules/lib made commit {commit}")
+
+    def test_a_worktree_in_a_cache_of_a_project_elsewhere_that_keeps_its_git_folder_there(self):
+        source = self.clone("elsewhere/clone")
+        git(self.home, "clone", "-q", "--separate-git-dir", self.mkdir(CACHE) + "/work.git",
+            said(source, "remote", "get-url", "origin"), self.outside + "/project")
+        git(self.outside + "/project", "worktree", "add", "-q", "--detach",
+            f"{self.home}/{CACHE}/tree")
+        self.stays(CACHE, f"it holds the git folder of a project elsewhere, ~/{CACHE}/work.git")
 
     def test_a_checkout_that_is_none_when_its_turn_comes(self):
         self.clone(APP + "/clone", ignore="nested/\n")

@@ -787,6 +787,27 @@ class OuterFolderTest(HomeTestCase):
         for rel in (CACHE, "Library/Caches/com.other"):
             self.assertEqual(items[rel]["last_used_epoch"], 5, rel)
 
+    def test_asking_git_is_no_use_of_a_file_it_spells_another_way(self):
+        repo = self.clone(CACHE + "/clone")
+        names = {"Data.bin": "data.bin", "caf\u00e9.bin": "cafe\u0301.bin"}  # in the index: on disk
+        for name in ("Data.bin", "cafe\u0301.bin"):
+            self.text(f"{repo}/{name}", name * 9000)
+        self.text(repo + "/.gitattributes", "* text=auto\n")  # git maps large files with such a rule
+        git(repo, "add", ".")
+        os.rename(repo + "/Data.bin", repo + "/data.bin")
+        git(repo, "commit", "-q", "-m", "two large files")
+        git(repo, "push", "-q", "origin", "main")
+        listed = said(repo, "ls-files", "-z").split("\0")
+        if not (set(names) <= set(listed) and set(names.values()) <= set(os.listdir(repo))):
+            self.skipTest("this disk or git keeps one spelling")
+        for root, _, files in os.walk(self.home):
+            for name in files:
+                os.utime(os.path.join(root, name), (5, 5))
+        self.goes(CACHE)
+        for name in names.values():  # git did move both
+            self.assertNotEqual(os.stat(f"{repo}/{name}").st_atime, 5, name)
+        self.assertEqual(self.scan()[1][CACHE]["last_used_epoch"], 5)
+
     def test_asking_git_is_no_use_of_what_a_repository_borrows(self):
         source, other = self.clone("elsewhere/clone"), "Library/Caches/com.\u00fc \"other\"\t\\"
         store = self.mkdir(other) + "/store.git"

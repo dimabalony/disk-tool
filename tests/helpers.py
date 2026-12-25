@@ -205,5 +205,15 @@ def git(cwd, *argv):
     subprocess.run(cmd, cwd=cwd, check=True, capture_output=True)
 
 
+def plain_git(case):
+    """The person's own git settings, such as a hook for every commit, stay out of a test that is no
+    HomeTestCase. Returns the variables that do this."""
+    env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    patcher = patch.dict(os.environ, env)
+    patcher.start()
+    case.addCleanup(patcher.stop)
+    return env
+
+
 HAS_GIT = shutil.which("git") is not None and subprocess.run(
     ["git", "--version"], capture_output=True).returncode == 0

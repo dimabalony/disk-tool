@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from helpers import HAS_GIT, HomeTestCase, git, load_tool
+from helpers import HAS_GIT, HomeTestCase, git, load_tool, plain_git
 from test_schedule import ScheduleCase
 
 MB = 1000 * 1000
@@ -274,6 +274,7 @@ class CrashTest(NamesCase):
 
 class VersionTest(unittest.TestCase):
     def setUp(self):
+        plain_git(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = os.path.realpath(tmp.name)

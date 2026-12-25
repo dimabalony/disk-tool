@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from helpers import HAS_GIT, ROOT, git
+from helpers import HAS_GIT, ROOT, git, plain_git
 
 
 @unittest.skipUnless(HAS_GIT, "needs git")
@@ -25,6 +25,7 @@ class FirstRunTest(unittest.TestCase):
             src, dst = os.path.join(ROOT, name), os.path.join(self.repo, name)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             (shutil.copytree if os.path.isdir(src) else shutil.copy)(src, dst)
+        plain = plain_git(self)
         git(self.repo, "init")
         git(self.repo, "add", ".")
         git(self.repo, "commit", "-m", "x")
@@ -33,7 +34,7 @@ class FirstRunTest(unittest.TestCase):
             f.write("#!/bin/sh\necho 'crontab: no crontab for test' >&2\nexit 1\n")
         os.chmod(fake, 0o700)
         self.env = {"HOME": self.home, "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                    "CI": "true", "DISK_TOOL_ROOT": os.path.join(self.tmp, "root"),
+                    "CI": "true", **plain, "DISK_TOOL_ROOT": os.path.join(self.tmp, "root"),
                     "DISK_TOOL_DOCKER": "/nonexistent/docker",
                     **{"DISK_TOOL_" + name: fake
                        for name in ("CRONTAB", "LAUNCHCTL", "CODESIGN", "CC")}}

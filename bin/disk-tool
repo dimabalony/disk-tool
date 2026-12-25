@@ -9420,7 +9420,10 @@ What it never does
     home folder; it never follows links out of it,
     and never touches a git project with uncommitted or unpushed work, or with ignored
     files that do not come back by themselves (except test repositories below
-    pytest-of-* in an Orca chat's scratch folder). Its git
+    pytest-of-* in an Orca chat's scratch folder, and in a cache the commits of a
+    repository that counts as a download: git's own logs show that nobody worked in
+    it, or it holds no files, has a remote and no branch that git shows as not pushed;
+    a stash keeps it all the same). Its git
     checks only read (`git status` does not even refresh the index); the one git
     command that changes anything is `git worktree remove`, for a listed worktree.
     It never removes Docker's disk image, and never runs `docker system prune`,

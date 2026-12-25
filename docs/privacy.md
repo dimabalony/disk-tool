@@ -18,8 +18,11 @@
 - Remove your own files (*user*) or anything it does not recognise (*unknown*).
 - Look inside another account's folder, or remove anything outside your home folder.
 - Follow a link out of your home folder, or touch a git project with uncommitted or
-  unpushed work, or with ignored files that do not come back by themselves. The one
-  exception: test repositories below `pytest-of-*` in an Orca chat's scratch folder.
+  unpushed work, or with ignored files that do not come back by themselves. The
+  exceptions: test repositories below `pytest-of-*` in an Orca chat's scratch folder, and in a
+  cache the commits of a repository that counts as a download (git's own logs show that nobody
+  worked in it, or it holds no files, has a remote and no branch that git shows as not pushed).
+  A stash keeps it all the same.
 - Run `docker system prune`, `docker volume prune` or anything with `--force`. With the
   `docker-volumes` rule on, it reads through the `docker` command and removes only listed
   volumes with `docker volume rm`, never on a Docker on another computer. The separate

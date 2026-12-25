@@ -564,7 +564,8 @@ def _not_ours(path, used, own):
 def _noting_git_reads(home):
     """Around what our git asks of repositories. Gives a function to call for each one before git
     looks into it: its git folder (wherever that is), what that borrows, and the files it tracks. It
-    returns what `git ls-files -v -s -z` says about those, or None when git cannot say."""
+    returns what `git ls-files -v -s -z` says about those, or None when git cannot say. The look at
+    the read times stops when the time for git is over: no git runs then that could move one."""
     before, noted, one_by_one = {}, set(), threading.Lock()
 
     def read_times(paths):
@@ -577,10 +578,14 @@ def _noting_git_reads(home):
 
     def known(paths):
         for path, used in read_times(paths):
+            if _git_over():
+                return
             before.setdefault(path, used)
 
     def note(git_dir, repo=None):
         with one_by_one:  # nobody asks git before the times are known
+            if _git_over():  # while it waited
+                return None
             if git_dir not in noted:  # worktrees share one
                 noted.add(git_dir)
                 known(files(git_dir))
@@ -5100,6 +5105,11 @@ def _git_until(end):
         _git_end = before
 
 
+def _git_over():
+    """Whether no git runs any more: once this is so, it stays so until the plan is made."""
+    return time.monotonic() >= _git_end
+
+
 def _git_proc(repo, *argv, timeout=60, asked=None):
     left = _git_end - time.monotonic()
     if left <= 0:
@@ -5749,8 +5759,11 @@ def git_check(home, path, git_dirs, bare=(), modules=(), item=None):
 
     with _noting_git_reads(home) as note, \
             concurrent.futures.ThreadPoolExecutor(GIT_AT_ONCE) as pool:
+        def in_time(ask, folder):
+            return OUT_OF_TIME if _git_over() else ask(folder)
+
         def first(ask, folders):
-            answers = [pool.submit(ask, folder) for folder in folders]
+            answers = [pool.submit(in_time, ask, folder) for folder in folders]
             try:
                 return next(filter(None, (answer.result() for answer in answers)), None)
             finally:

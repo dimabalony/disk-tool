@@ -160,6 +160,16 @@ class HomeTestCase(unittest.TestCase):
         os.chmod(f.name, 0o755)
         return patch.dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"])
 
+    def slow_walk(self):
+        """A look through the folders of a repository that takes a third of a second for each."""
+        real = os.walk
+
+        def slow(top, *args, **kwargs):
+            for step in real(top, *args, **kwargs):
+                time.sleep(0.3)
+                yield step
+        return patch.object(os, "walk", slow)
+
     def waits(self):
         """A list that gets, for each folder that does not answer, how long the scan waited
         for it: what a busy Mac does not change, unlike the time a scan takes."""

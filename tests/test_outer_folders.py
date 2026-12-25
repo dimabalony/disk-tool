@@ -3,6 +3,7 @@ same questions: an app's data the user has a rule for, a cache, one part of a co
 scratch folder of a chat."""
 
 import base64
+import contextlib
 import hashlib
 import json
 import math
@@ -1020,6 +1021,86 @@ class OuterFolderTest(HomeTestCase):
                                  {outer: self.tool.OUT_OF_TIME})
                 self.assertTrue(os.path.isdir(os.path.join(self.home, outer)))
                 shutil.rmtree(os.path.join(self.home, outer))
+
+    def without_files(self, count=6):
+        """Repositories without files: of submodules that are switched off, and bare ones."""
+        source, top = self.clone("elsewhere/clone"), self.clone(CACHE + "/clone")
+        remote, bare = said(source, "remote", "get-url", "origin"), []
+        for n in range(count):
+            git(top, "-c", "protocol.file.allow=always", "submodule", "add", "-q", remote, f"s{n}")
+            bare.append(f"{self.mkdir(CACHE)}/bare{n}")
+            git(self.home, "clone", "-q", "--mirror", remote, bare[-1])
+        git(top, "commit", "-q", "-m", "with submodules")
+        git(top, "push", "-q", "origin", "main")
+        git(top, "submodule", "deinit", "-q", "-f", "--all")
+        return {"modules": [f"{top}/.git/modules/s{n}" for n in range(count)], "bare": bare}
+
+    def ask(self, **repositories):
+        """What git_check says of the cache, asked as a plan asks."""
+        with self.tool._git_until(math.inf):
+            return self.tool.git_check(self.home, f"{self.home}/{CACHE}", [], item="library-caches",
+                                       **repositories)
+
+    @contextlib.contextmanager
+    def time_is_over_in_walk(self, number):
+        """The time for git ends in the middle of the walk `number` (from 0) over the read times.
+        Gives two lists: (folder of git, folder in it) for each step, and the calls of git."""
+        walk, run, steps, calls = os.walk, subprocess.run, [], []
+
+        def walking(top, *args, **kwargs):
+            for step in walk(top, *args, **kwargs):
+                steps.append((top, step[0]))
+                if len({top for top, _ in steps}) > number:
+                    self.tool._git_end = 0
+                yield step
+
+        def running(argv, **more):
+            calls.append(argv)
+            return run(argv, **more)
+        with patch.object(os, "walk", walking), patch.object(subprocess, "run", running):
+            yield steps, calls
+
+    def test_no_walk_and_no_git_after_the_end(self):
+        """git may not follow a walk that was cut off: its reads would count as a use."""
+        for kind, repos in self.without_files().items():
+            with self.subTest(kind=kind):
+                self.assertIsNone(self.ask(**{kind: repos}))
+                with self.time_is_over_in_walk(0) as (steps, calls):
+                    self.assertIsNotNone(self.ask(**{kind: repos}))
+                self.assertEqual((len(steps), calls), (1, []), steps)
+
+    def test_no_check_that_waited_begins_after_the_end(self):
+        none, *others = [f"{self.mkdir(CACHE)}/{n}" for n in range(4)]
+        there, asked = os.path.lexists, []
+
+        def looking(path):
+            if os.path.basename(path) == "HEAD":
+                asked.append(os.path.dirname(path))
+                self.tool._git_end = 0
+            return there(path)
+        with patch.object(self.tool, "GIT_AT_ONCE", 1), patch.object(os.path, "lexists", looking):
+            self.assertEqual(self.ask(bare=[none, *others]), self.tool.OUT_OF_TIME)
+        self.assertEqual(asked, [none])
+
+    def test_what_git_read_before_the_end_is_no_use(self):
+        bare = self.without_files(2)["bare"]
+        for repo in bare:
+            git(repo, "gc", "-q")  # packs: git maps them into memory, which moves the time
+        for root, _, files in os.walk(self.home):
+            for name in files:
+                os.utime(os.path.join(root, name), (5, 5))
+        with patch.object(self.tool, "GIT_AT_ONCE", 1), self.time_is_over_in_walk(1) as (_, calls):
+            self.assertIsNotNone(self.ask(bare=bare))
+        self.assertTrue(calls)
+        self.assertTrue(self.tool._own_reads(self.home))  # git did move some
+        self.assertEqual(self.scan()[1][CACHE]["last_used_epoch"], 5)
+
+    def test_a_slow_walk_gets_no_more_than_the_time_limit(self):
+        self.without_files()
+        self.ok("scan")
+        with self.slow_walk(), ends_within(10):
+            left = json.loads(self.ok("clean", "--json", "--time-limit", "2"))["left_alone"]
+        self.assertEqual({r["rel"]: r["reason"] for r in left}, {CACHE: self.tool.OUT_OF_TIME})
 
     def test_only_a_plan_shortens_the_time_of_git(self):
         repo, run, limits = self.clone(APP + "/clone"), subprocess.run, []

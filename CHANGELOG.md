@@ -8,7 +8,8 @@ The first version with a number to go by. What it can do now:
   your own files, and what it does not know.
 - Clean what rebuilds itself and was not used for some days: first a list, then only with your yes,
   and into the Trash where it can.
-- Leave alone what a running program uses and every folder with git work that is not saved elsewhere.
+- Leave alone what a running program uses and every folder with git work that is not saved
+  elsewhere; only a repository without files inside a cache counts as a download.
 - Watch the disk every day if you switch that on, and warn you before it is full.
 - Say why the disk is full again, how one thing grew over time, and which rule would be worth it.
 - Keep folders private: only their size shows, never what is in them.

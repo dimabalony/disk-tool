@@ -343,8 +343,8 @@ class OuterFolderTest(HomeTestCase):
         self.assertTrue(self.tool._shipped(path, name))
         real, opened, blocks = self.tool._open_plain, [], []
 
-        def ends(at_list, at_block):
-            """The time ends while a list is read, or while a block of the file is."""
+        def ends(at_list, at_block, end=math.inf):
+            """The time ends while a list is read, or while a block of the file is, or at `end`."""
             opened.clear()
             blocks.clear()
 
@@ -365,12 +365,16 @@ class OuterFolderTest(HomeTestCase):
                 f = MagicMock(wraps=f, read=reading)
                 f.__enter__.return_value = f
                 return f
-            with self.tool._git_until(math.inf), patch.object(self.tool, "_open_plain", opening):
+            with self.tool._git_until(end), patch.object(self.tool, "_open_plain", opening):
                 return self.tool._shipped(path, name)
         self.assertTrue(ends(0, 0))
         self.assertGreater(len(blocks), 3)
-        self.assertFalse(ends(1, 0))
-        self.assertEqual((opened.count("RECORD"), blocks[1:]), (1, []))
+        for lists in (1, 2):  # 2: the last one, so the hash is known
+            self.assertFalse(ends(lists, 0))
+            self.assertEqual(opened, ["RECORD"] * lists)
+        with patch.object(os, "scandir", wraps=os.scandir) as listed:
+            self.assertFalse(ends(0, 0, end=0))
+        self.assertEqual((listed.call_count, opened), (0, []))
         self.assertFalse(ends(0, 2))
         self.assertEqual(len(blocks), 2)
 

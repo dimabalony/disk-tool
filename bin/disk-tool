@@ -5200,6 +5200,8 @@ def _named_hashes(site, rel):
     """What the lists of the packages installed in the folder `site` say of the file `rel` in it:
     a hash for each that names it. A list that is a link, too long or damaged says nothing, and
     neither does one whose turn comes when the time for a plan is over."""
+    if _git_over():
+        return
     try:
         with os.scandir(site) as entries:
             lists = [os.path.join(e.path, "RECORD") for e in entries
@@ -5225,14 +5227,16 @@ def _shipped(path, rel):
     parts = rel.split("/")
     named = {said for n, folder in enumerate(parts[:-1], 1) if folder == "site-packages"
              for said in _named_hashes(os.path.join(path, *parts[:n]), "/".join(parts[n:]))}
-    if not named:
+    if not named or _git_over():
         return False
     digest = hashlib.sha256()
     try:
         with _open_plain(os.path.join(path, rel)) as f:
-            for block in iter(lambda: f.read(1 << 20), b""):
+            block = True
+            while block:
                 if _git_over():
                     return False
+                block = f.read(1 << 20)
                 digest.update(block)
     except OSError:
         return False

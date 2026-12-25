@@ -22,6 +22,7 @@ import itertools
 import json
 import math
 import os
+import platform
 import plistlib
 import re
 import shlex
@@ -41,7 +42,7 @@ import uuid
 from collections import namedtuple
 
 NAME = "disk-tool"  # the product name lives here and only here
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 ENV_HOME = NAME.upper().replace("-", "_") + "_HOME"  # measure another folder instead of ~
 
 MB = 1000 * 1000
@@ -643,6 +644,35 @@ def state_dir(home):
 
 def tool_dir():
     return os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+def tool_commit():
+    """The commit of the checkout this file is in, seven characters, or None. Read from
+    git's files: a Mac without git gets no window that offers to install it."""
+    def text(*parts):
+        with open(os.path.join(*parts)) as f:
+            return f.read().strip()
+    folder = os.path.join(tool_dir(), ".git")
+    try:
+        if not os.path.isdir(folder):  # a worktree: a file that names the folder
+            folder = os.path.join(tool_dir(), text(folder)[len("gitdir: "):])
+        head, common = text(folder, "HEAD"), folder
+        if os.path.exists(os.path.join(folder, "commondir")):
+            common = os.path.join(folder, text(folder, "commondir"))
+        if head.startswith("ref: "):
+            ref = head[len("ref: "):]
+            if os.path.exists(os.path.join(common, ref)):
+                head = text(common, ref)
+            else:
+                packed = [row.split() for row in text(common, "packed-refs").splitlines()]
+                head = next((row[0] for row in packed if row[1:] == [ref]), "")
+    except (OSError, ValueError):
+        return None
+    return head[:7] if re.fullmatch(r"[0-9a-f]{40,64}", head) else None
+
+
+def version_text(version, commit):
+    return f"{NAME} {version}" + (f" ({commit})" if commit else "")
 
 
 def _remove_temps(folder, name=None):
@@ -8762,13 +8792,17 @@ def _schedule_show(home, cron_ours, others, agents):
     return 0
 
 
-def cmd_schedule(args, home):
+def _refuse_other_home(args):
     args.home_given = args.home is not None or ENV_HOME in os.environ
     programs = (ENV_CRONTAB, ENV_LAUNCHCTL, ENV_CODESIGN, ENV_CC)
     if args.home_given and not all(os.environ.get(p) for p in programs):
         raise PolicyError("schedule writes your real crontab and launchd agents, so it does "
                           f"not take --home or ${ENV_HOME} (tests set "
                           + ", ".join("$" + p for p in programs) + ")")
+
+
+def cmd_schedule(args, home):
+    _refuse_other_home(args)
     if args.schedule_cmd == "check":
         return schedule_check(home)
     if getattr(args, "yes", False):
@@ -9306,6 +9340,9 @@ What it does
                                    it too: add /usr/sbin/cron under Full Disk Access
            `schedule check` says whether the schedule that is on now had full coverage in
            its last run: yes, no, or not known.
+  report   A short text to paste when something went wrong: versions, counts, sizes and
+           the lines of this tool where it stopped, without a single name from your disk.
+           It sends nothing.
 
 What it never does
   - It never opens or reads your files: it looks at sizes and dates only. The
@@ -9338,6 +9375,7 @@ Where it keeps its files
   Scans:       {state}
   Change log:  {changelog}
   Record:      {history}
+  Last crash:  {error}
   The tool:    {tool}
 
 How cleaning works
@@ -9371,6 +9409,7 @@ def cmd_explain(args, home):
                          min_free=WATCH_MIN_FREE_GB, max_drop=WATCH_MAX_DROP_GB,
                          max_item=WATCH_MAX_ITEM_GROWTH_GB, within=SUGGEST_WITHIN,
                          history=history_path(home), history_days=HISTORY_DAYS,
+                         error=last_error_path(home),
                          tag_length=len(CACHE_TAG_START),
                          watch_at=SCHEDULE_WATCH_AT, clean_at=SCHEDULE_CLEAN_AT,
                          tag=SCHEDULE_TAG,
@@ -9389,14 +9428,167 @@ def cmd_explain(args, home):
     return 0
 
 
+# ----------------------------------------------------------------------------- report
+
+# What a person pastes when something went wrong. An allow-list: each field is named here and
+# is a number or one of the tool's own words, also when a saved file holds something else.
+FAULT_PAGE = "https://github.com/dimabalony/disk-tool/issues/new?template=fault.yml"
+SCHEDULED_STEPS = ("scan", "watch", "clean", "clean --apply")
+_CODE_BLOCKS = {"<module>", "<lambda>", "<genexpr>", "<listcomp>", "<dictcomp>", "<setcomp>"}
+
+
+def last_error_path(home):
+    return os.path.join(state_dir(home), "last-error.json")
+
+
+def last_exit_path(home, step):
+    return os.path.join(state_dir(home), f"last-exit-{step.replace(' --', '-')}.json")
+
+
+def note_crash(home, command, exc):
+    """Keep what `report` shows of a crash: which error and which lines of this file, never
+    its text or any value. Never raises: the crash itself is what the person must see."""
+    lines, step = [], exc.__traceback__
+    while step:
+        code = step.tb_frame.f_code
+        if code.co_filename == main.__code__.co_filename:
+            lines.append([step.tb_lineno, code.co_name])
+        step = step.tb_next
+    with contextlib.suppress(Exception):
+        _write_json(last_error_path(home), {
+            "at_epoch": time.time(), "version": VERSION, "commit": tool_commit(),
+            "command": command, "type": type(exc).__name__,
+            "errno": errno.errorcode.get(exc.errno) if isinstance(exc, OSError) else None,
+            "lines": lines})
+
+
+def note_exit(home, step, by, code):
+    """Keep the exit code of a run that a schedule started: cron and launchd drop it. One
+    file per step, so runs at the same time lose nothing. Never raises."""
+    with contextlib.suppress(Exception):
+        _write_json(last_exit_path(home, step),
+                    {"by": by, "exit": code if type(code) is int else 0 if code is None else 1})
+
+
+def _saved(path):
+    """A saved file, {} when there is none or it is damaged. Says nothing: a message would
+    name the path."""
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            data = _read_json(path)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _is_number(n):
+    return type(n) in (int, float) and 0 <= n < 1e15
+
+
+def _allowed(word, words):
+    return word if isinstance(word, str) and word in words else "other"
+
+
+def _report_scan(home):
+    path = os.path.join(state_dir(home), "latest.json")
+    scan = _saved(path)
+    if not scan:
+        return ["Last scan: " + ("damaged" if os.path.lexists(path) else "none")]
+    seconds, complete = scan.get("seconds"), scan.get("complete")
+    out = ["Last scan: took " + (f"{seconds:.1f} s" if _is_number(seconds) else "not known")
+           + (", complete" if complete is True else ", not complete" if complete is False else "")]
+    for kind in KINDS:
+        rows = [r for r in scan["items"] if r["kind"] == kind]
+        if rows:
+            out.append(f"  {kind}: {len(rows)} item{'s' if len(rows) != 1 else ''}, "
+                       + fmt_bytes(sum(map(_disk, rows))))
+    reasons = collections.Counter()
+    for r in scan.get("not_measured", []):
+        reasons[_allowed(r["reason"], NOT_MEASURED_TEXT)] += int(r.get("count", 1))
+    n = sum(reasons.values())
+    why = ", ".join(f"{reason} {reasons[reason]}" for reason in [*NOT_MEASURED_TEXT, "other"]
+                    if reasons[reason])
+    return out + [f"Not measured: {n} folder{'s' if n != 1 else ''}" + (f" ({why})" if n else "")]
+
+
+def _report_schedule(args, home):
+    """Which way a schedule runs the tool. For another home than your own it does not ask."""
+    try:
+        _refuse_other_home(args)
+        ways = ["cron"] * any(map(_is_ours, read_crontab())) + ["launchd"] * bool(agents_there(home))
+    except PolicyError:
+        return "not known"
+    return ", ".join(["on"] + ways) if ways else "off"
+
+
+def _report_exits(home):
+    runs = {step: _saved(last_exit_path(home, step)).get("exit") for step in SCHEDULED_STEPS}
+    return ", ".join(f"{step} exit {code}" for step, code in runs.items()
+                     if type(code) is int) or "none"
+
+
+def _report_crash(home):
+    path = last_error_path(home)
+    crash = _saved(path)
+    if not crash:
+        return ["Last crash: " + ("damaged" if os.path.lexists(path) else "none")]
+    errors = {name for module in [globals(), *map(vars, list(sys.modules.values()))]
+              for name, value in list(module.items())
+              if isinstance(value, type) and issubclass(value, BaseException)}
+    code = crash.get("errno")
+    text = "Last crash: " + _allowed(crash.get("type"), errors)
+    if code in errno.errorcode.values():
+        text += " " + code
+    text += " in " + _allowed(crash.get("command"), COMMANDS)
+    if _is_number(crash.get("at_epoch")):
+        days = days_since(crash["at_epoch"])
+        text += f", {days} day{'s' if days != 1 else ''} ago"
+    version, commit = crash.get("version"), crash.get("commit")
+    if isinstance(version, str) and re.fullmatch(r"[0-9]+(\.[0-9]+)*", version):
+        text += ", " + version_text(version, commit if isinstance(commit, str) and re.fullmatch(
+            "[0-9a-f]{7}", commit) else None)
+    with open(os.path.realpath(__file__), encoding="utf-8") as f:
+        ours = _CODE_BLOCKS.union(re.findall(r"^\s*def (\w+)", f.read(), re.MULTILINE))
+    lines = crash.get("lines")
+    return [text] + [f"  line {row[0]} in {row[1]}" for row in
+                     (lines if isinstance(lines, list) else [])
+                     if isinstance(row, list) and len(row) == 2 and type(row[0]) is int
+                     and _allowed(row[1], ours) == row[1]]
+
+
+def cmd_report(args, home):
+    system = os.uname()
+    usage = shutil.disk_usage(home)
+    print("\n".join([
+        version_text(VERSION, tool_commit()),
+        f"macOS {platform.mac_ver()[0] or 'not known'}, "
+        f"Python {'.'.join(map(str, sys.version_info[:3]))}, "
+        f"{_allowed(system.machine, ('arm64', 'x86_64'))} processor",
+        f"Disk: {round(usage.total / GB)} GB, {round(usage.free / GB)} GB free",
+        *_report_scan(home),
+        "Schedule: " + _report_schedule(args, home),
+        "Last scheduled runs: " + _report_exits(home),
+        *_report_crash(home)]))
+    sys.stdout.flush()
+    print(f"\nNothing was sent. To tell us, paste the text above into {FAULT_PAGE}",
+          file=sys.stderr)
+    return 0
+
+
 # ----------------------------------------------------------------------------- main
+
+COMMANDS = {"scan": cmd_scan, "explain": cmd_explain, "policy": cmd_policy, "clean": cmd_clean,
+            "private": cmd_private, "watch": cmd_watch, "why": cmd_why, "history": cmd_history,
+            "suggest": cmd_suggest, "undecided": cmd_undecided, "schedule": cmd_schedule,
+            "report": cmd_report}
+
 
 def main(argv=None):
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--home", help=f"folder to treat as home (default: ~ or ${ENV_HOME})")
     parser = argparse.ArgumentParser(
         prog=NAME, description="See what fills your home folder, and clean what rebuilds itself.")
-    parser.add_argument("--version", action="version", version=f"{NAME} {VERSION}")
+    parser.add_argument("--version", action="version", version=version_text(VERSION, tool_commit()))
     sub = parser.add_subparsers(dest="cmd", metavar="command")
     sub.required = True
 
@@ -9528,17 +9720,38 @@ def main(argv=None):
     q.add_argument("--yes", action="store_true", help="really do it")
     q.add_argument("--plan", metavar="ID", help=plan_help)
 
+    sub.add_parser("report", parents=[common],
+                   help="a text without any name from your disk, to tell us about a fault")
+
     args = parser.parse_args(argv)
     args.argv = list(argv) if argv is not None else None
+    by = "terminal"
     if getattr(args, "time_limit", 0) is None:
-        args.time_limit = DEFAULT_TIME_LIMIT if run_by() == "terminal" else SCHEDULED_TIME_LIMIT
+        by = run_by()
+        args.time_limit = DEFAULT_TIME_LIMIT if by == "terminal" else SCHEDULED_TIME_LIMIT
     _damaged.clear()
     _leave_read_times()
     home = resolve_home(args.home)
-    handler = {"scan": cmd_scan, "explain": cmd_explain, "policy": cmd_policy,
-               "clean": cmd_clean, "private": cmd_private, "watch": cmd_watch, "why": cmd_why,
-               "history": cmd_history, "suggest": cmd_suggest, "undecided": cmd_undecided,
-               "schedule": cmd_schedule}[args.cmd]
+    code = 1
+    try:
+        code = _command(args, home)
+        return code
+    except KeyboardInterrupt:
+        code = 130
+        raise
+    except SystemExit as exc:
+        code = exc.code
+        raise
+    except Exception as exc:
+        note_crash(home, args.cmd, exc)
+        raise
+    finally:
+        if by != "terminal" and getattr(args, "log", None) is None:
+            step = "clean --apply" if args.cmd == "clean" and args.apply else args.cmd
+            note_exit(home, step, by, code)
+
+
+def _command(args, home):
     try:
         private = args.cmd == "private" and args.private_cmd != "list"
         clean = args.cmd == "clean" and args.log is None
@@ -9561,7 +9774,7 @@ def main(argv=None):
             if args.cmd == "scan" or args.cmd == "watch" and args.log is None:
                 args.folders = load_private(home)
                 args.lock = lock
-            return handler(args, home)
+            return COMMANDS[args.cmd](args, home)
     except PolicyError as exc:
         print(f"{NAME}: {exc}", file=sys.stderr)
         return 2

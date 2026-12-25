@@ -96,8 +96,8 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
    - A git worktree made with `git worktree add` is *ask* until you name it
      (`policy set git-worktree clean`, 60 days unless you give `--older-than-days`).
      Then it is offered only when it is not locked, nothing in it is uncommitted, staged
-     or untracked, it holds no ignored files beyond build output and marked caches (a `.env` or a key
-     file keeps it, inside those too), no file is marked assume-unchanged or
+     or untracked, it holds no ignored files beyond build output and marked caches (a `.env`, a key
+     file or another git project keeps it, inside those too), no file is marked assume-unchanged or
      skip-worktree, its branch has a remote-tracking upstream with every commit (as far
      as this Mac knows: git does not ask the server), no other commit was made in it and left
      there, and no commit or file changed for N days. Its repository must be inside your home

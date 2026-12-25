@@ -3,6 +3,7 @@ pushed and nothing changed for the rule's days; removed with `git worktree remov
 
 import json
 import os
+import shutil
 import subprocess
 import time
 import unittest
@@ -325,6 +326,53 @@ class WorktreeTest(HomeTestCase):
         self.assertIn("would be lost, such as build", left["Developer/file"])
         self.assertIn("build/.env", left["Developer/envin"])
         self.assertIn("another git project", left["Developer/nested"])
+
+    def scratch(self, name):
+        """A folder git ignores in a worktree, marked as a cache."""
+        self.run_tool("policy", "set", "marked-cache", "clean")
+        self.worktree(name)
+        self.commit_file(name, ".gitignore", ".scratch/\n")
+        self.write(f"Developer/{name}/.scratch/CACHEDIR.TAG", 1)
+        folder = os.path.join(self.home, "Developer", name, ".scratch")
+        with open(folder + "/CACHEDIR.TAG", "w") as f:
+            f.write("Signature: 8a477f597d28d172789f06886806bc55\n")
+        return folder
+
+    def repository_in(self, folder, kind):
+        """With the only copy of a commit."""
+        repo = os.path.join(folder, "deep", "repo")
+        git(self.outside, "clone", "-q", self.app, repo)
+        git(repo, "commit", "-q", "--allow-empty", "-m", "only here")
+        if kind == "bare":
+            git(folder, "clone", "-q", "--bare", repo, "backup.git")
+            shutil.rmtree(folder + "/deep")
+        if kind == "damaged":  # git does not see it any more, but its commits are there
+            os.unlink(repo + "/.git/HEAD")
+
+    def test_a_repository_in_a_marked_folder(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        self.scratch("ok")
+        for kind in ("bare", "ordinary", "damaged"):
+            self.repository_in(self.scratch(kind), kind)
+        remove, left = self.plan()
+        self.assertEqual(remove, ["Developer/ok"])
+        for kind in ("bare", "ordinary", "damaged"):
+            self.assertIn("it holds another git project", left["Developer/" + kind])
+
+    def test_a_repository_in_a_marked_folder_directly_before_the_removal(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        kinds = {self.scratch(kind): kind for kind in ("bare", "ordinary", "damaged")}
+        self.assertEqual(len(self.plan()[0]), 3)
+        self.run_tool("clean")
+        remove = self.tool.remove_worktree
+
+        def late(home, path, *more):  # after the last time anything is measured
+            self.repository_in(path + "/.scratch", kinds[path + "/.scratch"])
+            return remove(home, path, *more)
+        with patch.object(self.tool, "remove_worktree", late):
+            out = self.run_tool("clean", "--apply")[1]
+        self.assertEqual([kind for folder, kind in kinds.items() if not os.path.isdir(folder)], [])
+        self.assertEqual(out.count("it holds another git project"), 3, out)
 
     def test_a_commit_that_only_the_worktree_remembers(self):
         self.run_tool("policy", "set", "git-worktree", "clean")

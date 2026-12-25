@@ -778,6 +778,18 @@ class OuterFolderTest(HomeTestCase):
         for rel in (CACHE, "Library/Caches/com.other"):
             self.assertEqual(items[rel]["last_used_epoch"], 5, rel)
 
+    def test_asking_git_is_no_use_of_what_a_repository_borrows(self):
+        source, other = self.clone("elsewhere/clone"), "Library/Caches/com.\u00fc \"other\"\t\\"
+        store = self.mkdir(other) + "/store.git"
+        git(self.home, "clone", "-q", "--bare", said(source, "remote", "get-url", "origin"), store)
+        git(store, "gc", "-q")
+        git(self.home, "clone", "-q", "--shared", store, self.mkdir(APP) + "/clone")
+        for root, _, files in os.walk(self.home):
+            for name in files:
+                os.utime(os.path.join(root, name), (5, 5))
+        self.tool.git_check(self.home, f"{self.home}/{APP}", [f"{self.home}/{APP}/clone"])
+        self.assertEqual(self.scan()[1][other]["last_used_epoch"], 5)
+
     def test_a_folder_name_with_an_accent_of_its_own(self):
         outer = APP + ".cafe\u0301"  # two characters, which git may write as one
         self.clone(outer + "/clone")

@@ -578,7 +578,11 @@ def _noting_git_reads(home):
                 if os.path.lexists(os.path.join(git_dir, "objects/info/alternates")):  # it borrows
                     for line in (_git(git_dir, "count-objects", "-v") or "").split("\n"):
                         if line.startswith("alternate: "):
-                            known(files(os.path.realpath(line[len("alternate: "):])))
+                            lent = line[len("alternate: "):]
+                            if lent[:1] == '"':  # with special letters, as C writes them
+                                lent = os.fsdecode(os.fsencode(lent[1:-1]).decode(
+                                    "unicode_escape").encode("latin-1"))
+                            known(files(os.path.realpath(lent)))
         listed = _git(repo, "ls-files", "-v", "-s", "-z") if repo else ""
         known(os.path.join(repo, entry.partition("\t")[2])
               for entry in (listed or "").split("\0") if entry)
@@ -5157,7 +5161,7 @@ def _submodule_problem(path, listed, checked=()):
 def _ignored_problem(path, entries, checked=()):
     """Why the ignored files of a worktree or a repository would be lost with it, or None.
     entries: the `!!` paths of `git status`. checked: the repositories in it that git_check asks
-    on their own, so they are no reason here; `git worktree remove` asks nobody about them.
+    on their own, so they are no reason here; none for a worktree, as nobody asks about those in it.
     Inconclusive means a reason."""
     dirs = []
     for rel in entries:
@@ -5207,7 +5211,16 @@ def _ignored_problem(path, entries, checked=()):
         if _may_be_needed(path, f):
             return (f"it holds {f}, which git ignores and a person may still need; remove "
                     "it yourself if it is not needed")
-    return None
+    # git shows no repository without files, nor one that is damaged
+    unread = []
+    for top in () if checked else dirs:
+        for folder, folders, names in os.walk(os.path.join(path, top), onerror=unread.append):
+            held = {name.lower() for name in folders + names}
+            if (".git" in held and _is_repository(folder) is not False
+                    or {"head", "objects", "refs"} <= held):
+                return (f"it holds another git project, {os.path.relpath(folder, path)}, in a "
+                        "folder git ignores")
+    return "could not look inside all that git ignores in it" if unread else None
 
 
 def _private_problem(home, path, private, what):
@@ -9148,8 +9161,8 @@ What it does
            names it (`{name} policy set git-worktree clean`, 60 days unless you say),
            and only when it is not locked, everything in it is committed and pushed to a
            remote-tracking branch (as far as this Mac knows: git does not ask the server),
-           and it holds no ignored files beyond build output and marked caches (no .env or
-           key file, inside those either); `git worktree remove` removes it.
+           and it holds no ignored files beyond build output and marked caches (no .env, key
+           file or other git project, inside those either); `git worktree remove` removes it.
            Git work inside a folder keeps the whole folder, whichever rule would clean it
            (a cache, a part of one, an app's data, a chat folder, one you name): changes,
            a stash, commits that are not pushed, are on no branch or are only in the

@@ -7,9 +7,20 @@ set -eu
 
 NAME=disk-tool
 DEST="$HOME/.local/share/$NAME"
-SKILL_LINK="$HOME/.claude/skills/$NAME"
+TARGET="$DEST/skills/$NAME"
+CLAUDE_LINK="$HOME/.claude/skills/$NAME"  # where Claude Code looks
+AGENTS_LINK="$HOME/.agents/skills/$NAME"  # where Codex looks
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/$NAME"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/$NAME"
+
+# a link this script made, also when the home folder had another path then
+ours() {
+  [ -L "$1" ] || return 1
+  case "$(readlink "$1")" in
+    "$TARGET" | */.local/share/"$NAME"/skills/"$NAME") return 0 ;;
+  esac
+  return 1
+}
 
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 DEST_REAL=$(cd "$DEST" 2>/dev/null && pwd -P || echo "$DEST")
@@ -69,12 +80,20 @@ if [ "${1:-}" = "--uninstall" ]; then
          exit 1 ;;
     esac
   fi
-  if [ -L "$SKILL_LINK" ]; then
-    rm "$SKILL_LINK"
-    echo "removed the skill link $SKILL_LINK"
-  elif [ -e "$SKILL_LINK" ]; then
-    echo "left $SKILL_LINK alone: it is not a link this script made"
-  fi
+  for link in "$CLAUDE_LINK" "$AGENTS_LINK"; do
+    if ours "$link"; then
+      if rm "$link"; then
+        echo "removed the skill link $link"
+        above=$(dirname "$link")
+        # only when they are empty
+        rmdir "$above" 2>/dev/null && rmdir "$(dirname "$above")" 2>/dev/null || :
+      else
+        echo "could not remove $link" >&2
+      fi
+    elif [ -e "$link" ] || [ -L "$link" ]; then
+      echo "left $link alone: it is not a link this script made"
+    fi
+  done
   for dir in "$CONFIG" "$STATE"; do
     if [ -d "$dir" ]; then
       if [ "$dir" = "$STATE" ] && [ -f "$dir/cleans.jsonl" ]; then
@@ -99,7 +118,9 @@ fi
 
 if ! command -v python3 >/dev/null 2>&1 ||
    ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
-  echo "needs python3 3.9 or newer. On macOS: xcode-select --install" >&2
+  echo "needs python3 3.9 or newer. It comes with Apple's Command Line Tools: if a window" >&2
+  echo "asks to install them, click Install, wait until it is done and run this again." >&2
+  echo "No window? Run: xcode-select --install" >&2
   exit 1
 fi
 
@@ -107,21 +128,33 @@ chmod +x "$DEST/bin/$NAME"
 "$DEST/bin/$NAME" --version >/dev/null
 echo "checked $DEST/bin/$NAME runs ($(python3 --version 2>&1))"
 
-mkdir -p "$(dirname "$SKILL_LINK")"
-TARGET="$DEST/skills/$NAME"
-if [ -L "$SKILL_LINK" ] && [ "$(readlink "$SKILL_LINK")" = "$TARGET" ]; then
-  echo "skill already linked: $SKILL_LINK"
-elif [ -L "$SKILL_LINK" ]; then
-  ln -sfn "$TARGET" "$SKILL_LINK"
-  echo "relinked the skill: $SKILL_LINK -> $TARGET"
-elif [ -e "$SKILL_LINK" ]; then
-  echo "$SKILL_LINK exists and is not a link; left it alone. Move it away and run again." >&2
-  exit 1
-else
-  ln -s "$TARGET" "$SKILL_LINK"
-  echo "linked the skill: $SKILL_LINK -> $TARGET"
-fi
+problem=0
+for link in "$CLAUDE_LINK" "$AGENTS_LINK"; do
+  if [ -L "$link" ] && [ "$(readlink "$link")" = "$TARGET" ]; then
+    echo "skill already linked: $link"
+  elif ours "$link"; then
+    if ln -sfn "$TARGET" "$link"; then
+      echo "relinked the skill: $link -> $TARGET"
+    else
+      echo "could not link $link" >&2
+      problem=1
+    fi
+  elif [ -e "$link" ] || [ -L "$link" ]; then
+    echo "$link is not a link this script made; left it alone." >&2
+    echo "Move it away and run this again to have the skill there." >&2
+    problem=1
+  elif mkdir -p "$(dirname "$link")" && ln -s "$TARGET" "$link"; then
+    echo "linked the skill: $link -> $TARGET"
+  else
+    echo "could not link $link" >&2
+    problem=1
+  fi
+done
 
 echo
-echo "Installed. Nothing runs in the background. Next: ask Claude Code \"what's on my disk?\""
-echo "(a new Claude Code session picks up the skill; or run $DEST/bin/$NAME explain)"
+echo "Installed. Nothing runs in the background. Next: ask your agent \"what's on my disk?\""
+echo "(a new session of Claude Code or Codex picks up the skill; or run $DEST/bin/$NAME explain)"
+if [ "$problem" != 0 ]; then
+  echo "One place for the skill is missing: see above." >&2
+fi
+exit "$problem"

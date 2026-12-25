@@ -3,11 +3,13 @@ pushed and nothing changed for the rule's days; removed with `git worktree remov
 
 import json
 import os
+import shutil
 import subprocess
 import time
 import unittest
+from unittest.mock import patch
 
-from helpers import HAS_GIT, HomeTestCase, git
+from helpers import HAS_GIT, HomeTestCase, ends_within, git
 
 
 @unittest.skipUnless(HAS_GIT, "needs git")
@@ -51,6 +53,81 @@ class WorktreeTest(HomeTestCase):
         data = json.loads(out)
         return ([r["rel"] for r in data["remove"]],
                 {r["rel"]: r["reason"] for r in data["left_alone"]})
+
+    def test_another_worktree_at_the_same_place_stays(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        path = self.worktree("one")
+        self.assertEqual(self.plan()[0], ["Developer/one"])
+        self.run_tool("clean")
+        git(self.app, "worktree", "remove", path)
+        git(self.app, "worktree", "add", "-q", path, "one")  # the same commit and branch
+        self.assertIn("it was replaced since the dry run", self.run_tool("clean", "--apply")[1])
+        self.assertTrue(os.path.isdir(path))
+
+    def test_out_of_time_before_git_is_asked(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        self.worktree("one")
+        self.worktree("two")
+        calls = self.out_of_time_after("worktree_check")
+        remove, left = self.plan()
+        self.assertEqual((len(calls), len(remove)), (1, 1))
+        self.assertEqual(set(left.values()), {self.tool.OUT_OF_TIME})
+
+    def test_a_slow_git_gets_no_more_than_the_time_limit(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        self.worktree("one")
+        self.run_tool("scan")
+        with self.slow_git(), ends_within(10):
+            data = json.loads(self.run_tool("clean", "--json", "--time-limit", "1")[1])
+        self.assertEqual({r["rel"]: r["reason"] for r in data["left_alone"]},
+                         {"Developer/one": self.tool.OUT_OF_TIME})
+
+    def test_the_removal_has_the_time_it_needs(self):
+        """The time limit is for the plan: git is not stopped while it checks once more and
+        deletes."""
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        self.worktree("one")
+        self.plan()
+        remove, run, limits = self.tool.remove_worktree, subprocess.run, []
+
+        def spy(argv, **more):
+            if argv[0] == "git":
+                limits.append(more["timeout"])
+            return run(argv, **more)
+
+        def removed(*args):
+            with patch.object(self.tool.subprocess, "run", spy):
+                return remove(*args)
+        with patch.object(self.tool, "remove_worktree", removed):
+            out = self.run_tool("clean", "--apply", "--time-limit", "50")[1]
+        self.assertIn("git worktree remove", out)
+        self.assertEqual((set(limits[:-1]), limits[-1]), ({60}, 3600))
+
+    def test_the_record_names_what_a_clean_removed(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        self.worktree("one")
+        self.plan()
+        self.assertIn("git worktree remove", self.run_tool("clean", "--apply")[1])
+        self.run_tool("watch", "--no-notify", "--min-free-gb", "0", "--max-drop-gb", "9999")
+        cleaned, = self.tool.read_history(self.home)[-1]["cleaned"]
+        self.assertEqual((cleaned["path"], cleaned["id"], cleaned["rule"]["name"]),
+                         ("~/Developer/one", "git-worktree", "git-worktree"))
+        self.assertIn("cleaned by this tool", self.run_tool("history", "~/Developer/one")[1])
+
+    def test_another_worktree_after_the_last_look_stays(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        path, check_again = self.worktree("one"), self.tool.check_again
+        self.assertEqual(self.plan()[0], ["Developer/one"])
+        self.run_tool("clean")
+
+        def swapped(*args, **how):
+            reason = check_again(*args, **how)
+            git(self.app, "worktree", "remove", path)
+            git(self.app, "worktree", "add", "-q", path, "one")
+            return reason
+        with patch.object(self.tool, "check_again", swapped):
+            self.assertIn("it was replaced since the dry run", self.run_tool("clean", "--apply")[1])
+        self.assertTrue(os.path.isdir(path))
 
     def test_only_a_clean_pushed_old_worktree_is_a_candidate(self):
         self.run_tool("policy", "set", "git-worktree", "clean")  # 60 days by default
@@ -280,6 +357,91 @@ class WorktreeTest(HomeTestCase):
         self.assertIn("build/.env", left["Developer/envin"])
         self.assertIn("another git project", left["Developer/nested"])
 
+    def test_a_pipe_where_its_repository_names_it(self):
+        path = self.worktree("one")
+        os.unlink(self.app + "/.git/worktrees/one/gitdir")
+        os.mkfifo(self.app + "/.git/worktrees/one/gitdir")
+        with ends_within(20):
+            self.assertEqual(self.tool.worktree_check(self.home, path)[0],
+                             "its repository does not list it as a worktree")
+
+    def scratch(self, name):
+        """A folder git ignores in a worktree, marked as a cache."""
+        self.run_tool("policy", "set", "marked-cache", "clean")
+        self.worktree(name)
+        self.commit_file(name, ".gitignore", ".scratch/\n")
+        self.write(f"Developer/{name}/.scratch/CACHEDIR.TAG", 1)
+        folder = os.path.join(self.home, "Developer", name, ".scratch")
+        with open(folder + "/CACHEDIR.TAG", "w") as f:
+            f.write("Signature: 8a477f597d28d172789f06886806bc55\n")
+        return folder
+
+    KINDS = ("bare", "ordinary", "damaged", "damaged-bare")
+
+    def repository_in(self, folder, kind):
+        """With the only copy of a commit."""
+        repo = os.path.join(folder, "deep", "repo")
+        git(self.outside, "clone", "-q", self.app, repo)
+        git(repo, "commit", "-q", "--allow-empty", "-m", "only here")
+        head = repo + "/.git/HEAD"
+        if "bare" in kind:
+            git(folder, "clone", "-q", "--bare", repo, "backup.git")
+            shutil.rmtree(folder + "/deep")
+            head = folder + "/backup.git/HEAD"
+        if "damaged" in kind:  # git does not see it any more, but its commits are there
+            os.unlink(head)
+
+    def test_a_repository_in_a_marked_folder(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        self.scratch("ok")
+        for kind in self.KINDS:
+            self.repository_in(self.scratch(kind), kind)
+        remove, left = self.plan()
+        self.assertEqual(remove, ["Developer/ok"])
+        for kind in self.KINDS:
+            self.assertIn("it holds another git project", left["Developer/" + kind])
+
+    def test_a_repository_in_a_marked_folder_directly_before_the_removal(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        kinds = {self.scratch(kind): kind for kind in self.KINDS}
+        self.assertEqual(len(self.plan()[0]), len(kinds))
+        self.run_tool("clean")
+        remove = self.tool.remove_worktree
+
+        def late(home, path, *more):  # after the last time anything is measured
+            self.repository_in(path + "/.scratch", kinds[path + "/.scratch"])
+            return remove(home, path, *more)
+        with patch.object(self.tool, "remove_worktree", late):
+            out = self.run_tool("clean", "--apply")[1]
+        self.assertEqual([kind for folder, kind in kinds.items() if not os.path.isdir(folder)], [])
+        self.assertEqual(out.count("it holds another git project"), len(kinds), out)
+
+    def test_a_commit_that_only_the_worktree_remembers(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        self.worktree("looked")
+        done = self.worktree("done")
+        self.assertEqual(self.plan()[0], ["Developer/done", "Developer/looked"])
+        git(done, "commit", "-q", "--allow-empty", "-m", "left")
+        git(done, "reset", "-q", "--hard", "HEAD~1")
+        remove, left = self.plan()
+        self.assertEqual(remove, ["Developer/looked"])
+        self.assertIn("it made commit ", left["Developer/done"])
+        self.assertIn("`git reflog worktrees/done/HEAD` shows it", left["Developer/done"])
+
+    def test_files_in_the_folder_of_a_submodule_without_a_checkout(self):
+        self.run_tool("policy", "set", "git-worktree", "clean")
+        done = self.worktree("done")
+        head = subprocess.run(["git", "-C", done, "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+        git(done, "update-index", "--add", "--cacheinfo", f"160000,{head},lib")
+        git(done, "commit", "-q", "-m", "a submodule")
+        git(done, "push", "-q")
+        self.assertEqual(self.plan()[0], ["Developer/done"])
+        self.write("Developer/done/lib/notes", 10)
+        remove, left = self.plan()
+        self.assertEqual(remove, [])
+        self.assertIn("it holds files in lib, the folder of a submodule", left["Developer/done"])
+
     def test_a_locked_worktree_stays(self):
         self.run_tool("policy", "set", "git-worktree", "clean")
         done = self.worktree("done")
@@ -297,21 +459,22 @@ class WorktreeTest(HomeTestCase):
         rc, out = self.run_tool("clean", "--json")
         row = json.loads(out)["remove"][0]
         planned = {"upstream": row["upstream"], "head": row["head"]}
+        known = self.tool.thing_identity(done)
         # what changed after the plan was made: each one alone keeps the worktree
         self.write("Developer/done/node_modules/dep/.env", 10)
-        how, why, partly = self.tool.remove_worktree(self.home, done, planned)
+        how, why, partly = self.tool.remove_worktree(self.home, done, known, planned)
         self.assertEqual((how, partly), (None, False))
         self.assertIn("node_modules/dep/.env", why)
         os.unlink(os.path.join(done, "node_modules/dep/.env"))
         git(self.app, "worktree", "lock", done)
-        how, why, _partly = self.tool.remove_worktree(self.home, done, planned)
+        how, why, _partly = self.tool.remove_worktree(self.home, done, known, planned)
         self.assertIn("locked", why)
         git(self.app, "worktree", "unlock", done)
-        how, why, _partly = self.tool.remove_worktree(self.home, done,
+        how, why, _partly = self.tool.remove_worktree(self.home, done, known,
                                                       dict(planned, head="0" * 40))
         self.assertIn("changed since the dry run", why)
         self.assertTrue(os.path.isdir(done))
-        how, why, _partly = self.tool.remove_worktree(self.home, done, planned)
+        how, why, _partly = self.tool.remove_worktree(self.home, done, known, planned)
         self.assertEqual(how, "git worktree remove", why)
         self.assertFalse(os.path.exists(done))
 
@@ -373,13 +536,13 @@ class WorktreeTest(HomeTestCase):
 
     def test_key_names_match_whatever_their_case(self):
         self.run_tool("policy", "set", "git-worktree", "clean")
-        for name, key in (("upper", "SERVER.PEM"), ("env", ".ENV"), ("ok", "Index.js")):
+        for name, key in (("upper", "SERVER.KEY"), ("env", ".ENV"), ("ok", "Index.js")):
             self.worktree(name)
             self.commit_file(name, "package.json")
             self.write(f"Developer/{name}/node_modules/dep/{key}", 10)
         remove, left = self.plan()
         self.assertEqual(remove, ["Developer/ok"])
-        self.assertIn("SERVER.PEM", left["Developer/upper"])
+        self.assertIn("SERVER.KEY", left["Developer/upper"])
         self.assertIn(".ENV", left["Developer/env"])
 
     def test_a_local_branch_upstream_is_not_a_push(self):
@@ -397,8 +560,9 @@ class WorktreeTest(HomeTestCase):
         rc, out = self.run_tool("clean", "--json")
         row = json.loads(out)["remove"][0]
         planned = {"upstream": row["upstream"], "head": row["head"]}
+        known = self.tool.thing_identity(done)
         # right before removal: the admin folder is inside a private folder now
-        how, why, _partly = self.tool.remove_worktree(self.home, done, planned,
+        how, why, _partly = self.tool.remove_worktree(self.home, done, known, planned,
                                                       ["Developer/app"])
         self.assertIsNone(how)
         self.assertIn("its folder in the repository is or holds a private folder", why)

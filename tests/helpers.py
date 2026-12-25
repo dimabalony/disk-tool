@@ -6,10 +6,13 @@ import importlib.util
 import io
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
+import types
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(ROOT, "bin", "disk-tool")
@@ -24,6 +27,20 @@ def load_tool():
         setattr(module, name, "/nonexistent/" + name.lower())  # never the real programs
     module.DOCKER_PLACES = ()  # never the real docker: tests set DISK_TOOL_DOCKER to a fake
     return module
+
+
+@contextlib.contextmanager
+def ends_within(seconds):
+    """Fail instead of waiting for ever, as on a pipe that nobody writes to."""
+    def late(*_):
+        raise AssertionError(f"still waiting after {seconds} seconds")
+    before = signal.signal(signal.SIGALRM, late)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
 
 
 class HomeTestCase(unittest.TestCase):
@@ -52,6 +69,7 @@ class HomeTestCase(unittest.TestCase):
             else:
                 os.environ[key] = value
         self.tool = load_tool()
+        self.lsof()  # answers, and nothing uses the home folder
         self.tool._volume_used = lambda home: (None, {})  # keep live swap changes out of test scans
 
     @staticmethod
@@ -96,6 +114,11 @@ class HomeTestCase(unittest.TestCase):
                 os.utime(os.path.join(root, name), (t, t))
         os.utime(top, (t, t))
 
+    def read_on(self, rel, day):
+        """As if the file was read `day` days from the real now, and macOS noted it."""
+        path = os.path.join(self.home, rel)
+        os.utime(path, (time.time() + day * 86400, os.lstat(path).st_mtime))
+
     def close(self, path):
         """Let nobody look at `path`, while the folder around it lists it as before."""
         subprocess.run(["/bin/chmod", "+a", "everyone deny readattr", path], check=True)
@@ -111,6 +134,31 @@ class HomeTestCase(unittest.TestCase):
             f.write("cat <<'EOF'\n" + "\n".join(lines) + f"\nEOF\nexit {code}\n")
         os.chmod(path, 0o755)
         self.tool.LSOF = path
+
+    def out_of_time_after(self, name):
+        """Once the first call of the tool's function `name` has answered, every time limit is
+        over. Returns a list that gets one entry per call."""
+        real, calls, clock = getattr(self.tool, name), [], types.SimpleNamespace(**vars(time))
+        clock.monotonic = lambda: time.monotonic() + (10 ** 6 if calls else 0)
+
+        def called(*args, **kwargs):
+            answer = real(*args, **kwargs)
+            calls.append(args)
+            return answer
+
+        for attr, value in (("time", clock), (name, called)):
+            patcher = patch.object(self.tool, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return calls
+
+    def slow_git(self):
+        """A git that takes 30 seconds for every answer, for as long as the `with` lasts."""
+        folder = tempfile.mkdtemp(dir=self.tmp.name)
+        with open(os.path.join(folder, "git"), "w") as f:
+            f.write("#!/bin/sh\nexec /bin/sleep 30\n")
+        os.chmod(f.name, 0o755)
+        return patch.dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"])
 
     def waits(self):
         """A list that gets, for each folder that does not answer, how long the scan waited

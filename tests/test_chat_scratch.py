@@ -125,7 +125,7 @@ class ChatScratchTest(HomeTestCase):
         self.tool.LOOK_MAX_AGE = 0
         self.assertEqual(self.plan()[0], {"com.example.old"})
         with open(self.tool.LSOF + ".calls") as f:
-            self.assertEqual(len(f.readlines()), 1 + 1)  # a failed look is not tried again
+            self.assertEqual(len(f.readlines()), 1 + 3)  # a failed look is tried again twice
 
     def test_one_look_per_run_and_none_without_the_rule(self):
         for n in range(5):
@@ -235,16 +235,16 @@ class ChatScratchTest(HomeTestCase):
     def test_a_slow_look_is_not_old_when_it_arrives(self):
         self.tool.LOOK_MAX_AGE, looks, now = 5, [], [0]
         with patch.object(self.tool, "files_in_use", lambda: (looks.append(None), now.append(
-                now[-1] + 20), [])[2]), patch.object(self.tool.time, "monotonic", lambda: now[-1]):
+                now[-1] + 20), ([], True))[2]), patch.object(self.tool.time, "monotonic", lambda: now[-1]):
             in_use = self.tool.in_use_check()
             for _ in range(3):
                 self.assertIsNone(in_use("", ("a",)))
         self.assertEqual(len(looks), 1)
 
     def test_a_look_that_says_in_use_is_not_asked_again(self):
-        looks = iter([["/somewhere" + self.chat()[len(self.home):] + "/notes"]])
+        looks = iter([(["/somewhere" + self.chat()[len(self.home):] + "/notes"], True)])
         self.tool.LOOK_MAX_AGE = -1
-        with patch.object(self.tool, "files_in_use", lambda: next(looks, [])):
+        with patch.object(self.tool, "files_in_use", lambda: next(looks, ([], True))):
             self.assertIn("a running program uses it", self.plan()[1].get(IDLE, "goes"))
 
     def test_other_capitals_name_the_same_chat(self):
@@ -546,7 +546,7 @@ class ChatScratchTest(HomeTestCase):
     def test_no_answer_from_git_is_not_called_unsaved_work(self):
         self.clone(f"{IDLE}/clone")
         ask = self.tool._git
-        for silent in ("log", "stash", "worktree"):
+        for silent in ("log", "for-each-ref", "worktree"):
             with patch.object(self.tool, "_git", lambda repo, *argv: None if argv[0] == silent
                               else ask(repo, *argv)):
                 self.assertIn("could not be checked", self.plan()[1][IDLE], silent)
@@ -644,6 +644,7 @@ class ChatScratchTest(HomeTestCase):
         seen = {name: "x" for name in self.tool.GIT_LOCAL_ENV}
         with patch.dict(os.environ, seen), \
                 patch.object(self.tool.subprocess, "run") as run:
+            run.return_value.stdout = run.return_value.stderr = b""
             self.tool._git_proc(clean, "status")
         env = run.call_args.kwargs["env"]
         self.assertFalse(set(seen) & set(env))
@@ -719,7 +720,7 @@ class ChatScratchTest(HomeTestCase):
         self.assertFalse([r for r in asked if "/pytest-of-someone/" in r])  # never asked
 
     @unittest.skipUnless(HAS_GIT, "needs git")
-    def test_other_rows_keep_the_check_they_had(self):
+    def test_only_chats_leave_out_what_pytest_made(self):
         # one row cleaned as a whole, and one cleaned part by part like the chats
         for item, folder in (("library-caches", "Caches/com.example"),
                              ("xcode-derived-data", "Developer/Xcode/DerivedData/App")):
@@ -729,9 +730,11 @@ class ChatScratchTest(HomeTestCase):
             git(repo, "commit", "-q", "--allow-empty", "-m", "only here")
             self.clone(f"../../../{folder}.tests/pytest-of-someone/repo", pushed=False)
         remove, left = self.plan()
-        self.assertEqual(remove, {"com.example.detached", "App.detached"})
+        self.assertEqual(remove, set())
         for name in ("com.example.tests", "App.tests"):
-            self.assertIn("not pushed", left[name])
+            self.assertIn("has commits that are not pushed", left[name])
+        for name in ("com.example.detached", "App.detached"):
+            self.assertIn("on no branch", left[name])
 
 
 if __name__ == "__main__":

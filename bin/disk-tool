@@ -2,12 +2,14 @@
 """See what fills your home folder, and clean what rebuilds itself.
 
 One file, Python 3.9+ standard library only, made for macOS.
-It looks at sizes and dates only: it never opens your files and never uses the network.
+It looks at sizes and dates only: it never opens your files (`explain` names the few
+exceptions) and never uses the network.
 Run `explain` for the plain-words version.
 """
 
 import argparse
 import collections
+import concurrent.futures
 import contextlib
 import ctypes
 import datetime
@@ -15,6 +17,7 @@ import errno
 import fcntl
 import fnmatch
 import hashlib
+import io
 import itertools
 import json
 import math
@@ -32,6 +35,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import zlib
 import uuid
 from collections import namedtuple
@@ -107,7 +111,7 @@ def E(id, kind, pattern, returns, description, auto_clean=False, protected=False
 #   units       a container: `clean` judges and removes each folder inside it on its own.
 #               Each value is a folder under the row ("" = the row itself) whose direct
 #               subfolders are the units, such as one compiler version each. A unit goes when
-#               nothing in it changed for the rule's days; the rest stays. Files directly in
+#               nothing in it changed or was read for the rule's days; the rest stays. Files directly in
 #               the row or in a listed folder are never removed.
 #   opt_in      `clean` only when the policy names this row, never through its kind.
 CATALOG = [
@@ -344,13 +348,22 @@ TRASHED = E("moved-to-trash", "temp", "(moved to the Trash by this tool)", "no",
             "in the Trash, and nothing that changed or was replaced since.",
             opt_in=True, default_days=7)
 
+# A folder whose own program says that it is a cache, found by the file it left in it (see
+# bford.info/cachedir), in projects and in hidden folders of the home folder (_marked_place).
+# Only ever `clean` when the policy names it, never through its kind.
+CACHE_TAG = "CACHEDIR.TAG"
+CACHE_TAG_START = b"Signature: 8a477f597d28d172789f06886806bc55"
+MARKED = E("marked-cache", "cache", f"**/(folder with a {CACHE_TAG})", "auto",
+           "A folder its own program marked as a cache. The program makes again what it needs.",
+           opt_in=True)
+
 UNKNOWN = E("unknown", "unknown", "*", "no",
             "Not in the catalog. Look at it and decide yourself.")
 PRIVATE = E("private", "private", "*", "no",
             "Private folder: only its total size is measured; nothing inside is listed.")
 
 ENTRIES = {e.id: e for e in CATALOG + [p.entry for p in PROJECT_FOLDERS]
-           + [WORKTREE, DOCKER_VOLUMES, DOCKER_TESTCONTAINERS, TRASHED, UNKNOWN, PRIVATE]}
+           + [MARKED, WORKTREE, DOCKER_VOLUMES, DOCKER_TESTCONTAINERS, TRASHED, UNKNOWN, PRIVATE]}
 
 _BY_KEY = {}
 for _e in CATALOG:
@@ -383,11 +396,12 @@ def match_path(rel):
 
 
 def _project_allowed(rel, owner):
-    if owner is not None and owner.entry.kind != "user" and owner.entry is not WORKTREE:
+    if (owner is not None and owner.entry.kind != "user"
+            and owner.entry not in (WORKTREE, MARKED)):
         return False
-    if rel[0] in ("Library", "Applications") or rel[0].startswith("."):
+    if _closed_top(rel[0]) or rel[0].startswith("."):
         return False
-    return not any(part.endswith(".app") for part in rel[:-1])
+    return not any(part.lower().endswith(".app") for part in rel[:-1])
 
 
 def match_project(rel, sibling_names, present_markers):
@@ -479,6 +493,114 @@ def _attribute(path, common, volume, size):
     except (OSError, AttributeError):
         return None
     return None if failed else buf.raw[4:]
+
+
+def _notes_reads(home):
+    """Whether the disk `home` is on notes when a file is read."""
+    raw = _attribute(home, 0, 0x80004000, 4)  # ATTR_VOL_MOUNTFLAGS
+    return bool(raw) and not struct.unpack("=I", raw[:4])[0] & 0x10000000  # MNT_NOATIME
+
+
+def _leave_read_times():
+    """Reading a file moves its read time, which clean takes for a use of the file. Tell macOS
+    not to do that for this process and every one it starts (the walkers and git)."""
+    with contextlib.suppress(AttributeError):
+        _libc.setiopolicy_np(2, 0, 1)  # VFS_ATIME_UPDATES, for the process, off
+
+
+# git maps some files into memory, and that moves their read time all the same. So for a
+# repository in a cache the tool compares the read times before and after its own git ran, and
+# keeps what git moved: {mark of the file (a hash, so nothing is named): [the read time git
+# left, the one before]}. Only a file that still has just that time was not read since.
+# macOS notes a time, not who read: a read by another program in the same moment passes for git's,
+# so the cache counts as last read when it was read before that. Every later read counts again.
+_git_reads = {}
+
+
+def git_reads_path(home):
+    return os.path.join(state_dir(home), "git-reads.json")
+
+
+def _own_reads(home):
+    try:
+        with open(git_reads_path(home)) as f:
+            saved = {str(k): (float(ours), float(before)) for k, (ours, before) in json.load(f).items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        saved = {}
+    return {**saved, **_git_reads}
+
+
+def _save_own_reads(home):
+    if _git_reads:
+        old = time.time() - HISTORY_DAYS * 86400
+        with contextlib.suppress(OSError):
+            _write_json(git_reads_path(home),
+                        {k: v for k, v in _own_reads(home).items() if v[0] >= old})
+        _git_reads.clear()
+
+
+def _seconds(ns):
+    """A file's time as the walker has it, to the last digit."""
+    return ns // 10**9 + ns % 10**9 / 1e9
+
+
+def _path_mark(path):
+    """One mark for a path however it is spelled: git may name a file by other capitals than the
+    disk, or write an accent as one character where the disk has two."""
+    path = unicodedata.normalize("NFD", _case(unicodedata.normalize("NFD", path)))
+    return hashlib.sha256(os.fsencode(path)).hexdigest()[:16]
+
+
+def _not_ours(path, used, own):
+    """`used`, the read time of a file, or the one before when our own git left it there."""
+    ours, before = own.get(_path_mark(path), (None, None))
+    return before if used == ours else used
+
+
+@contextlib.contextmanager
+def _noting_git_reads(home):
+    """Around what our git asks of repositories. Gives a function to call for each one before git
+    looks into it: its git folder (wherever that is), what that borrows, and the files it tracks. It
+    returns what `git ls-files -v -s -z` says about those, or None when git cannot say."""
+    before, noted, one_by_one = {}, set(), threading.Lock()
+
+    def read_times(paths):
+        for path in paths:
+            with contextlib.suppress(OSError):
+                yield path, _seconds(os.lstat(path).st_atime_ns)
+
+    def files(top):
+        return (os.path.join(folder, name) for folder, _, names in os.walk(top) for name in names)
+
+    def known(paths):
+        for path, used in read_times(paths):
+            before.setdefault(path, used)
+
+    def note(git_dir, repo=None):
+        with one_by_one:  # nobody asks git before the times are known
+            if git_dir not in noted:  # worktrees share one
+                noted.add(git_dir)
+                known(files(git_dir))
+                if os.path.lexists(os.path.join(git_dir, "objects/info/alternates")):  # it borrows
+                    for line in (_git(git_dir, "count-objects", "-v") or "").split("\n"):
+                        if line.startswith("alternate: "):
+                            lent = line[len("alternate: "):]
+                            if lent[:1] == '"':  # with special letters, as C writes them
+                                lent = os.fsdecode(os.fsencode(lent[1:-1]).decode(
+                                    "unicode_escape").encode("latin-1"))
+                            known(files(os.path.realpath(lent)))
+        listed = _git(repo, "ls-files", "-v", "-s", "-z") if repo else ""
+        known(os.path.join(repo, entry.partition("\t")[2])
+              for entry in (listed or "").split("\0") if entry)
+        return listed
+
+    own = _own_reads(home)
+    try:
+        yield note
+    finally:
+        for path, used in read_times(before):
+            if used != before[path]:
+                _git_reads[_path_mark(path)] = used, _not_ours(path, before[path], own)
 
 
 def _as_on_disk(home, rel):
@@ -622,7 +744,8 @@ def _check_record(name, data):
         for r in data["items"]:
             fields(r, rel=str, kind=str, id=str, description=str, bytes=number,
                    last_changed_epoch=type(None) if r["kind"] == "private" else number)
-            fields(r, optional=True, partial=bool, not_measured=number, whole_folder_bytes=number,
+            fields(r, optional=True, last_used_epoch=lambda n: n is None or number(n),
+                   partial=bool, not_measured=number, whole_folder_bytes=number,
                    whole_folder_on_disk=number, counted_elsewhere=dict, gap_mark=lambda n: type(n) is int)
             breakdown(r)
             if "counted_elsewhere" in r:
@@ -743,23 +866,25 @@ def _add_size(counts, key, size, disk):
 
 
 class Item:
-    __slots__ = ("rel", "entry", "bytes", "on_disk", "newest", "partial", "unreadable", "children",
+    __slots__ = ("rel", "entry", "bytes", "on_disk", "newest", "used", "partial", "unreadable", "children",
                  "grandchildren", "private_children", "not_measured", "gap_mark")
 
     def __init__(self, rel, entry):
         self.rel, self.entry = rel, entry
-        self.bytes, self.on_disk, self.newest = 0, 0, 0.0
+        self.bytes, self.on_disk, self.newest, self.used = 0, 0, 0.0, 0.0
         self.partial = self.unreadable = False
         self.not_measured = self.gap_mark = 0
         self.children = {}
         self.grandchildren = {} if entry is UNKNOWN else None
         self.private_children = []  # private folders inside: shown as one entry each
 
-    def add(self, rel, size, changed, disk):
+    def add(self, rel, size, changed, disk, used):
         self.bytes += size
         self.on_disk += disk
         if changed > self.newest:
             self.newest = changed
+        if used > self.used:
+            self.used = used
         depth = len(self.rel)
         if len(rel) > depth:
             key = rel[depth]
@@ -768,9 +893,9 @@ class Item:
                 key = "/".join(rel[depth:depth + 2])
                 _add_size(self.grandchildren, key, size, disk)
 
-    def add_files(self, folder, size, changed, disk):
+    def add_files(self, folder, size, changed, disk, used):
         """Plain files the walker summed for one folder."""
-        self.add(folder + ("(files)",), size, changed, disk)
+        self.add(folder + ("(files)",), size, changed, disk, used)
 
 
 def _refusal(exc):
@@ -818,15 +943,20 @@ _CONTAINS = {name: tuple(m for p in projects for m in p.contains)
              for name, projects in _PROJECT_BY_NAME.items()}
 _MARKER_FILES = {m for p in PROJECT_FOLDERS for m in p.next_to}  # always sent one by one
 
-# The one kind of file the tool reads: a Gradle version catalog, for the Kotlin version a
+# A file the tool reads: a Gradle version catalog, for the Kotlin version a
 # project pins (so `clean` keeps that Kotlin/Native compiler). Only small, local files in
 # a folder named gradle, outside ~/Library, ~/Applications and the Trash.
 VERSION_CATALOG = "libs.versions.toml"
 VERSION_CATALOG_MAX = 256 * 1024
-NO_READ_TOP = ("Library", "Applications", ".Trash")
+NO_READ_TOP = ("library", "applications", ".trash")
 SF_DATALESS = 0x40000000  # a cloud file whose contents are not on this Mac
 _KOTLIN_ID = re.compile(r"""["']org\.jetbrains\.kotlin[.:]""")
 _QUOTED = r"""\s*=\s*["']([^"']+)["']"""
+
+
+def _closed_top(name):
+    """Whether a folder of the home folder is one of NO_READ_TOP, however it is spelled."""
+    return name.casefold() in NO_READ_TOP
 
 
 def kotlin_versions(text):
@@ -899,6 +1029,54 @@ def _read_version_catalog(path, st):
         return None
 
 
+def _open_plain(path):
+    """The plain file at `path`, open to read bytes. Anything else is an OSError: opening a pipe
+    waits for ever, and reading a file that only a cloud has fetches it."""
+    if os.lstat(path).st_flags & SF_DATALESS:
+        raise OSError(errno.EINVAL, "not on this disk", path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(errno.EINVAL, "not a plain file", path)
+    return os.fdopen(fd, "rb")
+
+
+def _is_cache_tag(path):
+    """Whether `path` is a plain file that starts with the line that marks a cache."""
+    try:
+        with _open_plain(path) as f:
+            return f.read(len(CACHE_TAG_START)) == CACHE_TAG_START
+    except OSError:
+        return False
+
+
+# Folders of the home folder with a person's own files, some of them in a cloud.
+_OWN_TOP = re.compile(r"(documents|desktop|downloads|movies|music|pictures|public|box( sync)?"
+                      r"|mega(sync)?|sync)$|dropbox|onedrive|google ?drive|icloud|pcloud"
+                      r"|nextcloud|owncloud|proton ?drive|creative cloud", re.IGNORECASE)
+
+
+def _marked_place(home, rel):
+    """The project a marked cache at `rel` (a tuple) belongs to: the nearest git checkout around
+    it, else the nearest folder with a project's file. "" in a hidden folder of the home folder
+    without one. None where the mark does not count: elsewhere, and in git's own files, an app
+    or a person's own folders."""
+    if (len(rel) < 2 or _closed_top(rel[0]) or _OWN_TOP.match(rel[0])
+            or any(part.lower() == ".git" or part.lower().endswith(".app") for part in rel)):
+        return None
+    checkout = project = None
+    for n in range(1, len(rel) + 1):
+        def here(name):
+            return os.path.lexists(os.path.join(home, *rel[:n], name))
+        if all(map(here, ("HEAD", "objects", "refs"))):  # a bare repository
+            return None
+        if n < len(rel) and here(".git") and _is_repository(os.path.join(home, *rel[:n])) is not False:
+            checkout = rel[:n]
+        elif n < len(rel) and any(map(here, _MARKER_FILES)):
+            project = rel[:n]
+    return "/".join(checkout or project or ()) or ("" if rel[0].startswith(".") else None)
+
+
 def catalog_rel(project):
     return "/".join(x for x in (project, "gradle", VERSION_CATALOG) if x)
 
@@ -920,6 +1098,13 @@ def _slow_rank(rel):
 def _guarded(rel):
     """0 for ordinary folders, else the highest slow rank of the folder or one above it."""
     return max(_slow_rank(rel[:i]) for i in range(len(rel) + 1))
+
+
+def _repository_or_app(rows):
+    """Whether a listing shows a bare repository or an app bundle."""
+    names = {row[0].lower() for row in rows}
+    return {"objects", "refs"} <= names or any(
+        row[1] == 1 and row[0].lower().endswith(".app") for row in rows)
 
 
 def _walks_into(sub, root, lim, skip_slow):
@@ -964,8 +1149,8 @@ class _Out:
 
 
 # Darwin sys/attr.h. The returned bitmap precedes the optional per-entry error,
-# then name, type, modification and change times, file id and type-specific fields.
-_COMMON = 0x80000000 | 1 | 8 | 0x400 | 0x800 | 0x2000000
+# then name, type, modification, change and read times, file id and type-specific fields.
+_COMMON = 0x80000000 | 1 | 8 | 0x400 | 0x800 | 0x1000 | 0x2000000
 _ERROR = 0x20000000
 _CLONES = 0x100 | 0x200 | 0x1000  # clone id, extended flags and reference count
 # Without asking for extended security, APFS can silently return attributes even
@@ -1026,16 +1211,17 @@ def _unpack_entries(buf, count):
         offset, n = struct.unpack_from("=iI", buf, pos)
         name = os.fsdecode(buf[pos + offset:pos + offset + n - 1])
         if error:
-            yield name, _refusal(OSError(error, "")), 0, 0, 0, 0, 0, 0, 0, 0, 0
+            yield name, _refusal(OSError(error, "")), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
             continue
         if common & _COMMON != _COMMON:
             raise OSError(errno.ENOTSUP, "incomplete attributes")
         if common & _SECURITY:
-            kind, m, mn, c, cn, ino = struct.unpack_from("=I4q8xQ", buf, pos + 8)
+            kind, m, mn, c, cn, a, an, ino = struct.unpack_from("=I6q8xQ", buf, pos + 8)
             pos += 8
         else:
-            kind, m, mn, c, cn, ino = struct.unpack_from("=I4qQ", buf, pos + 8)
-        pos += 52
+            kind, m, mn, c, cn, a, an, ino = struct.unpack_from("=I6qQ", buf, pos + 8)
+        pos += 68
+        used = a + an / 1e9 if kind == 1 else 0  # listing a folder moves its time
         if kind == 2 and dirs & 4:
             mount, = struct.unpack_from("=I", buf, pos)
             kind, links, size = (2 if mount & 1 else 1), 0, 0
@@ -1047,7 +1233,8 @@ def _unpack_entries(buf, count):
         else:
             raise OSError(errno.ENOTSUP, "missing mount or file attributes")
         clone, flags, refs = struct.unpack_from("=QQI", buf, pos) if ext == _CLONES else (0, 0, 0)
-        yield name, None, kind, size, m + mn / 1e9, c + cn / 1e9, links, ino, clone, refs, flags
+        yield (name, None, kind, size, m + mn / 1e9, c + cn / 1e9, links, ino, clone, refs, flags,
+               used)
 
 
 def _bulk_entries(path, out=None):
@@ -1072,11 +1259,12 @@ def _stat_entries(path, dev):
             try:
                 st = de.stat(follow_symlinks=False)
             except OSError as exc:
-                yield de.name, _refusal(exc), 0, 0, 0, 0, 0, 0, 0, 0, 0
+                yield de.name, _refusal(exc), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
                 continue
             kind = (1 if st.st_dev == dev else 2) if stat.S_ISDIR(st.st_mode) else 0
             yield (de.name, None, kind, st.st_blocks * 512, st.st_mtime, st.st_ctime,
-                   0 if kind else st.st_nlink, st.st_ino, 0, 0, 0)
+                   0 if kind else st.st_nlink, st.st_ino, 0, 0, 0,
+                   st.st_atime if stat.S_ISREG(st.st_mode) else 0)
 
 
 def _entries(path, dev, out=None):
@@ -1100,7 +1288,7 @@ def _private_total(path, dev, out, hang):
             while True:
                 time.sleep(3600)
         try:
-            for name, error, kind, size, _, _, links, ino, _, refs, flags in _entries(p, dev, out):
+            for name, error, kind, size, _, _, links, ino, _, refs, flags, _ in _entries(p, dev, out):
                 count += 1
                 if count % 1000 == 0:
                     out.send({"h": 1})
@@ -1137,7 +1325,8 @@ def walker_main(base):
     for line in sys.stdin:
         job = json.loads(line)
         lim, skip_slow, match = job.get("lim"), job.get("skip_slow", True), job.get("match")
-        prune, written = job.get("prune"), job.get("written")
+        prune, written, own_reads = job.get("prune"), job.get("written"), job.get("own_reads") or {}
+        own_times = {ours for ours, _before in own_reads.values()}
         describe = {tuple(r) for r in job.get("describe", ())}
         private = {_any_capitals(r) for r in job.get("private", ())}
         for root in (tuple(r) for r in job["roots"]):
@@ -1166,29 +1355,34 @@ def walker_main(base):
                     if kind == "dir" and st.st_dev != dev:
                         kind = "other-disk"
                     msg["self"] = [kind, st.st_blocks * 512,
-                                   st.st_mtime if written else max(st.st_mtime, st.st_ctime)]
+                                   _seconds(st.st_mtime_ns if written else
+                                            max(st.st_mtime_ns, st.st_ctime_ns)),
+                                   st.st_atime if kind == "file" and stat.S_ISREG(st.st_mode) else 0]
                     if kind != "dir":
                         if freeing and kind == "file":
                             msg["file"] = _file_share(path, st)
                         out.send(msg)
                         continue
-                rows, subdirs, files = [], [], [0, 0.0, 0, 0]
+                rows, subdirs, files = [], [], [0, 0.0, 0, 0, 0]
                 try:
                     for count, entry in enumerate(_entries(path, dev, out), 1):
                         if count % 1000 == 0:
                             out.send({"h": 1})
-                        name, error, kind, size, mtime, ctime, links, ino, clone, refs, flags = entry
+                        (name, error, kind, size, mtime, ctime, links, ino, clone, refs, flags,
+                         used) = entry
                         if error:
                             if error != "gone":
                                 msg.setdefault("x", []).append([name, error])
                             continue
                         newest = mtime if written else max(mtime, ctime)
                         disk, own = _share(path, name, size, refs, flags)
+                        if used in own_times:
+                            used = _not_ours(os.path.join(path, name), used, own_reads)
                         if freeing and not kind and (links > 1 or refs > 1 or own < size):
                             msg.setdefault("shared", []).append(
                                 [name, ino, links, clone, refs, size, own])
                         if match and (name == ".git" or (name == VERSION_CATALOG and rel
-                                      and rel[-1] == "gradle" and rel[0] not in NO_READ_TOP)):
+                                      and rel[-1] == "gradle" and not _closed_top(rel[0]))):
                             file = os.path.join(path, name)
                             try:
                                 st = os.lstat(file)
@@ -1202,25 +1396,31 @@ def walker_main(base):
                                     msg["wt"] = 1
                             else:
                                 msg["kv"] = _read_version_catalog(file, st)
+                        if match and name == CACHE_TAG and not kind:
+                            if (_marked_place(base, rel) is not None
+                                    and _is_cache_tag(os.path.join(path, name))):
+                                msg["ct"] = 1
                         if kind:
                             markers = 0
                             if kind == 1 and name in _CONTAINS:
                                 markers = [m for m in _CONTAINS[name]
                                            if os.path.lexists(os.path.join(path, name, m))]
-                            rows.append([name, kind, size, newest, 0, markers, disk])
+                            rows.append([name, kind, size, newest, 0, markers, disk, 0])
                             if kind == 1:
                                 subdirs.append(rel + (name,))
                         elif (links > 1 or len(rel) < 3 or name in _MARKER_FILES
                               or name.lower() in (".git", "objects", "refs")
                               or (match and match_path(rel + (name,)))):
                             link = [dev, ino] if links > 1 else 0
-                            rows.append([name, 0, size, newest, link, 0, disk])
+                            rows.append([name, 0, size, newest, link, 0, disk, used])
                         else:
                             files[0] += size
                             files[2] += 1
                             files[3] += disk
                             if newest > files[1]:
                                 files[1] = newest
+                            if used > files[4]:
+                                files[4] = used
                 except OSError as exc:
                     msg["err"] = _refusal(exc)
                     out.send(msg)
@@ -1268,10 +1468,11 @@ class _Walker:
         sel.register(self.fd, selectors.EVENT_READ, self)
 
     def start(self, roots, lim, skip_slow, describe, match, private=(), prune=False,
-              written=False, freeing=False):
+              written=False, freeing=False, own_reads=None):
         job = {"roots": [list(r) for r in roots], "lim": lim, "skip_slow": skip_slow,
                "describe": [list(r) for r in roots if r in describe], "match": match,
-               "private": [list(r) for r in private], "prune": prune, "written": written, "freeing": freeing}
+               "private": [list(r) for r in private], "prune": prune,
+               "written": written, "freeing": freeing, "own_reads": own_reads}
         data = (json.dumps(job) + "\n").encode()
         while data:
             data = data[os.write(self.proc.stdin.fileno(), data):]
@@ -1289,12 +1490,13 @@ class _Walker:
 
 def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_slow=True,
          match=False, first_lim=None, workers=None, on_no_answer=None, on_skipped=None,
-         on_progress=None, private=(), prune=False, written=False, freeing=False):
+         on_progress=None, private=(), prune=False, written=False, freeing=False, own_reads=None):
     """Walk folders under `base` in child processes; never touch the file system here.
     prune: only subfolders on_listing returns are walked (children skip not_activity ones).
     written: "newest" is the last write only, not a new hard link or other permissions.
     Deleting another hard link of a file moves its change time too: a folder in the Trash
     with such files would wait there forever.
+    own_reads: what the tool's own git read (see _own_reads).
 
     roots: {rel: ctx}. on_listing(rel, ctx, msg) returns {name: ctx} for subfolders.
     on_no_answer(rel, ctx, why, waited): a folder a child got stuck on ("no-answer") or
@@ -1345,12 +1547,12 @@ def walk(base, roots, on_listing, time_limit, stall_limit, describe=False, skip_
             batch = [rel]
             while normal and len(batch) < UNITS_PER_JOB and normal[0][1] == lim:
                 batch.append(normal.popleft()[0])
-            w.start(batch, lim, skip_slow, describe, match, private, prune, written, freeing)
+            w.start(batch, lim, skip_slow, describe, match, private, prune, written, freeing, own_reads)
         if guarded and not any(w.busy for w in walkers):  # last, one at a time
             nxt = min(guarded, key=lambda unit: (_guarded(unit[0]), unit[0]))
             guarded.remove(nxt)
             idle_walker().start([nxt[0]], None, skip_slow, describe, match, private, prune,
-                                written, freeing)
+                                written, freeing, own_reads)
 
     def skip(parent, why, test):
         dropped = []
@@ -1468,7 +1670,10 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
     # Project folders (those holding build output or a .git) and when anything in them
     # last changed: "newest" leaves out .git and the build output, "newest_all" only .git.
     # chains: folder not listed yet -> the project folders it is in.
-    projects, chains = {}, {}
+    # times: the last change of such a folder itself, from the list of the folder around it.
+    projects, chains, times = {}, {}, {}
+    # Marked caches and the item around each; those of them that hold a repository or an app.
+    marked, unmarked = {}, set()
     stats = {"folders": 0, "bytes": 0, "shown": t0}
 
     def unseen(chain, owner=None):
@@ -1508,7 +1713,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
 
     def on_listing(rel, owner, msg):
         stats["folders"] += 1
-        chain = chains.pop(rel, ())
+        chain, itself = chains.pop(rel, ()), times.pop(rel, 0.0)
         if "err" in msg:
             if not rel:
                 nothing("your home folder could not be read")
@@ -1535,9 +1740,15 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
         if (msg.get("wt") and rel and rel not in items and _project_allowed(rel, owner)
                 and (owner is None or owner.rel != rel)):
             owner = items[rel] = Item(rel, WORKTREE)  # takes what is inside from the owner
+        if msg.get("ct") and rel not in items and (owner is None or owner.entry is WORKTREE):
+            marked[rel] = owner
+            owner = items[rel] = Item(rel, MARKED)
+        inside = [rel[:n] for n in range(2, len(rel) + 1) if rel[:n] in marked] if marked else ()
+        if inside and (msg.get("g") or _repository_or_app(rows)):
+            unmarked.update(inside)
         in_output = owner is not None and owner.entry.id in _PROJECT_IDS
         own, every, is_project, hidden = 0.0, 0.0, bool(msg.get("g")), False
-        for name, kind, size, newest, link, markers, disk in rows:
+        for name, kind, size, newest, link, markers, disk, used in rows:
             crel = rel + (name,)
             if kind == 2:
                 not_measured.append({"rel": "/".join(crel), "reason": "other-disk"})
@@ -1575,19 +1786,19 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
                 else:
                     seen.add(key)
             target = child_owner if child_owner is not None else anchor(crel[0])
-            target.add(crel, size, newest, disk)
+            target.add(crel, size, newest, disk, used)
             stats["bytes"] += disk
             if kind == 1:
-                subs[name] = child_owner
+                subs[name], times[crel] = child_owner, newest
         if "f" in msg:  # plain files summed by the child
-            size, newest, _count, disk = msg["f"]
-            (owner if owner is not None else anchor(rel[0])).add_files(rel, size, newest, disk)
+            size, newest, _count, disk, used = msg["f"]
+            (owner if owner is not None else anchor(rel[0])).add_files(rel, size, newest, disk, used)
             stats["bytes"] += disk
             every = max(every, newest)
             if not in_output:
                 own = max(own, newest)
         if is_project and rel and _project_allowed(rel, owner) and rel not in projects:
-            projects[rel] = {"newest": 0.0, "newest_all": 0.0, "git": bool(msg.get("g")),
+            projects[rel] = {"newest": itself, "newest_all": itself, "git": bool(msg.get("g")),
                              "partial": False}
             chain = chain + (rel,)
         for name, reason in msg.get("x") or ():  # macOS did not let the tool look at these
@@ -1640,7 +1851,7 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
     cut, pending = walk(home, {(): None}, on_listing, time_limit - outside_budget, stall_limit,
                         match=True, first_lim=FIRST_DEPTH, private=private_rels,
                         on_no_answer=on_no_answer, on_skipped=on_skipped,
-                        on_progress=on_progress if progress else None)
+                        on_progress=on_progress if progress else None, own_reads=_own_reads(home))
 
     cut_why = (f"after the time limit ({_duration(time_limit)})" if cut == "time" else
                "because the tool's helper process did not start (is this Mac very busy?)")
@@ -1657,11 +1868,22 @@ def scan_home(home, time_limit, stall_limit=None, progress=False, root=None, pri
             areas[area] = "not started" if rel == area else "partly"
     not_reached = [{"rel": "/".join(a), "status": st} for a, st in sorted(areas.items())]
 
+    for rel in unmarked:  # no cache of its own: a part of what is around it
+        it, around = items.pop(rel), marked[rel] or anchor(rel[0])
+        around.add(rel, it.bytes, it.newest, it.on_disk, it.used)
+        around.partial = around.partial or it.partial or it.unreadable
+        around.private_children += it.private_children
+        for row in not_measured:
+            if row.get("part_of") == "/".join(rel):
+                row["part_of"] = "/".join(around.rel)
     nested = {}  # unknown top-level folder -> items of other kinds inside it
     for it in items.values():
         if it.rel[0] in unknown and len(it.rel) > 1:
             nested.setdefault(it.rel[0], []).append(it)
     all_items = list(items.values()) + list(unknown.values())
+    if not _notes_reads(home):
+        for it in all_items:
+            it.used = 0.0
     records = [_record(it, home, started, nested.get(it.rel[0]) if it.entry is UNKNOWN else None)
                for it in all_items if not it.unreadable]
     records.sort(key=lambda r: -_disk(r))
@@ -1778,7 +2000,7 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
         if "x" in msg:
             blocked(m, rel, msg["x"])
         subs, depth = {}, len(loc)
-        for name, kind, size, _newest, link, _, disk in msg.get("e") or ():
+        for name, kind, size, _newest, link, _, disk, _used in msg.get("e") or ():
             if kind == 2:
                 continue
             if link:
@@ -1884,11 +2106,12 @@ def _base_record(it, home, now):
     if it.entry is PRIVATE:
         return {"rel": "/".join(it.rel), "path": os.path.join(home, *it.rel), "id": "private",
                 "kind": "private", "bytes": it.bytes, "on_disk": it.on_disk, "last_changed": None,
-                "last_changed_epoch": None, "days_unchanged": None,
+                "last_changed_epoch": None, "days_unchanged": None, "last_used": None,
                 "description": PRIVATE.description, "comes_back": RETURNS["no"],
                 "protected": True, "partial": it.partial, "not_measured": it.not_measured,
                 **({"gap_mark": it.gap_mark} if it.not_measured and it.gap_mark is not None else {}),
                 "biggest_inside": []}
+    used = min(it.used, now) or None  # a time in the future counts as now
     return {
         "rel": "/".join(it.rel),
         "path": os.path.join(home, *it.rel),
@@ -1898,6 +2121,8 @@ def _base_record(it, home, now):
         "last_changed": iso(it.newest) if it.newest else None,
         "last_changed_epoch": it.newest,
         "days_unchanged": days_since(it.newest, now) if it.newest else None,
+        "last_used": iso(used) if used else None,  # the last read macOS noted, None: not known
+        "last_used_epoch": used,
         "description": it.entry.description,
         "comes_back": RETURNS[it.entry.returns],
         "protected": it.entry.protected,
@@ -2385,6 +2610,7 @@ WATCH_MAX_ITEM_GROWTH_GB = 3  # alert when one item grew (or appeared) by more t
 WATCH_LOG_TOP = 20  # changed items kept per change-log line, biggest first
 WATCH_CAUSES = 5  # causes named in an alert
 NEW_BASELINE = "this version compares from this run on"
+CLOCK_BACK = "the clock went back, so it compares from this run on"
 WATCH_LOG_SHOW = 10  # entries `watch --log` prints by default
 ALERT_EXIT = 3
 CHANGE_WORDS = {"new": "new", "grown": "grew", "shrunk": "shrank", "gone": "gone"}
@@ -2787,30 +3013,53 @@ def _markedly_more(now, before):
     return now - before >= max(PRIVACY_JUMP_MIN, before)
 
 
-def append_change_log(home, entry):
-    path = change_log_path(home)
+def _append_line(path, entry):
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "a") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b"\n":  # a crash or a full disk cut the last one
+            f.write(b"\n")
+        f.write(json.dumps(entry, ensure_ascii=False).encode("utf-8", "surrogateescape") + b"\n")
 
 
-def read_change_log(home):
+def _read_lines(path):
     """All entries, oldest first. Lines that do not parse are skipped."""
     try:
-        with open(change_log_path(home)) as f:
+        with open(path, "rb") as f:
             lines = f.readlines()
     except FileNotFoundError:
         return None
     entries = []
     for line in lines:
         try:
-            entry = json.loads(line)
-        except ValueError:
+            entry = json.loads(line.decode("utf-8", "surrogateescape"))
+        except (ValueError, RecursionError):
             continue
         if isinstance(entry, dict):
             entries.append(entry)
     return entries
+
+
+def _write_lines(path, entries):
+    """Replace the file, all or nothing."""
+    _remove_temps(*os.path.split(path))
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        for e in entries:
+            f.write(json.dumps(e, ensure_ascii=False).encode("utf-8", "surrogateescape") + b"\n")
+        f.flush()
+        os.fsync(fd)
+    os.replace(tmp, path)
+
+
+def append_change_log(home, entry):
+    _append_line(change_log_path(home), entry)
+
+
+def read_change_log(home):
+    return _read_lines(change_log_path(home))
 
 
 def scrub_change_log(home, folder):
@@ -2833,13 +3082,7 @@ def scrub_change_log(home, folder):
             if _case(key.removeprefix("private:")).startswith(prefix):
                 del e["moves"][key]
         e["reasons"] = [t for t in e.get("reasons", []) if not _case(t).startswith(prefix)]
-    path = change_log_path(home)
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        for e in entries:
-            f.write(json.dumps(e, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    _write_lines(change_log_path(home), entries)
 
 
 def _free_text(e):
@@ -2891,15 +3134,16 @@ def render_alert(e, log_path, undecided=None):
     out = [f"{NAME} watch: ALERT. {_cap(_free_text(e))}{since}.",
            "Why: " + "; ".join(e["reasons"]) + "."]
     causes = _causes(e)
-    if e.get("note") == NEW_BASELINE:
-        out.append(_cap(NEW_BASELINE) + ".")
+    anew = e.get("note") in (NEW_BASELINE, CLOCK_BACK)
+    if anew:
+        out.append(_cap(e["note"]) + ".")
     if causes:
         out.append("Biggest causes:" + (" last 7 days" if e.get("week") else ""))
         for r in causes:
             detail = (f"  ({r['kind']}, {r['change']}, now {fmt_bytes(_disk(r))})"
                       if "kind" in r else "")
             out.append(f"  {fmt_bytes(r['delta'], sign=True):>10}  {r['path']}{detail}")
-    elif e.get("baseline") and e.get("note") != NEW_BASELINE:
+    elif e.get("baseline") and not anew:
         out.append("First run: the next run shows what changed.")
     elif e.get("week") is not None:
         out.append(f"No recorded net growth of {fmt_bytes(CHANGE_MIN_BYTES)} or more in 7 days.")
@@ -2940,7 +3184,21 @@ def _watch_notes(e):
     if e.get("fda_hint"):
         out.append(f"macOS kept {e['privacy_blocked']} folders closed to this run, many "
                    f"more than last time. {SCHEDULE_FDA_HINT}")
+    out.extend(_suggestion_lines(e))
     return out
+
+
+def _suggestion_lines(e):
+    return [f"Suggestion: a rule for {s['id']} would free {fmt_bytes(s['frees'])} within "
+            f"{SUGGEST_WITHIN} days; `{NAME} suggest` says more." for s in e.get("suggestions", ())
+            ] + [f"No suggestion for {ids}: {reason}."
+                 for ids, reason in _left_out(e.get("suggestions_left_out", ()))]
+
+
+def _left_out(rows):
+    """[(the ids with one reason, that reason)]"""
+    return [(", ".join(r["id"] for r in rows if r["reason"] == reason), reason)
+            for reason in dict.fromkeys(r["reason"] for r in rows)]
 
 
 def notify(title, message):
@@ -3002,15 +3260,15 @@ def render_log(entries, n):
                            "size last time)")
         if e.get("fda_hint"):
             out.append(f"    {SCHEDULE_FDA_HINT}")
+        out.extend("    " + text for text in _suggestion_lines(e))
     return "\n".join(out)
 
 
 def _window(entries, since):
     """Start on the nearest recorded day, preferring the earlier one on ties."""
     tomorrow = _now() + 86400
-    entries = sorted((e for e in entries if isinstance(e.get("at_epoch"), (int, float))
-                      and e["at_epoch"] <= tomorrow
-                      and isinstance(e.get("free_now"), int)), key=lambda e: e["at_epoch"])
+    entries = [e for e in entries if isinstance(e.get("at_epoch"), (int, float))
+               and e["at_epoch"] <= tomorrow and isinstance(e.get("free_now"), int)]
     try:
         if re.fullmatch(r"[1-9][0-9]*d", since):
             end = datetime.date.fromtimestamp(entries[-1]["at_epoch"] if entries else _now())
@@ -3029,13 +3287,28 @@ def _window(entries, since):
 
 def _chain(entries):
     """The lines that follow each other. A line counts from the line it names, so what an
-    older version wrote in between is in it already."""
+    older version wrote in between is in it already. One dated later than the line after it
+    had a wrong clock."""
     chain, until = [], None
     for e in reversed(entries):
         if until is None or e["at_epoch"] <= until:
             chain.append(e)
-            until = e.get("since_epoch") if "moves" in e else None
+            until = "moves" in e and e.get("since_epoch") or e["at_epoch"]
     return chain[::-1]
+
+
+def _named_by_history(home, entries):
+    """The same lines, each with every item the record names instead of the biggest few."""
+    record = {line["at_epoch"]: line["items"] for line in read_history(home)}
+
+    def items(e):
+        rows = [dict(path=r["path"], delta=r.get("step", r.get("change")),
+                     box=_box(dict(r, rel=r["path"][2:])))
+                for r in record[e["at_epoch"]] if r.get("step", r.get("change"))]
+        named = {r["path"] for r in rows}  # not what only an older version saw come
+        return rows + [r for r in e.get("items", ()) if r["path"] not in named]
+    return [dict(e, items=items(e)) if "moves" in e and e["at_epoch"] in record else e
+            for e in entries]
 
 
 def _movements(entries, private, all_items=False):
@@ -3063,16 +3336,19 @@ def _movements(entries, private, all_items=False):
                 if "moves" not in e:
                     daily[key][day] += item["delta"]
     rows = []
-    for key, changes in daily.items():
+    # a line keeps no sum for a box that came out even
+    for key in list(names.keys() | daily.keys() if all_items else daily):
+        changes = daily[key]
         delta = round(sum(changes.values()))
-        if not delta:
+        if not delta and not (all_items and any(names[key].values())):
             continue
-        days = {d: round(n) for d, n in changes.items() if n * delta > 0}
+        days = {d: round(n) for d, n in changes.items() if n * delta > 0 or n and not delta}
         items = [dict(path=path, delta=round(n)) for path, n in names[key].items()
                  if n and (all_items or n * delta > 0)]
         items.sort(key=lambda r: -abs(r["delta"]))
         rows.append(dict(box=key, delta=delta, days=days,
-                         biggest_day=max(days, key=lambda d: abs(days[d])), items=items))
+                         biggest_day=max(days, key=lambda d: abs(days[d]), default=None),
+                         items=items))
     return sorted(rows, key=lambda r: (-abs(r["delta"]), r["box"]))
 
 
@@ -3094,7 +3370,8 @@ WHY_SMALL = "Small changes together"
 
 def _why(home, entries, full=False):
     first, last = entries[0], entries[-1]
-    rows = _movements(entries, load_private(home), all_items=full)
+    rows = _movements(_named_by_history(home, entries) if full else entries, load_private(home),
+                      all_items=full)
     small = [r for r in rows if abs(r["delta"]) < CHANGE_MIN_BYTES]
     if small and not full:
         rows = rows[:-len(small)]
@@ -3107,6 +3384,7 @@ def _why(home, entries, full=False):
                 free_now=last["free_now"], free_change=-used,
                 took=[r for r in rows if r["delta"] > 0],
                 gave_back=[r for r in rows if r["delta"] < 0],
+                balanced=[r for r in rows if not r["delta"]],
                 cleans=list(_recent_cleans(home, first["at_epoch"], last["at_epoch"])),
                 unexplained=used - sum(r["delta"] for r in rows),
                 snapshots=[e.get("boxes", {}).get("snapshots") for e in (first, last)],
@@ -3131,27 +3409,35 @@ def cmd_why(args, home):
     if len(entries) < 2:
         print(f"Need two watch entries in this period. `{NAME} watch` records one each run.")
         return 1
-    report = _why(home, entries, full=args.json)
+    report = _why(home, entries, full=args.json or args.all)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
     print(f"Free space: {fmt_bytes(report['free_before'])} on {report['since'][:10]} "
           f"-> {fmt_bytes(report['free_now'])} on {report['at'][:10]} "
           f"({fmt_bytes(report['free_change'], sign=True)}).")
-    for key, label in (("took", "What took space"), ("gave_back", "What gave space back")):
-        print(label + ":")
+    for key, label in (("took", "What took space"), ("gave_back", "What gave space back"),
+                       ("balanced", "What changed and came out even")):
         rows = report[key]
+        if key == "balanced" and not rows:
+            continue
+        print(label + ":")
         if not rows:
             print("  No recorded changes.")
-        shown = [r for r in rows if r["box"] != WHY_SMALL][:WHY_TEXT_TOP]
+        shown = [r for r in rows if r["box"] != WHY_SMALL][:None if args.all else WHY_TEXT_TOP]
         for row in shown:
             name = _box_name(row)
             print(f"  {fmt_bytes(abs(row['delta'])):>10}  {name}")
-            for item in row["items"][:3]:
+            for item in row["items"][:None if args.all else 3]:
                 if item["path"] != name:
-                    print(f"    {fmt_bytes(abs(item['delta'])):>10}  {item['path']}")
+                    # a change the other way than the whole row shows its sign
+                    against = item["delta"] * row["delta"] <= 0
+                    size = item["delta"] if against else abs(item["delta"])
+                    print(f"    {fmt_bytes(size, sign=against):>10}  {item['path']}")
             day = row["biggest_day"]
             n = len(row["days"])
+            if n == 0:
+                continue
             if n == 1:
                 print(f"    on {day}")
             else:
@@ -3201,16 +3487,35 @@ def cmd_watch(args, home):
     base, result, _ = scan_and_save(args, home, progress=False)
     if result is None:
         return 0
+    clock_back = base is not None and base["at_epoch"] > result["scanned_at_epoch"]
+    if clock_back:
+        base = None
     ledger, steps = next_ledger(base, result)
     earlier = unread_since_earlier(home, result) if base is None else None
     entry = watch_entry(base, result, ledger, steps, limits, earlier)
     if entry.get("baseline") and read_change_log(home):
-        entry["note"] = NEW_BASELINE
+        entry["note"] = CLOCK_BACK if clock_back else NEW_BASELINE
+    lines = []
+    try:
+        lines = read_history(home)
+        line = history_line(home, lines, result, ledger, steps)
+        lines = save_history(home, lines, line)
+    except Exception as exc:  # the next run compares with the last whole line
+        print(f"{NAME}: could not add this run to the record: {exc}", file=sys.stderr)
+    try:
+        new, left_out = new_suggestions(home, result, lines, args.stall_limit)
+        if new:
+            entry["suggestions"] = new
+        if left_out:
+            entry["suggestions_left_out"] = left_out
+    except Exception as exc:  # never worth a finished watch
+        print(f"{NAME}: could not look for suggestions: {exc}", file=sys.stderr)
     append_change_log(home, entry)
     _write_json(ledger_path(home), ledger)
     if not entry["alert"]:
         if entry["baseline"]:
-            note = NEW_BASELINE if entry["note"] == NEW_BASELINE else "first run, baseline saved"
+            note = (entry["note"] if entry["note"] in (NEW_BASELINE, CLOCK_BACK) else
+                    "first run, baseline saved")
             print(f"{NAME} watch: {note}; {_free_text(entry)}. No alert.")
         else:
             n = entry["items_total"]
@@ -3234,7 +3539,8 @@ def cmd_watch(args, home):
 ACTIONS = ("keep", "ask", "clean")
 POLICY_ABOUT = (
     "Cleaning rules. keep = never touch. ask = list it so you decide. clean = remove when "
-    "nothing in it changed for older_than_days (only when you run clean --apply). "
+    "nothing in it changed for older_than_days, and for caches and developer files nothing in "
+    "it was read either (only when you run clean --apply). "
     "'items' (catalog ids) override 'kinds'; 'paths' (one item, as a path under home) "
     "override both. 'user' and 'unknown' can never be clean.")
 
@@ -3323,6 +3629,19 @@ def rule_for(policy, entry, rel=None):
     return rule
 
 
+# where a rule can be, and its place in the policy
+RULE_PLACES = {"path": "paths", "id": "items", "kind": "kinds"}
+
+
+def _rule_from(policy, entry, rel, rule):
+    """Which rule cleans it, for the record (see too_short)."""
+    if rule["action"] != "clean":
+        return None
+    where = (("path", rel) if rel in (policy.get("paths") or {}) else
+             ("id", entry.id) if entry.id in (policy.get("items") or {}) else ("kind", entry.kind))
+    return {"from": where[0], "name": where[1], "days": rule["older_than_days"]}
+
+
 def _rule_text(rule, item_id=None):
     if rule["action"] == "clean":
         if item_id == DOCKER_TESTCONTAINERS.id:
@@ -3348,7 +3667,7 @@ def _item_rel(home, arg):
     rel = _as_on_disk(home, rel)
     folder = _inside(rel, load_private(home))
     if folder and folder != rel:
-        raise PolicyError(f"{disp(folder)} is private: nothing inside it gets a rule")
+        raise PolicyError(f"{disp(folder)} is private: nothing inside it is named or gets a rule")
     return rel
 
 
@@ -3472,7 +3791,8 @@ def cmd_policy(args, home):
                   f" ({RETURNS[e.returns]}){flag}")
     print()
     print("keep = never touch. ask = list it so you decide. clean = remove when nothing in it "
-          "changed for N days, only when you run `clean --apply`.")
+          "changed for N days (caches and developer files: or was read, as far as macOS notes "
+          "it), only when you run `clean --apply`.")
     if not args.all:
         print(f"All item ids: `{NAME} policy show --all`.")
     return 0
@@ -3636,6 +3956,25 @@ def undecided_items(home, scan, policy):
     return rows
 
 
+MAYBE_CACHE_BYTES = 100 * MB
+
+
+def _maybe_cache(home, row):
+    """Why an undecided thing may be a cache, or None. A hint for the reader, never a reason
+    to clean it."""
+    if row["kind"] in ("cache", "private") or row.get("id") in _PROJECT_IDS:
+        return None
+    path = os.fsencode(os.path.join(home, *row["path"][2:].split("/")))
+    if _disk(row) < MAYBE_CACHE_BYTES:
+        return None
+    if _libc.getxattr(path, b"com.apple.metadata:com_apple_backup_excludeItem", None,
+                      ctypes.c_size_t(0), 0, 1) >= 0:  # XATTR_NOFOLLOW
+        return "its app keeps it out of backups"
+    if "cache" in row["path"].rsplit("/", 1)[-1].lower():
+        return "its name says so"
+    return None
+
+
 def undecided_summary(home, scan):
     """One line for the watch alert: how much is undecided."""
     try:
@@ -3671,6 +4010,8 @@ def cmd_undecided(args, home):
     if args.since is not None:
         rows = [r for r in rows if r["first_seen_epoch"] is not None
                 and r["first_seen_epoch"] >= args.since]
+    for r in rows:
+        r["may_be_a_cache"] = _maybe_cache(home, r)
     started = (load_first_seen(home) or {}).get("started_epoch")
     total = sum(_disk(r) for r in rows)
     unread = unread_since_earlier(home, scan)
@@ -3714,6 +4055,8 @@ def cmd_undecided(args, home):
             if r["grown_since_first_seen"]:
                 dates += f", {fmt_bytes(r['grown_since_first_seen'], sign=True)} since"
         print(f"  {fmt_bytes(_disk(r)):>10}  {r['path']}  ({what}{dates})")
+        if r["may_be_a_cache"]:
+            print(f"  {'':>10}  may be a cache: {r['may_be_a_cache']}")
     if n > UNDECIDED_TEXT_TOP:
         rest = rows[UNDECIDED_TEXT_TOP:]
         print(f"  ... and {len(rest)} more ({fmt_bytes(sum(_disk(r) for r in rest))})")
@@ -3721,6 +4064,639 @@ def cmd_undecided(args, home):
         print(note)
     print(f"Decide one: `{NAME} policy set <path> keep` (or ask, or clean --older-than-days N "
           "for what the tool may clean). An id instead of a path decides every item with it.")
+    return 0
+
+
+# ----------------------------------------------------------------------------- history
+# The record of every change: one line per watch, with what is new, gone or different since the
+# line before. The first line names everything, so the lines add up to how things are now.
+
+HISTORY_DAYS = 400
+CAME_BACK_DAYS = 30
+ENDED = ("gone", "merged")  # merged: still there, but counted with the folder around it
+
+
+def history_path(home):
+    return os.path.join(state_dir(home), "history.jsonl")
+
+
+def _hide_rows(rows, folders):
+    """A private folder is its path and total only, and nothing in it has a name."""
+    for r in rows:
+        folder = _inside(r["path"][2:], folders)
+        if folder is None:
+            yield r
+        elif folder == r["path"][2:] and r.get("what", "used") not in ("changed", "used"):
+            yield {**{k: r[k] for k in ("path", "size", "change", "step", "what") if k in r},
+                   "id": "private", "kind": "private"}
+
+
+def _valid_rule(rule):
+    """A rule as _rule_from wrote it."""
+    return (isinstance(rule, dict) and rule.get("from") in RULE_PLACES
+            and isinstance(rule.get("name"), str) and type(rule.get("days")) is int)
+
+
+def _valid_line(line):
+    def number(n):
+        return type(n) in (int, float) and math.isfinite(n)
+
+    return (number(line.get("at_epoch")) and _shows(line["at_epoch"])
+            and all(isinstance(line.get(key, []), list)
+                    for key in ("items", "cleaned", "back", "unread"))
+            and all(isinstance(path, str) for path in line.get("unread", ()))
+            and all(isinstance(r, dict) and isinstance(r.get("path"), str)
+                    and isinstance(r.get("id"), str) and r["path"].startswith("~/")
+                    for key in ("items", "cleaned", "back") for r in line.get(key, ()))
+            and all(number(r.get("size")) and isinstance(r.get("what"), str)
+                    and isinstance(r.get("kind"), str) and number(r.get("change", 0))
+                    and number(r.get("step", 0))
+                    and all(r.get(k) is None or number(r[k]) for k in ("last_changed", "last_used"))
+                    for r in line.get("items", ()))
+            and all(number(r.get("removed")) and (r.get("rule") is None or _valid_rule(r["rule"]))
+                    for key in ("cleaned", "back") for r in line.get(key, ()))
+            and all(number(r.get("days")) for r in line.get("back", ())))
+
+
+def read_history(home, more_private=()):
+    """The lines of the record, oldest first, without what is private now."""
+    lines = [dict(line, items=line.get("items", [])) for line in _read_lines(history_path(home)) or ()
+             if _valid_line(line)]
+    private = [*load_private(home), *more_private]
+    if private:
+        for line in lines:
+            for key in ("items", "cleaned", "back"):
+                if key in line:
+                    line[key] = list(_hide_rows(line[key], private))
+            if "unread" in line:
+                line["unread"] = [p for p in line["unread"]
+                                  if _inside(p[2:], private) in (None, p[2:])]
+    return lines
+
+
+def _history_state(lines):
+    """{path: its last row} of everything that was there at the last of `lines`."""
+    state = {}
+    for line in lines:
+        if line.get("all"):
+            state = {}
+        for r in line["items"]:
+            if r["what"] in ENDED:
+                state.pop(r["path"], None)
+            else:
+                state[r["path"]] = r
+    return state
+
+
+def _history_rows(home, state, scan, ledger, steps):
+    """What is different from `state`. next_ledger's steps say what really changed: a size that
+    is new only because it is read, or counted on its own, for the first time is "first".
+    "step": the change since the last watch, when an older version ran it and wrote no line."""
+    unread, rows = _unread_now(scan), []
+    items = {r["rel"]: r for r in scan["items"] if r["rel"] in ledger["rows"]}
+    for rel, r in items.items():
+        old, step, size = state.get(disp(rel)), steps.get(rel), ledger["rows"][rel]["size"]
+        if max(size, old["size"] if old else 0) < LIST_MIN_BYTES:
+            continue
+        row = {"path": disp(rel), "id": r["id"], "kind": r["kind"], "size": size}
+        if r["kind"] != "private":
+            for key in ("last_changed", "last_used"):
+                t = r.get(key + "_epoch")
+                row[key] = int(t) if t else None
+                if old and r.get("partial"):  # what it could not read may be newer
+                    row[key] = max(row[key] or 0, old.get(key) or 0) or None
+        if old is None or step or size != old["size"]:
+            row["what"] = step.word if step else "first"
+            if step:
+                row["change"] = size - old["size"] if old else step.delta
+                if step.delta != row["change"]:
+                    row["step"] = step.delta
+        elif row.get("last_changed") != old.get("last_changed"):
+            row["what"] = "changed"
+        elif row.get("last_used") != old.get("last_used"):
+            row["what"] = "used"
+        else:
+            continue
+        rows.append(row)
+    for path, old in state.items():
+        rel = path[2:]
+        if rel in items or unread(rel) or rel in ledger["rows"]:
+            continue
+        gone = rel in steps or _is_gone(os.path.join(home, *rel.split("/")))
+        old = {k: v for k, v in old.items() if k not in ("change", "step")}
+        rows.append(dict(old, what="merged") if not gone else dict(
+            old, size=0, change=-old["size"], what="gone",
+            **({"step": steps[rel].delta} if rel in steps and steps[rel].delta != -old["size"] else {})))
+    return rows
+
+
+def _rule_id(rel):
+    """The catalog id of a removed thing, for a clean log that does not name it."""
+    parts = tuple(rel.split("/"))
+    if parts[-1] in _PROJECT_BY_NAME:
+        return _PROJECT_BY_NAME[parts[-1]][0].entry.id
+    return next((e.id for n in range(len(parts), 0, -1) if (e := match_path(parts[:n]))), "unknown")
+
+
+def _cleaned_since(home, lines, now):
+    """What cleans removed that no line names yet, and what is there again (see `suggest`):
+    ([{"path", "id", "size", "removed"}], [{"path", "id", "removed", "days"}])."""
+    private = load_private(home)
+    known = {(r["path"], r["removed"]) for line in lines for r in line.get("cleaned", ())}
+    told = {(r["path"], r["removed"]) for line in lines for r in line.get("back", ())}
+    cleaned = []
+    for events in _clean_events(clean_log_path(home), []).values():
+        try:
+            at = int(datetime.datetime.fromisoformat(events[0]["started"]).timestamp())
+        except (ValueError, OverflowError, OSError):
+            continue
+        for r in (r for e in events[1:] for r in e["items"]):
+            path = r["name"]
+            if (r["kind"] in ("path", "worktree") and r.get("removed") and path.startswith("~/")
+                    and (path, at) not in known and 0 <= now - at <= HISTORY_DAYS * 86400
+                    and _inside(path[2:], private) is None):
+                cleaned.append({"path": path, "id": r.get("id") or _rule_id(path[2:]),
+                                "size": _disk(r) if r.get("bytes") is not None else None,
+                                "rule": r["rule"] if _valid_rule(r.get("rule")) else None,
+                                "removed": at})
+    removals = {}
+    for r in [r for line in lines for r in line.get("cleaned", ())] + cleaned:
+        removals.setdefault(r["path"], []).append(r)
+    back = []
+    for path, rows in removals.items():
+        rows.sort(key=lambda r: r["removed"])
+        for r, later in zip(rows, rows[1:] + [None]):
+            if (path, r["removed"]) in told:
+                continue
+            there = later["removed"] if later else None  # removed again, so it had come back
+            if there is None:
+                try:
+                    born = os.lstat(os.path.join(home, *path[2:].split("/"))).st_birthtime
+                except OSError:
+                    continue
+                # made before the clean: somebody put it back
+                there = born if r["removed"] < born <= now else now
+            if there - r["removed"] <= CAME_BACK_DAYS * 86400:
+                back.append({"path": path, "id": r["id"], "removed": r["removed"],
+                             "rule": r.get("rule"), "days": days_since(r["removed"], there)})
+    return cleaned, back
+
+
+def history_line(home, lines, scan, ledger, steps):
+    """The line of one watch."""
+    lines = [old for old in lines if old["at_epoch"] <= scan["scanned_at_epoch"]]
+    line = {"at": scan["scanned_at"], "at_epoch": scan["scanned_at_epoch"],
+            "items": _history_rows(home, _history_state(lines), scan, ledger, steps)}
+    if not lines:
+        line["all"] = True
+    unread = sorted({disp(rel) for rel, _children_only in _gaps(scan)})
+    if unread:
+        line["unread"] = unread
+    cleaned, back = _cleaned_since(home, lines, scan["scanned_at_epoch"])
+    return dict(line, **({"cleaned": cleaned} if cleaned else {}), **({"back": back} if back else {}))
+
+
+def save_history(home, lines, line):
+    """Add a line and return those that are kept. When lines get too old, the first one that
+    stays names everything instead. Lines dated later than the new one had a wrong clock."""
+    path, too_old = history_path(home), line["at_epoch"] - HISTORY_DAYS * 86400
+    kept = [old for old in lines if too_old <= old["at_epoch"] <= line["at_epoch"]] + [line]
+    older = [old for old in lines if old["at_epoch"] < too_old]
+    if older:
+        named = {r["path"] for r in kept[0]["items"]}
+        rest = [dict({k: v for k, v in r.items() if k not in ("change", "step")}, what="first")
+                for path_, r in _history_state(older).items() if path_ not in named]
+        kept[0] = dict(kept[0], all=True, items=kept[0]["items"] + rest)
+    # with private folders all of it, for what an older version did not hide
+    if len(kept) <= len(lines) or load_private(home):
+        _write_lines(path, kept)
+    else:
+        _append_line(path, line)
+    return kept
+
+
+def scrub_history(home, more_private=()):
+    """Write the record again without what is private; what does not parse goes too."""
+    if os.path.exists(history_path(home)):
+        _write_lines(history_path(home), read_history(home, more_private))
+
+
+def _came_back_text(days):
+    return f"came back after {_days_text(days)}" if days else "came back the same day"
+
+
+def _path_history(lines, path):
+    """What happened to the thing at `path`, oldest first."""
+    def mine(rows):
+        return [r for r in rows if _case(r["path"]) == _case(path)]
+
+    out, last = [], None
+    for line in lines:
+        cleaned = mine(line.get("cleaned", ()))
+        back = [_came_back_text(r["days"]) for r in mine(line.get("back", ()))]
+        parts = [r for r in line.get("cleaned", ()) if _case(r["path"]).startswith(_case(path) + "/")]
+        out += [{"at_epoch": r["removed"], "size": 0, "what": ["cleaned by this tool"],
+                 **({"change": -r["size"]} if r.get("size") else {})} for r in cleaned]
+        for r in mine(line["items"]):
+            what = {"first": "measured anew" if last else "first measured", "new": "new", "gone": "gone",
+                    "merged": "counted with the folder around it"}.get(r["what"])
+            words = [what] if what else [word for key, word in (("last_changed", "changed"),
+                                                                ("last_used", "used"))
+                                         if r.get(key) != (last or {}).get(key) and (
+                                             # a new file has a read time too
+                                             word == "changed" or (r.get(key) or 0)
+                                             > (r.get("last_changed") or 0))] or ["changed"]
+            last = r
+            if r["what"] == "gone" and cleaned:
+                continue
+            out.append({"at_epoch": line["at_epoch"], "what": words + back,
+                        **{k: r[k] for k in ("size", "change", "last_changed", "last_used") if k in r}})
+            back = []
+        if back:
+            out.append({"at_epoch": line["at_epoch"], "what": back})
+        if parts:
+            out.append({"at_epoch": line["at_epoch"],
+                        "what": [f"{len(parts)} of its parts cleaned by this tool"]})
+    return sorted(out, key=lambda e: e["at_epoch"])
+
+
+def _kind_history(lines, ids, belongs):
+    """The same for all things of one id or kind: totals and counts per watch. ids: the last
+    known id of each path, which a new catalog may have changed."""
+    out, sizes = [], {}
+    for line in lines:
+        before, counts = sum(sizes.values()), collections.Counter()
+        if line.get("all"):
+            sizes = {}
+        for r in line["items"]:
+            if not belongs(ids.get(r["path"], r["id"])):
+                continue
+            if r["what"] in ENDED:
+                sizes.pop(r["path"], None)
+            else:
+                sizes[r["path"]] = r["size"]
+            counts[{"first": "first measured", "grown": "changed", "shrunk": "changed",
+                    "merged": "counted elsewhere"}.get(r["what"], r["what"])] += 1
+        counts["cleaned by this tool"] = sum(belongs(r["id"]) for r in line.get("cleaned", ()))
+        counts["came back"] = sum(belongs(r["id"]) for r in line.get("back", ()))
+        size = sum(sizes.values())
+        if +counts:
+            out.append({"at_epoch": line["at_epoch"], "size": size, "things": len(sizes),
+                        "change": size - before if out else 0, "what": dict(+counts)})
+    return out
+
+
+def cmd_history(args, home):
+    lines = read_history(home)
+    if not lines:
+        print(f"No record yet. `{NAME} watch` adds one line each run.")
+        return 1
+    whole = args.target in KINDS or args.target in ENTRIES
+    if whole:
+        name = args.target
+        ids = {path: r["id"] for path, r in _history_state(lines).items()}
+        ids.update((disp(r["rel"]), r["id"]) for r in (latest_scan(home) or {}).get("items", ()))
+        rows = _kind_history(lines, ids, lambda i: i == name or (
+            name in KINDS and ENTRIES.get(i, UNKNOWN).kind == name))
+    else:
+        name = disp(_item_rel(home, args.target))
+        rows = _path_history(lines, name)
+    rows = [r for r in rows if args.since is None or r["at_epoch"] >= args.since]
+    if args.json:
+        for r in rows:
+            for key in ("last_changed", "last_used"):
+                if r.get(key):
+                    r[key] = iso(r[key])
+            r["at"] = iso(r.pop("at_epoch"))
+        print(json.dumps({"target": name, "record_since": iso(lines[0]["at_epoch"]),
+                          "since": iso(args.since) if args.since is not None else None,
+                          "entries": rows}, indent=2, ensure_ascii=False))
+        return 0
+    if not rows:
+        print(f"The record has nothing about {name}"
+              + (f" since {when(args.since)[:10]}." if args.since is not None else
+                 f" (it starts on {when(lines[0]['at_epoch'])[:10]})."))
+        return 1
+    print(f"{name}, from the record since {when(lines[0]['at_epoch'])[:10]}:")
+    for r in rows:
+        size = fmt_bytes(r["size"]) if "size" in r else ""
+        change = fmt_bytes(r["change"], sign=True) if r.get("change") else ""
+        what = r["what"]
+        if whole:
+            what = [f"{n} {word}" for word, n in what.items()] + [f"{r['things']} in all"]
+        elif "first measured" in what:
+            what = what + [f"{word} {when(r[key])[:10]}" for key, word in (
+                ("last_changed", "last changed"), ("last_used", "last used")) if r.get(key)]
+        print(f"  {when(r['at_epoch'])}  {size:>10}  {change:>10}  {', '.join(what)}")
+    return 0
+
+
+# ----------------------------------------------------------------------------- suggest
+
+SUGGEST_MIN_BYTES = 500 * MB
+SUGGEST_WITHIN = 7  # days: what a rule frees until then decides whether it is worth it
+SUGGEST_DAYS = (7, 14, 30)
+SUGGEST_THINGS = 20  # so many must have been quiet for the days before that says anything
+SUGGEST_USED_AGAIN = 20  # and at most one in so many of them was used again
+SUGGEST_TIME_LIMIT = 60
+SUGGEST_KNOWN = 5  # so many kinds without a rule are named besides
+SHORT_THINGS, SHORT_DAYS, SHORT_BACK = 10, 60, 5  # see too_short
+
+
+def _in_or_around(folders):
+    """A test: is a path one of `folders`, in one or around one?"""
+    def parents(path):
+        return {path[:n] for n, c in enumerate(path + "/") if c == "/"}
+
+    within, around = set(folders), set().union(*map(parents, folders))
+    return lambda path: path in around or not within.isdisjoint(parents(path))
+
+
+def _quiet_periods(lines):
+    """{path: [its id, [(seconds nothing touched it, whether it was used after that)]]}. What
+    went away was not needed again only when the lines saw its place empty for 30 days. What no
+    line saw is not known: it never makes a thing quieter. Nor does the time in which a thing
+    was "merged": there, but counted with the folder around it, so its dates are not seen."""
+    things = {}
+    for line in lines:
+        at, rows = line["at_epoch"], {r["path"]: r for r in line["items"]}
+        unread = _in_or_around(line["unread"]) if line.get("unread") else lambda path: False
+        for path in things.keys() | rows.keys():
+            r, t = rows.get(path), things.get(path)
+            ended = r is not None and r["what"] in ENDED
+            touched = max(r.get("last_changed") or 0, r.get("last_used") or 0) if r and not ended else 0
+            if t is None:
+                if touched:
+                    things[path] = {"id": r["id"], "periods": [], "touched": touched,
+                                    "seen": at, "gone": None, "merged": False}
+                continue
+            if r is not None:
+                t["merged"] = r["what"] == "merged"
+            if t["merged"]:
+                continue
+            if ended and t["gone"] is None:
+                t.update(gone=at, quiet=t["seen"] - t["touched"])
+            elif touched:
+                if t["gone"] is not None and t["seen"] - t["gone"] > CAME_BACK_DAYS * 86400:
+                    t["periods"].append((t["quiet"], False))
+                    t["touched"] = touched
+                elif t["gone"] is not None or touched > t["touched"]:
+                    touched = max(touched, t["gone"] or 0)
+                    t["periods"].append((touched - t["touched"], True))
+                    t["touched"] = touched
+                t.update(id=r["id"], gone=None)
+            if not unread(path):
+                t["seen"] = at  # there, or its empty place
+    for t in things.values():
+        if t["gone"] is None:
+            t["periods"].append((t["seen"] - t["touched"], False))
+        elif t["seen"] - t["gone"] > CAME_BACK_DAYS * 86400:  # before that nobody knows
+            t["periods"].append((t["quiet"], False))
+    return {path: (t["id"], t["periods"]) for path, t in things.items()}
+
+
+def quiet_record(lines, ids):
+    """What the record says about waiting: (its days, {id: {days: [things that were quiet for
+    so long, how many of them were used again]}}). ids: what each path is called now."""
+    out = {}
+    for path, (item_id, periods) in _quiet_periods(lines).items():
+        item_id = ids.get(path, item_id)
+        for days in SUGGEST_DAYS:
+            after = [again for quiet, again in periods if quiet >= days * 86400]
+            row = out.setdefault(item_id, {d: [0, 0] for d in SUGGEST_DAYS})[days]
+            row[0] += bool(after)
+            row[1] += any(after)
+    return days_since(lines[0]["at_epoch"], lines[-1]["at_epoch"]) if lines else 0, out
+
+
+def propose_days(length, stats):
+    """(days, whether the record says so), or (None, True) when things are used again even after
+    the longest wait. A record shorter than the wait says nothing about it."""
+    known = False
+    for days in SUGGEST_DAYS:
+        things, again = stats.get(days, (0, 0))
+        known = length >= days and things >= SUGGEST_THINGS
+        if known and again * SUGGEST_USED_AGAIN <= things:
+            return days, True
+    return (None, True) if known else (SUGGEST_DAYS[-1], False)
+
+
+def _how_known(entry):
+    project = next((p for p in PROJECT_FOLDERS if p.entry is entry), None)
+    if project is None:
+        return (f"a file {CACHE_TAG} in the folder says so" if entry is MARKED else
+                f"its place, {_where(entry)}")
+    names = " or ".join(f"`{n}`" for n in project.names)
+    return f"a folder {names} " + (
+        "next to " + " or ".join(f"`{n}`" for n in project.next_to) if project.next_to else
+        "with " + " or ".join(f"`{n}`" for n in project.contains) + " in it")
+
+
+def undecided_kinds(home, scan, policy, length, stats):
+    """The kinds a rule can be suggested for, by the scan alone: (entry, its things that wait for
+    a decision, days, whether the record says so, those of them that are quiet long enough
+    within SUGGEST_WITHIN days). length, stats: see quiet_record."""
+    soon, private = _now() + SUGGEST_WITHIN * 86400, load_private(home)
+    for entry in ENTRIES.values():
+        if (entry.kind != "cache" and entry.id not in _PROJECT_IDS or entry.protected
+                or entry.opt_in and entry is not MARKED):
+            continue
+        rows = [r for r in scan["items"] if r["id"] == entry.id and _inside(r["rel"], private) is None
+                and rule_for(policy, entry, r["rel"])["action"] == "ask"]
+        days, told = propose_days(length, stats.get(entry.id, {}))
+        yield entry, rows, days, told, [r for r in rows if days and (entry.units or days_since(
+            _quiet_since(entry, r["last_changed_epoch"], r.get("last_used_epoch")), soon) >= days)]
+
+
+def _title(entry):
+    """The first sentence of its description, and the rest."""
+    title, _, rest = entry.description.partition(". ")
+    return title.rstrip("."), rest
+
+
+def _scan_record(scan, lines):
+    return quiet_record(lines, {disp(r["rel"]): r["id"] for r in scan["items"]})
+
+
+def without_a_rule(home, scan, policy, lines, found):
+    """The biggest kinds that wait for a decision and have no suggestion in `found`, with what
+    the scan says; it does not know about git, projects in use and running programs."""
+    out, suggested = [], {s["id"] for s in found}
+    length, stats = _scan_record(scan, lines)
+    for entry, rows, days, told, ripe in undecided_kinds(home, scan, policy, length, stats):
+        size, quiet = sum(map(_disk, rows)), sum(map(_disk, ripe))
+        if size >= SUGGEST_MIN_BYTES and entry.id not in suggested:
+            out.append({
+                "id": entry.id, "title": _title(entry)[0], "things": len(rows), "size": size,
+                "on_paper": sum(r["bytes"] for r in rows), "older_than_days": days,
+                "days_from_record": told, "record_days": length, "quiet_then": quiet,
+                # so much would be a suggestion: a closer look found less, or was not possible
+                "at_most": quiet >= SUGGEST_MIN_BYTES, "within_days": SUGGEST_WITHIN})
+    return sorted(out, key=lambda s: -s["size"])[:SUGGEST_KNOWN]
+
+
+def _known_lines(known):
+    """without_a_rule in words."""
+    out = ["Known, without a rule:"] if known else []
+    for s in known:
+        paper = (f" ({fmt_bytes(s['on_paper'])} on paper)"
+                 if abs(s["on_paper"] - s["size"]) * 10 > s["size"] else "")
+        what = f"  {s['title']}: {_folders(s['things'])}, {fmt_bytes(s['size'])}{paper}"
+        out.append(f"{what}: used again even after {SUGGEST_DAYS[-1]} quiet days, so no rule is "
+                   "suggested." if s["older_than_days"] is None else
+                   f"{what}. After {s['older_than_days']} quiet days: "
+                   f"{'at most ' if s['at_most'] else ''}{fmt_bytes(s['quiet_then'])} within "
+                   f"{s['within_days']} days.")
+    default = next((s for s in known if not s["days_from_record"]), None)
+    return out + ([_default_text(default)] if default else [])
+
+
+def _default_text(s):
+    """Why the days of a suggestion, or of a kind in without_a_rule, are only a default."""
+    length, first = s["record_days"], SUGGEST_DAYS[0]
+    return (f"{s['older_than_days']} quiet days is a default: the record ({_days_text(length)}) " + (
+        f"is too short to say that fewer are enough. From {first} days on it can."
+        if length < first else "does not say yet that fewer are enough."))
+
+
+def _folders(count):
+    return f"{count:,} folder{'s' if count != 1 else ''}"
+
+
+def suggestions(home, scan, policy, lines, time_limit, stall_limit, named=None):
+    """(rules worth switching on, ids there was no time to measure, [{"id", "reason"}] of those
+    left out because nobody can say whether a program uses them), biggest first. named: what each
+    id would have freed when it was last named; it counts again once that has doubled."""
+    named, end = named or {}, time.monotonic() + time_limit
+    now, week = _now(), SUGGEST_WITHIN * 86400
+    length, stats = _scan_record(scan, lines)
+    found, unmeasured, left_out, todo, in_use = [], [], [], [], in_use_check()
+    for entry, rows, days, told, ripe in undecided_kinds(home, scan, policy, length, stats):
+        need = max(SUGGEST_MIN_BYTES, 2 * named.get(entry.id, 0))
+        size = sum(map(_disk, ripe))
+        if size >= need:  # else it cannot free that much, whatever a closer look says
+            todo.append((size, need, entry, rows, days, told))
+    for _size, need, entry, rows, days, told in sorted(todo, key=lambda t: -t[0]):
+        left = end - time.monotonic()
+        if left <= 0:
+            unmeasured.append(entry.id)
+            continue
+        rule = {"action": "clean", "older_than_days": days}
+        trial = dict(policy, items=dict(policy.get("items", {}), **{entry.id: rule}))
+        blocks, asked = {}, {r["rel"] for r in rows}
+        plan, _recent = build_plan(home, scan, trial, [], left, stall_limit, fresh=True,
+                                   in_use=in_use, blocks=blocks, now=now + week, ids={entry.id})
+        plan = [r for r in plan if r.get("part_of", r["rel"]) in asked]
+        if any(r["reason"] == LOOK_FAILED for r in plan):
+            left_out.append({"id": entry.id, "reason": LOOK_FAILED})
+            continue
+        then = [r for r in plan if r["remove"]]
+        today = [r for r in then if min(r["days_quiet"], r.get("project_idle_days", math.inf))
+                 - SUGGEST_WITHIN >= days]
+        cut = time.monotonic() >= end or any(r["reason"] == OUT_OF_TIME for r in plan)
+        frees = _freed(then, blocks)
+        if frees < need:
+            if cut:
+                unmeasured.append(entry.id)
+            continue
+        title, rest = _title(entry)
+        things, again = stats.get(entry.id, {}).get(days, (0, 0))
+        found.append({
+            "id": entry.id, "title": title, "things": len(rows),
+            "how_it_knows": _how_known(entry), "after_that": rest or RETURNS[entry.returns] + ".",
+            "older_than_days": days, "days_from_record": told, "record_days": length,
+            "quiet_things": things, "used_again": again,
+            "frees": frees, "frees_today": _freed(today, blocks), "within_days": SUGGEST_WITHIN,
+            "on_paper": sum(r["bytes"] for r in then), "things_then": len(then),
+            "things_today": len(today), "at_least": cut or _minimum(then, blocks),
+            "command": f"{NAME} policy set {entry.id} clean --older-than-days {days}"})
+    return sorted(found, key=lambda s: -s["frees"]), unmeasured, left_out
+
+
+def too_short(policy, lines):
+    """Rules whose things keep coming back: [{"id", "removed", "came_back", "older_than_days"}].
+    Only what a rule removed that is still the same, and nothing from the future: the clock may
+    have been set back. id: also a kind, or a path."""
+    now = _now()
+    since = now - SHORT_DAYS * 86400
+    removed, back = (collections.Counter(
+        (r["rule"]["from"], r["rule"]["name"], r["rule"]["days"]) for line in lines
+        for r in line.get(key, ()) if since <= r["removed"] <= now and r.get("rule"))
+        for key in ("cleaned", "back"))
+    out = []
+    for which, count in removed.items():
+        place, name, days = which
+        rule = (policy.get(RULE_PLACES[place]) or {}).get(name)
+        if (rule and (rule.get("action"), rule.get("older_than_days")) == ("clean", days)
+                and count >= SHORT_THINGS and SHORT_BACK * back[which] > count):
+            out.append({"id": disp(name) if place == "path" else name, "removed": count,
+                        "came_back": back[which], "older_than_days": days})
+    return sorted(out, key=lambda r: -r["came_back"])
+
+
+def new_suggestions(home, scan, lines, stall_limit):
+    """For a watch: the suggestions it has not named yet, or that would free twice as much now,
+    and what it had to leave out (see suggestions)."""
+    named = {}
+    for e in read_change_log(home) or ():
+        named.update((s["id"], s["frees"]) for s in e.get("suggestions", ()))
+    policy = load_policy(home, required=False) or default_policy()
+    found, _, left_out = suggestions(home, scan, policy, lines, SUGGEST_TIME_LIMIT, stall_limit, named)
+    return [{k: s[k] for k in ("id", "older_than_days", "frees")} for s in found], left_out
+
+
+def cmd_suggest(args, home):
+    scan = latest_scan(home)
+    if scan is None:
+        print(f"No scan yet. Run `{NAME} scan` first.")
+        return 1
+    policy = load_policy(home, required=False) or default_policy()
+    lines = read_history(home)
+    found, unmeasured, left_out = suggestions(home, scan, policy, lines, args.time_limit,
+                                              args.stall_limit)
+    known, short = without_a_rule(home, scan, policy, lines, found), too_short(policy, lines)
+    if args.json:
+        print(json.dumps({"scanned_at": scan["scanned_at"], "suggestions": found,
+                          "without_a_rule": known, "left_out": left_out,
+                          "not_enough_time_for": unmeasured, "rules_that_look_too_short": short},
+                         indent=2, ensure_ascii=False))
+        return 0
+    if not found:
+        checked = " among the kinds it could check" if left_out or unmeasured else ""
+        print(f"Nothing to suggest{checked}: no rule "
+              "for a cache or a project folder that you have not decided yet would free "
+              f"{fmt_bytes(SUGGEST_MIN_BYTES)} within {SUGGEST_WITHIN} days.")
+    for n, s in enumerate(found, 1):
+        days, more = s["older_than_days"], "at least " if s["at_least"] else ""
+        print(f"{n}. {s['title']}, {_folders(s['things'])}")
+        print(f"   How it knows: {s['how_it_knows']}. {s['after_that']}")
+        print(f"   Frees {more if s['frees_today'] else ''}{fmt_bytes(s['frees_today'])} today and "
+              f"{more}{fmt_bytes(s['frees'])} within {s['within_days']} days if nobody uses them "
+              f"({fmt_bytes(s['on_paper'])} on paper).")
+        print(f"   After {days} quiet days {s['used_again']} of {s['quiet_things']} were used again "
+              f"(record of {_days_text(s['record_days'])})." if s["days_from_record"] else
+              f"   {_default_text(s)}")
+        print(f"   Switch it on: {s['command']}")
+        print()
+    if found:
+        print("What a clean removes goes to the Trash first; the space is free once that is empty. "
+              "macOS does not note every read, such as a script that another program runs, so "
+              "something in use can look quiet: look at the dry "
+              f"run (`{NAME} clean`) before you apply it. `{NAME} policy set <id> keep` ends a "
+              "suggestion.")
+    if unmeasured:
+        print(f"Not enough time to measure: {', '.join(unmeasured)}.")
+    for ids, reason in _left_out(left_out):
+        print(f"Left out: {ids} ({reason}).")
+    print("".join(text + "\n" for text in _known_lines(known)), end="")
+    if short:
+        print("Rules that look too short:")
+    for r in short:
+        longer = next((d for d in (14, 30, 60, 90) if d > r["older_than_days"]), None)
+        rule = f"clean --older-than-days {longer}" if longer else "keep"
+        print(f"  {r['id']} (after {_days_text(r['older_than_days'])}): {r['came_back']} of "
+              f"{r['removed']} things removed in the last {SHORT_DAYS} days came back within "
+              f"{CAME_BACK_DAYS}. Longer: {NAME} policy set {shlex.quote(r['id'])} {rule}")
     return 0
 
 
@@ -3800,6 +4776,7 @@ def scrub_saved(home, folder):
                              and not _inside(catalog_rel(r["project"]), [folder])]
         _write_json(path, data)
     scrub_change_log(home, folder)
+    scrub_history(home, [folder])
     ledger = saved(ledger_path(home))
     if ledger:
         ledger["rows"] = {k: r for k, r in ledger["rows"].items() if not hidden(k)}
@@ -3841,6 +4818,7 @@ def cmd_private(args, home):
         if not same:
             print(f"{disp(rel)} was not private.")
             return 1
+        scrub_history(home)  # what an older version left in it stays hidden
         _write_json(path, {"about": PRIVATE_ABOUT, "folders": sorted({*folders} - same)})
         print(f"{disp(rel)} is no longer private; the next scan lists what is inside it.")
         return 0
@@ -3875,9 +4853,12 @@ def cmd_private(args, home):
 # ----------------------------------------------------------------------------- clean
 
 def _blank_measure():
-    return {"bytes": 0, "on_disk": 0, "shared": [], "newest": 0.0, "unreadable": False, "mount": False, "timeout": False,
+    return {"bytes": 0, "on_disk": 0, "shared": [], "newest": 0.0, "used": 0.0,
+            "unreadable": False, "mount": False, "timeout": False,
             "missing": False, "link": False, "no_answer": False, "private": False, "git": [],
-            "bare": []}  # bare: maybe a bare git repository (see chat_git_check)
+            "bare": [],  # maybe a bare git repository (see git_check)
+            "modules": [],  # what a repository keeps of its submodules
+            "holds": [], "app": False}  # of a marked cache: see marked_problem
 
 
 def unit_of(container, parents, rel):
@@ -3895,11 +4876,15 @@ def unit_of(container, parents, rel):
     return None if unit in parents else container + unit
 
 
-def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), written=False):
+MEASURE_AT_ONCE = 200
+
+
+def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), written=False,
+                 marked=()):
     """Size, newest change and git folders of items, read by the child walker. For a
     container (units: {rel: unit parents}), also the same per unit, under "units".
     private: folders ("a/b") only totalled, never listed; "private" marks what holds one.
-    written: as for walk."""
+    written: as for walk. marked: which of the items are marked caches."""
     units = {r: {tuple(q.split("/")) if q else () for q in qs}
              for r, qs in (units or {}).items()}
     deadline = time.monotonic() + time_limit
@@ -3908,7 +4893,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
         res[r]["units"] = {}
     seen = {r: set() for r in rels}
     charged = {r: set() for r in rels}
-    todo = sorted(set(rels))
+    todo, own_reads = list(dict.fromkeys(rels)), _own_reads(home)
 
     def part(root, rel, is_dir=True):
         """Where a path's numbers go: its unit, or the item as a whole."""
@@ -3919,14 +4904,16 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
         return res[root]
 
     while todo:
-        # An item inside another item is measured in a later round, on its own.
-        batch = [r for r in todo if not any(o != r and r[:len(o)] == o for o in todo)]
+        # An item inside another item is measured in a later round, on its own. Not too many
+        # at once: when the time runs out, the rounds before are whole.
+        left = set(todo)
+        batch = [r for r in todo if not any(r[:n] in left for n in range(len(r)))][:MEASURE_AT_ONCE]
         todo = [r for r in todo if r not in batch]
 
         def on_listing(rel, root, msg):
             m = res[root]
             if "self" in msg:
-                kind, size, newest = msg["self"]
+                kind, size, newest, used = msg["self"]
                 m["bytes"] += size
                 if "file" in msg:
                     disk, info = msg["file"]
@@ -3935,7 +4922,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                         m["shared"].append(info + [size])
                 else:
                     m["on_disk"] += size
-                m["newest"] = max(m["newest"], newest)
+                m["newest"], m["used"] = max(m["newest"], newest), max(m["used"], used)
                 m["link"] = m["link"] or kind == "link"
                 m["mount"] = m["mount"] or kind == "other-disk"
             if "err" in msg:
@@ -3954,11 +4941,23 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
             for name, _reason in msg.get("x") or ():
                 part(root, rel + (name,))["unreadable"] = True
             # looks like a bare repository, and is no part of the repository around it
-            if {"objects", "refs"} <= {row[0].lower() for row in msg.get("e") or ()} and not any(
-                    name.lower() == ".git"
-                    and _is_repository(os.path.join(home, *rel[:n])) is not False
-                    for n, name in enumerate(rel)):
-                part(root, rel)["bare"].append(os.path.join(home, *rel))
+            if GIT_FOLDER <= {row[0].lower() for row in msg.get("e") or ()}:
+                around = next((n for n, name in enumerate(rel) if name.lower() == ".git"
+                               and _is_repository(os.path.join(home, *rel[:n])) is not False), None)
+                kind = ("bare" if around is None else
+                        "modules" if "modules" in map(str.lower, rel[around:]) else None)
+                if kind:
+                    part(root, rel)[kind].append(os.path.join(home, *rel))
+            if root in marked:
+                rows = msg.get("e") or ()
+                m["app"] = m["app"] or _repository_or_app(rows)
+                names = {row[0] for row in rows}
+                for name, kind, _size, _newest, _link, markers, *_ in rows:
+                    crel = rel + (name,)
+                    entry = match_path(crel) or (
+                        kind == 1 and match_project(crel, names, markers or ()))
+                    if entry:
+                        m["holds"].append("/".join(crel))
             subs = {}
             for name, *info in msg.get("shared", ()):
                 p = part(root, rel + (name,), False)
@@ -3969,7 +4968,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                 p["shared"].append(info)
                 if p is not m:
                     m["shared"].append(info)
-            for name, kind, size, newest, link, _markers, disk in msg.get("e") or ():
+            for name, kind, size, newest, link, _markers, disk, used in msg.get("e") or ():
                 crel = rel + (name,)
                 p = part(root, crel, kind != 0)
                 if name.lower() == ".git":  # git finds .GIT too where the disk does
@@ -3985,7 +4984,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                 for t in ((m, p) if p is not m else (m,)):
                     t["bytes"] += size
                     t["on_disk"] += disk
-                    t["newest"] = max(t["newest"], newest)
+                    t["newest"], t["used"] = max(t["newest"], newest), max(t["used"], used)
                 if kind == 1:
                     subs[name] = root
             if "f" in msg:
@@ -3994,6 +4993,7 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                     t["bytes"] += msg["f"][0]
                     t["on_disk"] += msg["f"][3]
                     t["newest"] = max(t["newest"], msg["f"][1])
+                    t["used"] = max(t["used"], msg["f"][4])
             return subs
 
         def on_no_answer(rel, root, why, _waited):
@@ -4003,16 +5003,20 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
             for rel, root in rows:
                 part(root, rel)["no_answer"] = True
 
-        cut, _pending = walk(home, {r: r for r in batch}, on_listing,
+        cut, pending = walk(home, {r: r for r in batch}, on_listing,
                              max(0.0, deadline - time.monotonic()), stall_limit,
                              describe=True, skip_slow=False, on_no_answer=on_no_answer,
                              on_skipped=on_skipped,
                              private={tuple(f.split("/")) for f in private}, written=written,
-                             freeing=True)
+                             freeing=True, own_reads=own_reads)
         if cut:
-            for r in batch + todo:
+            for r in todo + list(pending.values()):
                 res[r]["timeout"] = cut
             break
+    if not _notes_reads(home):
+        for m in res.values():
+            for part in (m, *m.get("units", {}).values()):
+                part["used"] = 0.0
     return res
 
 
@@ -4050,7 +5054,24 @@ GIT_LOCAL_ENV = {
     "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"}
 
 
-def _git_proc(repo, *argv, timeout=60):
+_git_end = math.inf  # when git must have answered (time.monotonic()); only a plan has an end
+
+
+@contextlib.contextmanager
+def _git_until(end):
+    """No git runs past `end` for as long as this lasts, in whatever thread it is asked."""
+    global _git_end
+    before, _git_end = _git_end, end
+    try:
+        yield
+    finally:
+        _git_end = before
+
+
+def _git_proc(repo, *argv, timeout=60, asked=None):
+    left = _git_end - time.monotonic()
+    if left <= 0:
+        return None
     # The repo may sit inside a downloaded cache, so switch off what its own config
     # could make git run, and any network transport. GIT_OPTIONAL_LOCKS=0 keeps
     # `git status` from writing the index. The ceiling keeps it from answering for a
@@ -4061,13 +5082,18 @@ def _git_proc(repo, *argv, timeout=60):
                GIT_CEILING_DIRECTORIES=os.path.dirname(repo))
     hardening = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
                  "-c", "core.untrackedCache=false", "-c", "protocol.allow=never",
-                 "-c", "log.showSignature=false"]
+                 "-c", "log.showSignature=false",
+                 "-c", "core.bigFileThreshold=1"]  # reads most files instead of mapping them
     try:
-        return subprocess.run(["git"] + hardening + ["-C", repo] + list(argv),
-                              capture_output=True, text=True, errors="surrogateescape",
-                              env=env, timeout=timeout, stdin=subprocess.DEVNULL)
+        proc = subprocess.run(["git"] + hardening + ["-C", repo] + list(argv),
+                              capture_output=True, env=env, timeout=min(timeout, left),
+                              **({"stdin": subprocess.DEVNULL} if asked is None
+                                 else {"input": os.fsencode(asked)}))
     except (OSError, subprocess.TimeoutExpired):
         return None
+    # not text=True: that reads a \r, which a name may have, as a line break
+    proc.stdout, proc.stderr = os.fsdecode(proc.stdout), os.fsdecode(proc.stderr)
+    return proc
 
 
 def _git(repo, *argv):
@@ -4089,14 +5115,19 @@ def _repo_config_runs_programs(repo):
     proc = _git_proc(repo, "config", "--show-scope", "--get-regexp", _RUNS_PROGRAMS)
     if proc is None or proc.returncode not in (0, 1):  # 1: no such setting
         return True
+    # core.fsmonitor may also say that there is none; SwiftPM writes that into its checkouts
     return any(line.split(None, 1)[0] not in ("global", "system", "command")
+               and not re.fullmatch(r"\S+\s+core\.fsmonitor (false|no|off|0|)", line, re.IGNORECASE)
                for line in proc.stdout.splitlines() if line.strip())
 
 
-# Ignored files `git worktree remove` may take with it: folders that rebuild (build
-# output only where its marker is, as the scan finds it) and Finder's .DS_Store.
+# Ignored files `git worktree remove` may take with it: folders that rebuild (build output only
+# where its marker is, as the scan finds it, and what is marked as a cache) and Finder's .DS_Store.
 WORKTREE_IGNORED_DIRS = set(_PROJECT_BY_NAME) | {"__pycache__"}
 WORKTREE_IGNORED_FILES = {".DS_Store"}
+GIT_FOLDER = {"objects", "refs"}  # what looks like a repository without files, whole or not
+# The lists of public certificates that packages ship (certifi, botocore; grpc).
+PUBLIC_CERTIFICATES = {"cacert.pem", "roots.pem"}
 # Names inside those folders that a person may still need: if one is there, it stays.
 WORKTREE_KEEP_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks",
                        "*.keystore", "*.mobileprovision", "*.provisionprofile", "id_rsa*",
@@ -4116,27 +5147,72 @@ def _staged(repo):
     return None if out is None else bool(out.strip("\0"))
 
 
-def _hidden_from_status(repo):
+def _hidden_from_status(out):
     """Whether the index marks files assume-unchanged or skip-worktree: `git status`
-    does not look at those, so an edit to one would not show. None when git cannot say."""
-    out = _git(repo, "ls-files", "-v", "-z")
-    if out is None:
-        return None
+    does not look at those, so an edit to one would not show. out: `git ls-files -v -s -z`."""
     return any(e[:1].islower() or e[:1] == "S" for e in out.split("\0") if e)
 
 
-def _ignored_problem(path, entries):
-    """Why the ignored files of a worktree would be lost with it, or None. entries: the
-    `!!` paths of `git status`. Inconclusive means a reason."""
+def _may_be_needed(path, rel):
+    """Whether the name of a file (`rel` in the checkout `path`) is one of WORKTREE_KEEP_NAMES. Not a
+    `cacert.pem` or `roots.pem` that an installed package ships: public certificates. The folders
+    between it and `node_modules` or `site-packages` say whether it is in a package."""
+    *folders, name = rel.split("/")
+    fits = [p for p in WORKTREE_KEEP_NAMES if fnmatch.fnmatchcase(name.lower(), p.lower())]
+    if name not in PUBLIC_CERTIFICATES:
+        return bool(fits)
+    top = max((n for n, folder in enumerate(folders) if folder in ("node_modules", "site-packages")),
+              default=None)
+
+    def marked(name, first, last):  # one of the folders at these depths
+        return any(os.path.lexists(os.path.join(path, *folders[:n], name))
+                   for n in range(first, last + 1))
+    if top is None:
+        return True
+    if folders[top] == "node_modules":
+        return not marked("package.json", top + 2, len(folders))
+    return not (marked("pyvenv.cfg", 1, top) and marked("__init__.py", top + 2, len(folders)))
+
+
+def _submodule_problem(path, listed, checked=()):
+    """Why the folder of a submodule in the checkout `path` would be lost with it, or None: no git
+    command shows files there when it is not checked out. listed: `git ls-files -v -s -z`."""
+    for entry in listed.split("\0"):
+        about, _, rel = entry.partition("\t")
+        full = os.path.join(path, rel)
+        if about.split(" ")[1:2] != ["160000"] or full in checked:
+            continue
+        try:
+            files = (set(os.listdir(full)) - WORKTREE_IGNORED_FILES
+                     if stat.S_ISDIR(os.lstat(full).st_mode) else True)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return f"could not check {rel}, the folder of a submodule"
+        if files:
+            return f"it holds files in {rel}, the folder of a submodule that is not checked out"
+    return None
+
+
+def _ignored_problem(path, entries, checked=()):
+    """Why the ignored files of a worktree or a repository would be lost with it, or None.
+    entries: the `!!` paths of `git status`. checked: the repositories in it that git_check asks
+    on their own, so they are no reason here; none for a worktree, as nobody asks about those in it.
+    Inconclusive means a reason."""
     dirs = []
     for rel in entries:
         name = os.path.basename(rel.rstrip("/"))
         full = os.path.join(path, rel.rstrip("/"))
+        if full in checked:
+            continue
         try:
             st = os.lstat(full)
         except OSError:
             return f"could not check {rel}, which git ignores"
         if name in WORKTREE_IGNORED_FILES and stat.S_ISREG(st.st_mode):
+            continue
+        if stat.S_ISDIR(st.st_mode) and _is_cache_tag(os.path.join(full, CACHE_TAG)):
+            dirs.append(rel.rstrip("/") + "/")
             continue
         if name in WORKTREE_IGNORED_DIRS and stat.S_ISDIR(st.st_mode):
             if name in _PROJECT_BY_NAME:
@@ -4160,17 +5236,27 @@ def _ignored_problem(path, entries):
     if files is None:
         return "git could not list the files it ignores"
     for f in filter(None, files.split("\0")):
+        if os.path.join(path, f.rstrip("/")) in checked:
+            continue
         if f.endswith("/"):
             return f"it holds another git project, {f.rstrip('/')}, in a folder git ignores"
         if os.path.basename(f) in WORKTREE_IGNORED_FILES:
             continue
         if not any(f.startswith(d) for d in dirs):
             return f"it holds files git ignores that would be lost, such as {f}"
-        if any(fnmatch.fnmatchcase(os.path.basename(f).lower(), p.lower())
-               for p in WORKTREE_KEEP_NAMES):
+        if _may_be_needed(path, f):
             return (f"it holds {f}, which git ignores and a person may still need; remove "
                     "it yourself if it is not needed")
-    return None
+    # git shows no repository without files, nor one that is damaged
+    unread = []
+    for top in () if checked else dirs:
+        for folder, folders, names in os.walk(os.path.join(path, top), onerror=unread.append):
+            held = {name.lower() for name in folders + names}
+            if (".git" in held and _is_repository(folder) is not False
+                    or GIT_FOLDER <= held):
+                return (f"it holds another git project, {os.path.relpath(folder, path)}, in a "
+                        "folder git ignores")
+    return "could not look inside all that git ignores in it" if unread else None
 
 
 def _private_problem(home, path, private, what):
@@ -4184,8 +5270,8 @@ def _private_problem(home, path, private, what):
 def worktree_check(home, path, private=()):
     """(why this worktree must stay, None) or (None, {"upstream", "commit", "head",
     "git_dir"}). It may go when it is a linked worktree, not locked, nothing in it is
-    uncommitted, staged or untracked, the files git ignores are only build output, and
-    its branch has an upstream that holds every commit. Reads only: `git status` runs
+    uncommitted, staged or untracked, the files git ignores are only build output, its branch
+    has an upstream that holds every commit, and no other one was made in it and left there. Reads only: `git status` runs
     with GIT_OPTIONAL_LOCKS=0. Called when planning and again right before removal.
     private: private folders ("a/b" under home); neither the checkout nor its folder in
     the repository may be in, be or hold one."""
@@ -4210,8 +5296,8 @@ def worktree_check(home, path, private=()):
     if problem:
         return problem, None
     try:  # the repository must name this folder as its worktree, too
-        with open(os.path.join(git_dir, "gitdir"), encoding="utf-8", errors="replace") as f:
-            back = f.read(4096).strip()
+        with _open_plain(os.path.join(git_dir, "gitdir")) as f:
+            back = os.fsdecode(f.read(4096)).strip()
     except OSError:
         back = ""
     # git --relative-paths writes it relative to the repository's folder for it
@@ -4237,13 +5323,13 @@ def worktree_check(home, path, private=()):
         ignored.append(entry[3:])
     if staged:
         return "it has staged changes", None
-    hidden = _hidden_from_status(path)
-    if hidden is None:
+    listed = _git(path, "ls-files", "-v", "-s", "-z")
+    if listed is None:
         return "git could not check it for changes", None
-    if hidden:
+    if _hidden_from_status(listed):
         return ("git is told to skip some of its files when it looks for changes "
                 "(assume-unchanged or skip-worktree), so edits to them would not show"), None
-    problem = _ignored_problem(path, ignored)
+    problem = _submodule_problem(path, listed) or _ignored_problem(path, ignored)
     if problem:
         return problem, None
     upstream = _git(path, "rev-parse", "--symbolic-full-name", "@{upstream}")
@@ -4261,6 +5347,9 @@ def worktree_check(home, path, private=()):
         return "git could not compare it with its upstream", None
     if int(ahead) > 0:
         return f"it has {int(ahead)} commits not pushed to {upstream}", None
+    problem = _left_behind(path, "it", f"worktrees/{os.path.basename(git_dir)}/HEAD")
+    if problem:
+        return problem, None
     commit, head = last_commit(path), _git(path, "rev-parse", "--verify", "-q", "HEAD")
     if commit is None or not head:
         return "could not read its last commit", None
@@ -4268,11 +5357,11 @@ def worktree_check(home, path, private=()):
                   "git_dir": git_dir}
 
 
-def remove_worktree(home, path, planned=None, private=()):
+def remove_worktree(home, path, approved, planned=None, private=()):
     """`git worktree remove` (never --force), after checking everything again: the
     worktree checks, files an outer repository tracks, and that its commit and upstream
     are still those the dry run saved (planned: {"upstream", "head"}; without them it
-    stays). private: as for worktree_check. Returns (how, why it
+    stays). approved: as for remove_item. private: as for worktree_check. Returns (how, why it
     stays, partly): partly is True when git failed after it may have deleted something."""
     reason = check_path(home, path)
     if reason:
@@ -4283,6 +5372,8 @@ def remove_worktree(home, path, planned=None, private=()):
     elif reason is None and any(info[k] != planned[k] for k in ("upstream", "head")):
         reason = "its commit or upstream changed since the dry run; run the dry run again"
     reason = reason or git_check(home, path, [])
+    if reason is None and not _still(path, approved):
+        reason = SWAPPED
     if reason:
         return None, reason, False
     # a long limit: stopping git while it deletes would leave half a worktree
@@ -4298,6 +5389,13 @@ def remove_worktree(home, path, planned=None, private=()):
     if partly:
         return None, f"git worktree remove failed part way: {err}", True
     return None, f"git worktree remove refused: {err}", False
+
+
+def _same_place(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def _is_repository(folder):
@@ -4319,39 +5417,296 @@ def _is_repository(folder):
         return None
 
 
-def git_check(home, path, git_dirs):
-    """Refuse git projects with unsaved work inside the item, and files git tracks."""
-    for repo in git_dirs:
+def _unsaved(repo, name, listed, checked):
+    """Why the files of a repository could be lost, or None. listed: `git ls-files -v -s -z`.
+    checked: as for _ignored_problem."""
+    # Submodules are not entered here: each is a .git of its own in the walk, and
+    # gets this same check, config gate first.
+    status = _git(repo, "status", "--porcelain", "-z", "--ignored", "--untracked-files=normal",
+                  "--ignore-submodules=all")
+    staged = _staged(repo)  # a staged submodule pointer, which that hides
+    if None in (status, staged, listed):
+        return f"git project {name} could not be checked"
+    entries = [entry for entry in status.split("\0") if entry]
+    if staged or any(not entry.startswith("!! ") for entry in entries):
+        return f"git project {name} has uncommitted changes"
+    if _hidden_from_status(listed):
+        return (f"git project {name} skips some of its files when it looks for changes "
+                "(assume-unchanged or skip-worktree)")
+    problem = _submodule_problem(repo, listed, checked) or _ignored_problem(
+        repo, [entry[3:] for entry in entries], checked)
+    return problem and f"git project {name}: {problem}"
+
+
+# What a reflog says of a move to a commit that came from somewhere else.
+_LOOKED_AT = re.compile(r"(checkout|clone|reset):|(merge |pull).*: Fast-forward\Z", re.DOTALL)
+_REFLOG_LINE = re.compile(  # the commit before, the one after, who and when, and what was done
+    r"([0-9a-f]{40,}) ([0-9a-f]{40,}) [^>]*> \d+ [-+]\d+(?:\t(.*))?", re.DOTALL)
+
+
+def _is_download(repo, common):
+    """Whether nobody worked in a repository, as its reflogs show: those of HEAD and of each branch
+    are whole, from the first entry to where it is now, and tell only of a clone, a checkout, a
+    reset or a fast-forward. Not when it has worktrees, which had a HEAD too. common: its git
+    folder."""
+    def only_moved(ref, now):
+        try:
+            with _open_plain(os.path.join(common, "logs", ref)) as f:
+                lines = os.fsdecode(f.read()).split("\n")
+        except OSError:
+            return False
+        at = ""  # git leaves out what expired, also in the middle
+        for line in lines[:-1]:
+            entry = _REFLOG_LINE.fullmatch(line)
+            if not entry or not _LOOKED_AT.match(entry[3] or "") or (
+                    entry[1] != at if at else entry[1].strip("0")):
+                return False
+            at = entry[2]
+        return at == now != ""
+
+    if os.path.lexists(os.path.join(common, "worktrees")):
+        return False
+    head = (_git(repo, "rev-parse", "--verify", "-q", "HEAD") or "").strip()
+    if not only_moved("HEAD", head):
+        return False
+    branches = _git(repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads")
+    return branches is not None and all(
+        only_moved(ref, now) for now, _, ref in
+        (line.partition(" ") for line in branches.split("\n") if line))
+
+
+def _stashed(repo, name):
+    """Why the stash of a repository could be lost, or None."""
+    stashes = _git(repo, "for-each-ref", "refs/stash")  # `git stash list` needs the files
+    if stashes is None:
+        return f"git project {name} could not be checked"
+    return f"git project {name} has stashed changes" if stashes.strip() else None
+
+
+def _unpushed(repo, name):
+    """Why commits on the branches of a repository, or its stash, could be lost, or None."""
+    unpushed = _git(repo, "log", "--branches", "--not", "--remotes", "--oneline", "-n", "1")
+    if unpushed is None:
+        return f"git project {name} could not be checked"
+    if unpushed.strip():
+        return f"git project {name} has commits that are not pushed"
+    return _stashed(repo, name)
+
+
+def _on_no_branch(repo, name, common, inside):
+    """Why a worktree elsewhere, or a commit that is on no branch, needs the repository, or None.
+    common: its git folder. inside: the folder that goes, with a / at the end."""
+    # its history is in this folder: moved, it is lost for the worktrees elsewhere, and so
+    # is a commit that only a worktree still names, there or not
+    if common.startswith(inside):
+        trees, heads = _git(repo, "worktree", "list", "--porcelain", "-z"), set()
+        if trees is None:
+            return f"git project {name} could not be checked"
+        for block in trees.split("\0\0"):
+            tree, *rest = block.split("\0")
+            tree = tree[len("worktree "):]
+            # the folder itself counts as inside: it may be the repository
+            if tree and not (os.path.realpath(tree) + os.sep).startswith(inside) and (
+                    # locked: on a disk that is not always there
+                    any(field.split(" ")[0] == "locked" for field in rest)
+                    or not _is_gone(tree)):
+                return f"git project {name} has a worktree outside this folder"
+            head = next((f[len("HEAD "):] for f in rest if f.startswith("HEAD ")), "")
+            if any(f.startswith("branch refs/heads/") for f in rest):
+                continue  # which _unpushed compared
+            if head.strip("0"):
+                heads.add(head)
+            elif head:
+                # only zeros: a branch without a commit yet, or a HEAD git cannot read
+                return f"git project {name} could not be checked"
+    elif (_git(repo, "symbolic-ref", "-q", "HEAD") or "").startswith("refs/heads/"):
+        heads = ()  # on a branch, which _unpushed compared
+    else:  # the other worktrees of a repository elsewhere lose nothing
+        heads = {"HEAD"}
+    loose = _git(repo, "log", "-n", "1", "--format=%h", *sorted(heads), "--not", "--branches",
+                 "--remotes", "--") if heads else ""
+    if loose is None:
+        return f"git project {name} could not be checked"
+    if loose.strip():
+        return (f"git project {name} has commits on no branch (detached HEAD), not pushed, "
+                f"such as {loose.strip()}")
+    return None
+
+
+def _moves(repo, log):
+    """What the reflog of a HEAD tells, or those of all branches ("--branches"): (commits made
+    there, not only looked at or fetched, each with the name of its log; commits that an amend or a
+    rebase replaced). None: git cannot say."""
+    said = _git(repo, "log", "-g", "--format=%H%x00%gD%x00%gs", log, "--")
+    if said is None:
+        empty = _git_proc(repo, "reflog", "exists", log)  # 1: no commit yet
+        return ({}, []) if empty is not None and empty.returncode == 1 else None
+    made, replaced, last = {}, {}, {}
+    for line in reversed(list(filter(None, said.split("\n")))):  # the oldest first
+        commit, name, what = line.split("\0", 2)
+        name = name.rpartition("@{")[0]
+        before = last.get(name)
+        if before and what.startswith(("commit (amend)", "rebase", "pull")):
+            replaced[before] = None
+        replaced.pop(commit, None)  # HEAD is on it again, as after `git rebase --abort`
+        if not (_LOOKED_AT.match(what) or what.startswith(("branch: ", "Branch: ", "fetch"))
+                # `git worktree add` gives no reason
+                or not (before or what) and log.startswith("worktrees/")):
+            made[commit] = name
+        last[name] = commit
+    return made, list(replaced)
+
+
+def _one_of(repo, commits, without, *refs):
+    """One of `commits` (or before them) that is in none of `without` and `refs`, "" when there is
+    none, or None when git cannot say."""
+    if not commits:
+        return ""
+    left = _git_proc(repo, "rev-list", "-n", "1", "--abbrev-commit", "--stdin", "--not", *refs,
+                     asked="\n".join([*commits, *("^" + c for c in without)]) + "\n")
+    return None if left is None or left.returncode else left.stdout.strip()
+
+
+def _left_behind(repo, who, log):
+    """Why a commit made here that only a reflog still names keeps the repository, or None: HEAD
+    or its branch left it, or its branch is gone. log: "HEAD"; "worktrees/<id>/HEAD" of a worktree,
+    there or not; or "--branches", for what was made on one in a worktree that is gone. Not one
+    that was only looked at, nor one that an amend or a rebase replaced: both happen all the
+    time."""
+    moves = _moves(repo, log)
+    left = moves and _one_of(repo, *moves, "--branches", "--remotes")
+    if left is None:
+        # git shows no reflog of a worktree on a branch without a commit: is anything in one lost?
+        return (None if log.startswith("worktrees/") and _git(
+            repo, "rev-list", "-n", "1", "--reflog", "--not", "--branches", "--remotes") == ""
+                else f"{who} could not be checked")
+    if log == "--branches":
+        log = "show " + next((moves[0][c] for c in moves[0] if left and c.startswith(left)), "")
+    shows = "git reflog" if log == "HEAD" else f"git reflog {log}"
+    return left and (f"{who} made commit {left}, which is on no branch now and not pushed "
+                     f"(`{shows}` shows it)") or None
+
+
+def _bare_problem(repo, name, inside, cache, own):
+    """Why a git folder without files of its own keeps the folder it is in, or None. With a commit
+    in it, it does. In a cache it may be a download: then what counts is that it came from a remote,
+    and that nothing elsewhere needs it. own: as in git_check; asked with their files already."""
+    common = os.path.realpath(repo)
+    if common in own:
+        return None
+    if (_git(repo, "rev-parse", "--is-bare-repository") or "").strip() == "false":
+        return f"it holds the git folder of a project elsewhere, {name}"  # also of one just begun
+    commit = _git(repo, "rev-list", "--all", "-n", "1")
+    if commit is None:
+        return f"bare git repository {name} could not be checked"
+    if not commit.strip():
+        return None
+    if not cache or not (_git(repo, "remote") or "").strip() and _git(
+            repo, "rev-list", "--all", "-n", "1", "--not", "--remotes") != "":
+        return f"it holds a bare git repository, {name}"
+    follows = _git(repo, "for-each-ref", "--count=1", "refs/remotes")
+    if follows is None:
+        return f"bare git repository {name} could not be checked"
+    # with only branches nothing tells a download from an own one
+    return ((_unpushed if follows.strip() else _stashed)(repo, name)
+            or _on_no_branch(repo, name, common, inside))
+
+
+GIT_AT_ONCE = 4  # repositories git is asked about at the same time
+
+
+def git_check(home, path, git_dirs, bare=(), modules=(), item=None):
+    """Why git work keeps the folder at `path`, or None. Every way to remove a folder asks here:
+    files git tracks from outside, and work in it that is nowhere else. git_dirs: the folders in it
+    with a .git. bare: those that look like a bare repository. modules: what its repositories keep
+    of their submodules. item: its catalog id. What git cannot say is a reason to stay."""
+    cache = item in ENTRIES and ENTRIES[item].kind == "cache"
+    if item == CHAT_SCRATCH:  # leftovers of test runs do not count; git is not asked about them
+        git_dirs, bare, modules = (
+            [repo for repo in repos if not any(
+                part.startswith("pytest-of-")
+                for part in os.path.relpath(repo, path).split(os.sep)[:-1])]
+            for repos in (git_dirs, bare, modules))
+    real_home, inside = os.path.realpath(home), os.path.realpath(path) + os.sep
+    checked = set(filter(_is_repository, git_dirs))
+    seen, own = set(), set()  # git folders asked about, and those of them not only for a worktree
+
+    def commits(repo, name, common, log="HEAD"):
+        if cache and log == "HEAD" and _is_download(repo, common):
+            return _stashed(repo, name)
+        reason = _unpushed(repo, name) or _on_no_branch(repo, name, common, inside)
+        if reason or log != "HEAD" and common.startswith(inside):  # in_log asks about it
+            return reason
+        return _left_behind(repo, f"git project {name}", log)
+
+    def in_repository(repo):
         name, known = disp(os.path.relpath(repo, home)), _is_repository(repo)
-        if known is False:
-            continue
-        if known is None or _git(repo, "rev-parse", "--git-dir") is None:
+        if known is False and repo not in checked:
+            return None  # one that was a repository just now is no "nothing here"
+        where = known and _git(repo, "rev-parse", "--absolute-git-dir", "--git-common-dir",
+                               "--show-toplevel")
+        if not where:
             return f"git project {name} could not be checked"
         if _repo_config_runs_programs(repo):
             return f"git project {name} sets programs for git to run in its own config"
-        # Submodules are not entered here: each is a .git of its own in the walk, and
-        # gets this same check, config gate first.
-        status = _git(repo, "status", "--porcelain", "--untracked-files=normal",
-                      "--ignore-submodules=all")
-        staged = _staged(repo)  # a staged submodule pointer, which that hides
-        if status is None or staged is None:
-            return f"git project {name} could not be checked"
-        if status.strip() or staged:
-            return f"git project {name} has uncommitted changes"
-        hidden = _hidden_from_status(repo)
-        if hidden is None:
-            return f"git project {name} could not be checked"
-        if hidden:
-            return (f"git project {name} skips some of its files when it looks for changes "
-                    "(assume-unchanged or skip-worktree)")
-        unpushed = _git(repo, "log", "--branches", "--not", "--remotes", "--oneline", "-n", "1")
-        stashes = _git(repo, "stash", "list")
-        if unpushed is None or stashes is None:
-            return f"git project {name} could not be checked"
-        if unpushed.strip():
-            return f"git project {name} has commits that are not pushed"
-        if stashes.strip():
-            return f"git project {name} has stashed changes"
+        git_dir, common, top = [*where[:-1].split("\n", 2), "", ""][:3]
+        if not _same_place(top, repo):
+            return f"git project {name} keeps its files in another folder"
+        common = os.path.realpath(os.path.join(repo, common))
+        linked = os.path.realpath(git_dir) != common
+        seen.add(common)
+        if not linked:
+            own.add(common)
+        return _unsaved(repo, name, note(common, repo), checked) or commits(
+            repo, name, common, f"worktrees/{os.path.basename(git_dir)}/HEAD" if linked else "HEAD")
+
+    def in_module(repo):  # of a submodule without files now (`git submodule deinit`)
+        common, name = os.path.realpath(repo), disp(os.path.relpath(repo, home))
+        if common in own:
+            return None
+        seen.add(common)
+        note(common)
+        return commits(repo, name, common)
+
+    def in_bare(repo):
+        if not os.path.lexists(os.path.join(repo, "HEAD")):
+            return None
+        note(os.path.realpath(repo))
+        reason = _bare_problem(repo, disp(os.path.relpath(repo, home)), inside, cache, own)
+        seen.add(os.path.realpath(repo))
+        return reason
+
+    def in_log(where):
+        common, log = where
+        repo = os.path.dirname(common) if common.lower().endswith(os.sep + ".git") else common
+        return _left_behind(common, f"git project {disp(os.path.relpath(repo, real_home))}", log)
+
+    def logs():  # of worktrees, there or not, and of branches: they go with the repository
+        for common in sorted(seen):
+            if common.startswith(inside):
+                yield common, "--branches"
+                with contextlib.suppress(FileNotFoundError):
+                    for name in sorted(os.listdir(os.path.join(common, "worktrees"))):
+                        yield common, f"worktrees/{name}/HEAD"
+
+    with _noting_git_reads(home) as note, \
+            concurrent.futures.ThreadPoolExecutor(GIT_AT_ONCE) as pool:
+        def first(ask, folders):
+            answers = [pool.submit(ask, folder) for folder in folders]
+            try:
+                return next(filter(None, (answer.result() for answer in answers)), None)
+            finally:
+                for answer in answers:
+                    answer.cancel()
+
+        reason = (first(in_repository, git_dirs) or first(in_module, modules)
+                  or first(in_bare, bare))
+        try:
+            reason = reason or first(in_log, logs())
+        except OSError:
+            reason = "could not look at the worktrees of a git project in it"
+        if reason:
+            return reason
     parent = os.path.dirname(path)
     while True:
         if (os.path.lexists(os.path.join(parent, ".git"))
@@ -4368,65 +5723,59 @@ def git_check(home, path, git_dirs):
     return None
 
 
-def chat_git_check(home, path, git_dirs, bare):
-    """git_check for one Orca chat's scratch folder. Repositories below a pytest-of-* folder
-    are leftovers of test runs: they do not count and git is not asked about them. In the
-    others, commits on no branch count as unpushed too: agents often work that way, and a
-    worktree elsewhere needs the repository where it is. bare: folders that look like a bare
-    repository; with a commit in it, such a one stays."""
-    git_dirs, bare = ([repo for repo in repos
-                       if not any(part.startswith("pytest-of-")
-                                  for part in os.path.relpath(repo, path).split(os.sep)[:-1])]
-                      for repos in (git_dirs, bare))
-    reason = git_check(home, path, git_dirs)  # first: it refuses a config that runs programs
-    for repo in git_dirs if reason is None else ():
-        if _is_repository(repo) is False:
-            continue
-        name, inside = disp(os.path.relpath(repo, home)), os.path.realpath(path) + os.sep
-        common = _git(repo, "rev-parse", "--git-common-dir")
-        trees = _git(repo, "worktree", "list", "--porcelain", "-z")
-        if not common or trees is None:
-            return f"git project {name} could not be checked"
-        # its history is in this folder: moved, it is lost for the worktrees elsewhere, and so
-        # is a commit that only a worktree still names, there or not
-        if os.path.realpath(os.path.join(repo, common.rstrip("\n"))).startswith(inside):
-            heads = set()
-            for block in trees.split("\0\0"):
-                tree, *rest = block.split("\0")
-                tree = tree[len("worktree "):]
-                # the folder itself counts as inside: it may be the repository
-                if tree and not (os.path.realpath(tree) + os.sep).startswith(inside) and (
-                        # locked: on a disk that is not always there. A line break in the
-                        # name may have been another one, as Python reads \r as \n
-                        any(field.split(" ")[0] == "locked" for field in rest)
-                        or "\n" in tree or not _is_gone(tree)):
-                    return f"git project {name} has a worktree outside this folder"
-                head = next((f[len("HEAD "):] for f in rest if f.startswith("HEAD ")), "")
-                if head.strip("0"):
-                    heads.add(head)
-                elif head and not any(f.startswith("branch ") for f in rest):
-                    # only zeros: a branch without a commit yet, or a HEAD git cannot read
-                    return f"git project {name} could not be checked"
-        elif (_git(repo, "symbolic-ref", "-q", "HEAD") or "").startswith("refs/heads/"):
-            continue  # on a branch, which git_check compared
-        else:  # the other worktrees of a repository elsewhere lose nothing
-            heads = {"HEAD"}
-        loose = _git(repo, "log", "-n", "1", "--oneline", *sorted(heads), "--not", "--branches",
-                     "--remotes") if heads else ""
-        if loose is None:
-            return f"git project {name} could not be checked"
-        if loose.strip():
-            return f"git project {name} has commits on no branch (detached HEAD), not pushed"
-    for repo in bare if reason is None else ():
-        if not os.path.lexists(os.path.join(repo, "HEAD")):
-            continue
-        commit = _git(repo, "rev-list", "--all", "-n", "1")
-        name = disp(os.path.relpath(repo, home))
-        if commit is None:
-            return f"bare git repository {name} could not be checked"
-        if commit.strip():
-            return f"it holds a bare git repository, {name}"
-    return reason
+MISPLACED = f"a {CACHE_TAG} counts only in a project or a hidden folder, and not in git's files"
+UNMARKED = f"its {CACHE_TAG} is gone, so nothing says that it is a cache"
+
+
+def marked_problem(home, rel, m, policy):
+    """Why a folder that its own program marked as a cache must stay, or None. Its mark says
+    nothing about a repository, an app or anything else in it that has a rule of its own."""
+    if not _is_cache_tag(os.path.join(home, rel, CACHE_TAG)):
+        return UNMARKED
+    if m["git"] or m["app"]:
+        return "it holds a git repository or an app"
+    if _marked_place(home, tuple(rel.split("/"))) is None:
+        return MISPLACED
+    held = m["holds"] + [p for p in policy.get("paths") or () if p != rel and _inside(p, [rel])]
+    return f"it holds {disp(held[0])}, which has a rule of its own" if held else None
+
+
+def _quiet_since(entry, changed, used):
+    """The time the rule's days count from: the last change, and for caches and developer
+    files the last read macOS noted when that is later."""
+    by_use = entry.kind in ("cache", "dev") and entry is not WORKTREE
+    return max(changed, used or 0) if by_use else changed
+
+
+def _recent_text(changed, quiet, now):
+    days = days_since(quiet, now)
+    return (f"used {days} days ago (a file in it was read)" if quiet > changed
+            else f"changed {days} days ago")
+
+
+def _add_recent(recent, row, changed, quiet, days, now):
+    """Count what is too recent. What only its last use keeps is also named."""
+    recent["count"] += 1
+    recent["bytes"] += _disk(row)
+    if days_since(changed, now) >= days:
+        recent["only_used"].append({"rel": row["rel"], "bytes": row["bytes"], "on_disk": _disk(row),
+                                    "reason": _recent_text(changed, quiet, now)})
+
+
+def _dates(m, quiet, now):
+    return {"last_changed_epoch": m["newest"],
+            "days_unchanged": days_since(m["newest"], now), "days_quiet": days_since(quiet, now),
+            "last_changed": iso(m["newest"]) if m["newest"] else None,
+            "last_used": iso(min(m["used"], now)) if m["used"] else None}
+
+
+OUT_OF_TIME = "ran out of time checking it"
+
+
+def _in_time(reason, late):
+    """`reason`, why git keeps a thing, unless the time is over: then it may only say that git
+    had none left to answer."""
+    return OUT_OF_TIME if reason and late() else reason
 
 
 def _measure_reason(m):
@@ -4434,7 +5783,7 @@ def _measure_reason(m):
     if m["no_answer"]:
         return "macOS did not answer while checking it (privacy prompt?)"
     if m["timeout"]:
-        return ("ran out of time checking it" if m["timeout"] == "time" else
+        return (OUT_OF_TIME if m["timeout"] == "time" else
                 "the tool's helper process did not start to check it")
     if m["missing"]:
         return "already gone"
@@ -4459,12 +5808,24 @@ def last_commit(repo):
         return None
 
 
-def project_activity(home, rel, time_limit, stall_limit, private):
+def _before_us(ours, folder, changed):
+    """`changed`, the time of a folder, or the one before when our own move left it there."""
+    after, before = (ours or {}).get(folder, (None, None))
+    return before if changed == after else changed
+
+
+def project_activity(home, rel, time_limit, stall_limit, private, ours=None):
     """When anything in a project folder last changed outside .git and build output,
     read again now by the child walker (the same rule the scan uses): an epoch, or None
-    when the walk could not see all of it."""
+    when the walk could not see all of it. The time of the project folder itself counts too:
+    only that shows that a file in it was deleted. ours: {folder: (its time once this clean had
+    moved something out of it, its time before)}; our move is no use of the project, so the
+    time before counts."""
     root = tuple(rel.split("/"))
     state = {"newest": 0.0, "ok": True}
+
+    def count(name, newest):
+        state["newest"] = max(state["newest"], _before_us(ours, name, newest))
 
     def on_listing(r, ctx, msg):
         if ctx is None:
@@ -4478,12 +5839,15 @@ def project_activity(home, rel, time_limit, stall_limit, private):
             return {}
         if "x" in msg:
             state["ok"] = False
+        if "self" in msg:  # the project folder
+            count(rel, msg["self"][2])
+            state["ok"] = state["ok"] and msg["self"][0] == "dir"
         rows = msg.get("e") or ()
         names, subs = {row[0] for row in rows}, {}
-        for name, kind, _size, newest, _link, markers, disk in rows:
+        for name, kind, _size, newest, _link, markers, _disk, _used in rows:
             if not_activity(r + (name,), names, kind, markers):
                 continue  # not walked either
-            state["newest"] = max(state["newest"], newest)
+            count("/".join(r + (name,)), newest)
             if kind == 1:
                 subs[name] = True
         if "f" in msg:
@@ -4494,24 +5858,29 @@ def project_activity(home, rel, time_limit, stall_limit, private):
         state["ok"] = False
 
     cut, _pending = walk(home, {root: True}, on_listing, time_limit, stall_limit,
-                         skip_slow=False, on_no_answer=failed, on_skipped=failed,
+                         describe=True, skip_slow=False, on_no_answer=failed, on_skipped=failed,
                          private={tuple(f.split("/")) for f in private}, prune=True)
     return state["newest"] if state["ok"] and not cut else None
 
 
+def project_of(scan, rel):
+    """The project `rel` belongs to: the nearest git checkout around it, else the folder
+    holding it. None when the scan saw neither as a project."""
+    projects, parts = scan.get("projects") or {}, rel.split("/")[:-1]
+    ancestors = ["/".join(parts[:i]) for i in range(len(parts), 0, -1)]
+    found = next((a for a in ancestors if projects.get(a, {}).get("git")), None)
+    return found or (ancestors[0] if ancestors and ancestors[0] in projects else None)
+
+
 def project_idle(home, scan, rel, now, commits, activity=None):
-    """(days its project has been idle, None) or (None, why that is not known). The
-    project is the nearest git checkout around the item, else the folder holding it.
+    """(days its project has been idle, None) or (None, why that is not known).
     Idle: no file in it changed outside .git and build output, and no commit was made.
     activity: a function that reads a project's last change again (for --apply)."""
     projects = scan.get("projects")
     if projects is None:
         return None, (f"the last scan is from an older version of {NAME}, which did not "
                       "record when projects were last used; scan again")
-    parts = rel.split("/")[:-1]
-    ancestors = ["/".join(parts[:i]) for i in range(len(parts), 0, -1)]
-    found = next((a for a in ancestors if projects.get(a, {}).get("git")), None)
-    found = found or (ancestors[0] if ancestors and ancestors[0] in projects else None)
+    found = project_of(scan, rel)
     if found is None:
         return None, "its project folder was not seen by the last scan"
     p = projects[found]
@@ -4591,14 +5960,32 @@ def _freed(rows, blocks):
     return total
 
 
-def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=False,
-               in_use=None, blocks=None):
+def build_plan(home, scan, policy, only, time_limit, *more, **how):
+    """_plan, with git held to the same end."""
+    end = time.monotonic() + time_limit
+    with _git_until(end):
+        return _plan(home, scan, policy, only, end, time_limit, *more, **how)
+
+
+def _plan(home, scan, policy, only, end, time_limit, stall_limit=None, fresh=False,
+          in_use=None, blocks=None, now=None, ids=None, one=None, ours=None):
     """Rows of what `clean` would remove (remove=True) and what it leaves, with reasons.
     A container's row becomes one row per unit (see `units` in the catalog).
     fresh (for --apply): read again what the scan recorded and a removal depends on,
     the Kotlin pins and when projects were last used; what cannot be read stays.
-    in_use: this run's in_use_check."""
-    now = _now()
+    in_use: this run's in_use_check. now, ids: judge as of that time, and only these catalog
+    ids (for `suggest`, which gets no more than time_limit for all of it). one: a row of an
+    earlier plan; judge only that thing (see check_again). ours: as for project_activity."""
+    now = now or _now()
+    in_use = in_use or in_use_check()
+
+    def late():
+        """Whether there is no time left to ask git, its project and the running programs."""
+        return time.monotonic() >= end
+
+    def limit():
+        return max(0.0, end - time.monotonic()) if ids else time_limit
+
     stall_limit = STALL_LIMIT if stall_limit is None else stall_limit
     private = sorted(set(load_private(home)) | set(scan.get("private", [])))
     records = {r["rel"]: r for r in scan["items"]
@@ -4627,7 +6014,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                     return f"it holds {disp(other['rel'])}, which is only cleaned part by part"
         return None
 
-    targets, recent, unread = [], {"count": 0, "bytes": 0}, []
+    targets, recent, unread = [], {"count": 0, "bytes": 0, "only_used": []}, []
     if only:
         for rel in only:
             folder = _inside(rel, private)
@@ -4644,13 +6031,15 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
             targets.append(records[rel])
     else:
         for rec in records.values():
-            entry, r = rule(rec)
-            if r["action"] != "clean":
+            if one and rec["rel"] != one.get("part_of", one["rel"]):
                 continue
-            if (not entry.units and
-                    days_since(rec["last_changed_epoch"] or now, now) < r["older_than_days"]):
-                recent["count"] += 1
-                recent["bytes"] += _disk(rec)
+            entry, r = rule(rec)
+            if r["action"] != "clean" or ids and entry.id not in ids:
+                continue
+            changed = rec["last_changed_epoch"] or now
+            quiet = _quiet_since(entry, changed, rec.get("last_used_epoch"))
+            if not entry.units and days_since(quiet, now) < r["older_than_days"]:
+                _add_recent(recent, rec, changed, quiet, r["older_than_days"], now)
                 continue
             targets.append(rec)
         # catalog items the scan could not read at all: their rule may say clean, but
@@ -4661,6 +6050,9 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                     or rule_for(policy, entry, nm["rel"])["action"] != "clean"):
                 continue
             unread.append((nm["rel"], entry, scan_gap(scan, nm["rel"])))
+    if one:
+        targets = [r for r in targets if r["rel"] == one.get("part_of", one["rel"])]
+        unread = []
     targets.sort(key=lambda r: -_disk(r))
     rows, to_measure = [], []
     for rel, entry, why in unread:
@@ -4676,6 +6068,7 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
         row = {"rel": rec["rel"], "path": path, "id": entry.id, "kind": entry.kind,
                "bytes": rec["bytes"], "on_disk": _disk(rec), "description": entry.description,
                "comes_back": RETURNS[entry.returns], "rule": _rule_text(r),
+               "rule_from": None if only else _rule_from(policy, entry, rec["rel"], r),
                "days_unchanged": None, "remove": False, "reason": None}
         rows.append(row)
         reason = None
@@ -4699,18 +6092,44 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
             to_measure.append(row)
     containers = {tuple(row["rel"].split("/")): ENTRIES[row["id"]].units
                   for row in to_measure if ENTRIES[row["id"]].units}
-    measured = measure_many(home, [tuple(r["rel"].split("/")) for r in to_measure],
-                            time_limit, stall_limit, units=containers, private=private)
+    if one and "part_of" in one:  # one part of a container
+        part = tuple(one["rel"].split("/"))
+        found = measure_many(home, [part], time_limit, stall_limit, private=private)
+        measured = {key: dict(_blank_measure(), units=found) for key in containers}
+    else:
+        measured = measure_many(home, [tuple(r["rel"].split("/")) for r in to_measure],
+                                time_limit, stall_limit, units=containers, private=private,
+                                marked={tuple(r["rel"].split("/")) for r in to_measure
+                                        if r["id"] == MARKED.id})
     unit_rows, commits, pins, again = {}, {}, [], {}
 
     def activity(found):
         if found not in again:
-            again[found] = project_activity(home, found, time_limit, stall_limit, private)
+            again[found] = project_activity(home, found, limit(), stall_limit, private, ours)
         return again[found]
+
+    def used(row):
+        """Whether a running program uses it, or anything in the project it was made for. When
+        nobody can say, only what the catalog itself calls a cache goes."""
+        key, project, marked = tuple(row["rel"].split("/")), "", row["id"] == MARKED.id
+        if marked:
+            project = _marked_place(home, key)
+        elif row["id"] in _PROJECT_IDS:
+            project = project_of(scan, row["rel"]) or os.path.dirname(row["rel"])
+        reason = in_use(row["id"], (os.path.basename(home), *project.split("/")) if project else key)
+        place = marked and _marked_place(home, key)  # again: the look can take long
+        if marked and None in (project, place):
+            return MISPLACED
+        if marked and project != place:  # the look was for the project it had before
+            return "its project changed while the clean ran"
+        if reason == LOOK_FAILED and row["kind"] == "cache" and not marked:
+            return None
+        return (f"a running program uses its project {disp(project)}" if project and reason == IN_USE
+                else reason)
 
     def pinned():
         if not pins:
-            again = (read_catalogs_again(home, scan, private, time_limit, stall_limit)
+            again = (read_catalogs_again(home, scan, private, limit(), stall_limit)
                      if fresh else None)
             pins.append(pin_check(scan, again))
         return pins[0]
@@ -4732,21 +6151,27 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                 reason = "it holds a private folder outside its parts"
             else:
                 unit_rows[row["rel"]] = _unit_rows(home, row, r, m["units"], only, now,
-                                                   blocking, recent,
-                                                   in_use or in_use_check()
-                                                   if row["id"] == CHAT_SCRATCH
-                                                   else pinned(), policy,
-                                                   lambda rel: scan_gap(scan, rel))
+                                                   blocking, recent, pinned, used, policy,
+                                                   late, lambda rel: scan_gap(scan, rel))
                 reason = "a container: its parts are judged one by one"
         elif reason is None:
             row["bytes"], row["on_disk"] = m["bytes"], m["on_disk"]
-            row["days_unchanged"] = days_since(m["newest"], now)
+            quiet = _quiet_since(ENTRIES[row["id"]], m["newest"], m["used"])
+            row.update(_dates(m, quiet, now))
+            problem = row["id"] == MARKED.id and marked_problem(home, row["rel"], m, policy)
             if m["unreadable"]:
                 reason = "could not look inside all of it"
             elif m["mount"]:
                 reason = "another disk is mounted inside it"
+            elif problem:
+                reason = problem
+            elif row["id"] != WORKTREE.id and not only and row["days_quiet"] < r["older_than_days"]:
+                reason = _recent_text(m["newest"], quiet, now)
+            elif late():
+                reason = OUT_OF_TIME
             elif row["id"] == WORKTREE.id:
                 reason, info = worktree_check(home, row["path"], private)
+                reason = _in_time(reason, late)
                 if reason is None:
                     row["days_unchanged"] = days_since(max(m["newest"], info["commit"]), now)
                     row["upstream"], row["removed_with"] = info["upstream"], "git worktree remove"
@@ -4758,21 +6183,21 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
                              for g in m["git"]):
                         reason = "it holds another git project"
                     else:
-                        reason = git_check(home, row["path"], [])
-            elif not only and row["days_unchanged"] < r["older_than_days"]:
-                reason = f"changed {row['days_unchanged']} days ago"
+                        reason = _in_time(git_check(home, row["path"], []), late)
             elif not only and row["id"] in _PROJECT_IDS:
                 idle, where = project_idle(home, scan, row["rel"], now, commits,
                                            activity if fresh else None)
                 if idle is None:
-                    reason = where
+                    reason = _in_time(where, late)
                 elif idle < r["older_than_days"]:
                     reason = (f"its project {disp(where)} was in use {idle} days ago (a "
                               "commit or a file outside .git and build output changed)")
                 else:
                     row["project"], row["project_idle_days"] = where, idle
             if reason is None and row["id"] != WORKTREE.id:
-                reason = git_check(home, row["path"], m["git"])
+                reason = OUT_OF_TIME if late() else _in_time(git_check(
+                    home, row["path"], m["git"], m["bare"], m["modules"], row["id"]), late)
+            reason = reason or used(row)
         row["reason"] = reason
     if unit_rows:
         rows = [u for row in rows for u in unit_rows.get(row["rel"], [row])]
@@ -4787,7 +6212,35 @@ def build_plan(home, scan, policy, only, time_limit, stall_limit=None, fresh=Fal
             what = "the git worktree " if going[around] == WORKTREE.id else ""
             row["reason"] = f"goes with {what}{disp(around)} around it"
         row["remove"] = row["reason"] is None
+        if row["remove"]:
+            row["identity"] = thing_identity(row["path"])
     return rows, recent
+
+
+def check_again(home, scan, row, only, **how):
+    """Why a thing that the plan of this clean would remove must stay after all, or None:
+    asked directly before each removal, which may be minutes after the plan. The whole plan is
+    asked again for this one thing, with the policy as it is now. how: as for _plan."""
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):  # its warnings were shown already
+            policy = load_policy(home, required=not only) or default_policy()
+        rows, recent = build_plan(home, scan, policy, only, fresh=True, one=row, **how)
+    except PolicyError as exc:
+        return str(exc)
+    now = next((r for r in rows if r["rel"] == row["rel"]), None)
+    if now is None:  # too recent for its rule, or no rule cleans it any more
+        return next((r["reason"] for r in recent["only_used"]),
+                    "it was used, or your policy changed, while the clean ran")
+    if now["reason"]:
+        return now["reason"]
+    if not (now["identity"] and row["identity"] and _same_thing(now["identity"], row["identity"])):
+        return REPLACED
+    if now["last_changed_epoch"] != row["last_changed_epoch"]:
+        return "it changed while the clean ran"
+    # Last, as git and the look at the running programs came after the plan read the mark.
+    if row["id"] == MARKED.id and not _is_cache_tag(os.path.join(row["path"], CACHE_TAG)):
+        return UNMARKED
+    return None
 
 
 KONAN_COMPILER = re.compile(r"^kotlin-native(?:-prebuilt)?-(?:macos|linux|windows|mingw)"
@@ -4808,7 +6261,7 @@ def read_catalogs_again(home, scan, private, time_limit, stall_limit):
             res[c["project"]] = "private"
             continue
         res[c["project"]] = None
-        if (gradle[0] not in NO_READ_TOP
+        if (not _closed_top(gradle[0])
                 and os.path.realpath(os.path.join(home, *gradle)) == gradle_path):
             roots[gradle] = c["project"]
     if not roots:
@@ -4852,7 +6305,7 @@ def pin_check(scan, fresh=None):
     # "complete" scan can still have these: macOS privacy protection is not a failure)
     closed = [r["rel"] for r in scan.get("not_measured") or ()
               if r.get("reason") != "other-disk"
-              and r["rel"].split("/")[0] not in NO_READ_TOP]
+              and not _closed_top(r["rel"].split("/")[0])]
     for project, versions in sorted((fresh or {}).items()):
         if versions is None or versions == "private":
             unread.append(project if versions is None else None)
@@ -4895,42 +6348,47 @@ LSOF_FAILED = re.compile(r"(?!FD info error: Invalid argument)[^/\s]+ info error
                          r"no more information|"
                          r"vnode: (?!FD unavailable|process unavailable)")
 LOOK_MAX_AGE = 5  # seconds a look at the files in use counts
+LOOK_TRIES = 3  # failed looks in one run: each can take a minute
+IN_USE, LOOK_FAILED = "a running program uses it", "could not see which files running programs use"
 
 
 def files_in_use():
     """The working folder and every open file of the running programs macOS lets this account
-    see, or None when the look failed: an answer without a name for this very process, or with
-    an error in place of a name, is not a whole one."""
+    see, and whether that is all of it: an answer without a name for this very process, or with
+    an error in place of a name, is not."""
     try:
         done = subprocess.run([LSOF, "-w", "-n", "-P", "-F", "pn"],
                               capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
                               env=dict(os.environ, LC_ALL="en_US.UTF-8"))
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+        out, whole = done.stdout, not done.returncode
+    except subprocess.TimeoutExpired as exc:
+        out, whole = exc.stdout or b"", False
+    except OSError:
+        return [], False
     names, program, seen = [], None, set()
-    for line in done.stdout.decode("utf-8", "replace").split("\n"):
+    for line in out.decode("utf-8", "replace").split("\n"):
         if line.startswith("p"):
             program = line[1:]
         elif line.startswith("n"):
             names.append(line[1:])
             seen.add(program)
-    if done.returncode or str(os.getpid()) not in seen or any(map(LSOF_FAILED.match, names)):
-        return None
-    return names
+    return names, whole and str(os.getpid()) in seen and not any(map(LSOF_FAILED.match, names))
 
 
 def in_use_check():
     """A test for one unit, like pin_check: whether a running program uses something in it.
     Looks at all programs at the first question, and again once that is LOOK_MAX_AGE old, or
-    when the answer must be `fresh`."""
-    look = {}
+    when the answer must be `fresh`. A look that was not whole can say that a thing is in use,
+    never that it is not."""
+    look = {"names": [], "whole": False, "at": None, "failed": 0}
 
     def test(_entry_id, key, fresh=False):
-        if not look or (look["names"] is not None  # one that failed is not tried again
-                        and (fresh or time.monotonic() - look["at"] > LOOK_MAX_AGE)):
-            look.update(names=files_in_use(), at=time.monotonic())
-        if look["names"] is None:
-            return "could not see which files running programs use"
+        if look["at"] is None or look["failed"] < LOOK_TRIES and (
+                fresh or time.monotonic() - look["at"] > LOOK_MAX_AGE):
+            names, whole = files_in_use()
+            look.update(names=names if whole else names + look["names"], whole=whole,
+                        at=time.monotonic(), failed=look["failed"] + (not whole))
+        unseen = None if look["whole"] else LOOK_FAILED
         # by its path under home: macOS may write what is before that in another way
         inside = "/" + "/".join(key) + "/"
         # lsof writes a line break, a backslash or a new emoji in its own way (\n, \\, \xf0):
@@ -4938,25 +6396,16 @@ def in_use_check():
         # fixed piece counts where it first comes and is not tried further on, which is what
         # the lookahead is for: a long name has practically endless combinations.
         first, *rest = map(re.escape, re.split(r"[^ -\[\]-~]+", inside))
+        if not rest:
+            return IN_USE if any(inside in f + "/" for f in look["names"]) else unseen
         inside = re.compile(first + "".join(f"(?=(?P<g{n}>[^/]*?{piece}))(?P=g{n})"
                                             for n, piece in enumerate(rest)))
-        return ("a running program uses it" if any(inside.search(f + "/") for f in look["names"])
-                else None)
+        return IN_USE if any(inside.search(f + "/") for f in look["names"]) else unseen
     return test
 
 
-def chat_check_again(home, row, private, in_use, time_limit, stall_limit):
-    """Why a chat's folder must stay after all, or None: asked directly before it is moved,
-    which may be minutes after build_plan checked it."""
-    key = tuple(row["rel"].split("/"))
-    m = measure_many(home, [key], time_limit, stall_limit, private=private)[key]
-    return (_whole_problem(m) or ("it changed while the clean ran"
-                                  if m["newest"] != row["last_changed_epoch"] else None)
-            or chat_git_check(home, row["path"], m["git"], m["bare"]) or in_use(row["id"], key))
-
-
-def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, policy,
-               gap=lambda rel: None):
+def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, used, policy,
+               late, gap=lambda rel: None):
     """One row per unit of a container. Units that changed recently are only counted.
     A unit's own path rule, when the policy has one, beats the container's."""
     out = []
@@ -4965,11 +6414,13 @@ def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, poli
         rel = "/".join(key)
         own = (policy.get("paths") or {}).get(rel)
         r = dict(own) if own else rule
+        quiet = _quiet_since(ENTRIES[row["id"]], m["newest"], m["used"])
         unit = dict(row, rel=rel, path=os.path.join(home, *key), bytes=m["bytes"], on_disk=_disk(m),
-                    days_unchanged=days_since(m["newest"], now), part_of=row["rel"],
-                    last_changed_epoch=m["newest"])
+                    part_of=row["rel"], **_dates(m, quiet, now))
         if own:
             unit["rule"] = _rule_text(r)
+            if not only and r["action"] == "clean":
+                unit["rule_from"] = {"from": "path", "name": rel, "days": r["older_than_days"]}
         reason = _measure_reason(m) or check_path(home, unit["path"])
         if reason is None and r["action"] == "keep":
             reason = "your policy says keep"
@@ -4984,16 +6435,17 @@ def _unit_rows(home, row, rule, units, only, now, blocking, recent, pinned, poli
                 reason = "it is or holds a private folder"
             elif gap(rel):
                 reason = gap(rel)
-            elif not only and unit["days_unchanged"] < r.get("older_than_days",
-                                                             rule["older_than_days"]):
-                recent["count"] += 1
-                recent["bytes"] += _disk(m)
+            elif not only and unit["days_quiet"] < r.get("older_than_days",
+                                                         rule["older_than_days"]):
+                _add_recent(recent, unit, m["newest"], quiet, r.get(
+                    "older_than_days", rule["older_than_days"]), now)
                 continue
-            else:  # each asked once: a second look at running programs may differ
-                reason = pinned(row["id"], key) or blocking(rel) or (
-                    chat_git_check(home, unit["path"], m["git"], m["bare"])
-                    if row["id"] == CHAT_SCRATCH
-                    else git_check(home, unit["path"], m["git"]))
+            elif late():
+                reason = OUT_OF_TIME
+            else:
+                reason = row["id"] == "konan" and pinned()(row["id"], key) or blocking(
+                    rel) or _in_time(git_check(home, unit["path"], m["git"], m["bare"],
+                                               m["modules"], row["id"]), late) or used(unit)
         unit["reason"] = reason
         out.append(unit)
     return out
@@ -5088,22 +6540,33 @@ def thing_identity(path):
                        "changed": st.st_ctime_ns}
 
 
+SWAPPED = "it was replaced since the dry run; run the dry run again"
+
+
 def _same_thing(a, b):
     return all(a[k] == b[k] for k in ("volume", "inode", "born"))
 
 
-def remove_item(home, path, rel, record, trash_only=False):
+def _still(path, approved):
+    """The identity of the thing at `path` now, or None when it is not the approved one."""
+    now = thing_identity(path)
+    return now if now and approved and _same_thing(now, approved) else None
+
+
+def remove_item(home, path, rel, approved, record, trash_only=False):
     """Move to the Trash when possible, otherwise delete (trash_only: leave it). Returns what
-    happened. record gets where it is in the Trash and, when that is certain, its identity
-    there."""
+    happened. approved: the identity of the thing that may go; another one stays. record gets
+    where it is in the Trash and, when that is certain, its identity there."""
     reason = check_path(home, path)
     if reason:
         return None, reason
     if rel.split("/")[0] != ".Trash":
         trash = os.path.join(home, ".Trash")
-        before = thing_identity(path)
         try:
             os.makedirs(trash, mode=0o700, exist_ok=True)
+            before = _still(path, approved)
+            if not before:
+                return None, SWAPPED
             dest = _into_trash(path, trash, os.path.basename(path))
         except OSError:
             pass
@@ -5111,12 +6574,13 @@ def remove_item(home, path, rel, record, trash_only=False):
             record["trash"] = disp(os.path.relpath(dest, home))
             moved = thing_identity(dest)
             # a disk that does not note the move could not show a later one either
-            if before and moved and _same_thing(before, moved) and (
-                    moved["changed"] > before["changed"]):
+            if moved and _same_thing(before, moved) and moved["changed"] > before["changed"]:
                 record["identity"] = moved
             return "moved to the Trash", None
     if trash_only:
         return None, "could not move it to the Trash"
+    if not _still(path, approved):
+        return None, SWAPPED
     try:
         _delete(path)
     except OSError as exc:
@@ -6142,6 +7606,22 @@ def _lock_state(fd):
         fcntl.flock(fd, fcntl.LOCK_EX)
 
 
+def _names_in(folder):
+    try:
+        return set(os.listdir(folder))
+    except OSError:
+        return None
+
+
+def _changed(path):
+    """When it last changed, as the walker has it, or None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return _seconds(max(st.st_mtime_ns, st.st_ctime_ns))
+
+
 def cmd_clean(args, home):
     if args.log is not None:
         return show_clean_log(args, home)
@@ -6185,6 +7665,7 @@ def cmd_clean(args, home):
         # A worktree goes only with the commit and upstream this dry run approved.
         plan = {"home": home, "created_epoch": _now(),
                 "remove": [r["rel"] for r in rows if r["remove"]],
+                "identities": {r["rel"]: r["identity"] for r in rows if r["remove"]},
                 "worktrees": {r["rel"]: {"head": r["head"], "upstream": r["upstream"]}
                               for r in rows if r["remove"] and r["id"] == WORKTREE.id}}
         if docker and docker["remove"]:
@@ -6215,6 +7696,8 @@ def cmd_clean(args, home):
               "within a day.")
         return 1
     shown = set(saved.get("remove", []))
+    listed = saved.get("identities")
+    listed = listed if isinstance(listed, dict) else {}
     approved = saved.get("worktrees")
     approved = approved if isinstance(approved, dict) else {}
     free_before = shutil.disk_usage(home).free
@@ -6254,7 +7737,7 @@ def cmd_clean(args, home):
         worktree = row["rel"] in approved or row.get("id") == WORKTREE.id
         item = dict(kind="worktree" if worktree else "path",
                     name=disp(row["rel"]), bytes=row["bytes"], on_disk=_disk(row), status=how or reason,
-                    removed=bool(how), **(extra or {}))
+                    removed=bool(how), id=row.get("id"), rule=row.get("rule_from"), **(extra or {}))
         log.write("result", list(_hide_paths([item], private)))
 
     # The Trash first: on a full disk that makes room for the rest, and for the log.
@@ -6263,7 +7746,7 @@ def cmd_clean(args, home):
     deleted, not_deleted = delete_from_trash(home, trash_planned, trash or off, private, log,
                                              in_use, args.time_limit, args.stall_limit)
 
-    done, skipped, partly = [], [], []
+    done, skipped, partly, ours = [], [], [], {}
     for row in rows:
         if not row["remove"]:
             record(row, reason=row["reason"])
@@ -6272,6 +7755,12 @@ def cmd_clean(args, home):
             continue
         if row["rel"] not in shown:
             row["reason"] = "was not in the dry run you checked"
+            record(row, reason=row["reason"])
+            skipped.append(row)
+            continue
+        known = listed.get(row["rel"])
+        if not (row["identity"] and _valid_identity(known) and _same_thing(row["identity"], known)):
+            row["reason"] = SWAPPED
             record(row, reason=row["reason"])
             skipped.append(row)
             continue
@@ -6287,15 +7776,28 @@ def cmd_clean(args, home):
                 record(row, reason=row["reason"])
                 skipped.append(row)
                 continue
-            how, reason, part = remove_worktree(home, row["path"], planned, private)
-        else:
-            chat = row["id"] == CHAT_SCRATCH
-            how, reason = None, chat and chat_check_again(home, row, private, in_use,
-                                                          args.time_limit, args.stall_limit)
-            if not reason:
-                how, reason = remove_item(home, row["path"], row["rel"], extra, trash_only=chat)
-                if "identity" in extra:
-                    extra["looked"] = looked
+        around, folder = os.path.dirname(row["path"]), os.path.dirname(row["rel"])
+        # Before the last look, and the time after the names: one of them sees every change.
+        names = _names_in(around)
+        before = _changed(around)
+        how, reason = None, check_again(home, scan, row, only, in_use=in_use, ours=ours,
+                                        time_limit=args.time_limit, stall_limit=args.stall_limit)
+        untouched = before is not None and _changed(around) == before
+        if reason is None and row["id"] == WORKTREE.id:
+            how, reason, part = remove_worktree(home, row["path"], row["identity"], planned, private)
+        elif reason is None:
+            how, reason = remove_item(home, row["path"], row["rel"], row["identity"], extra,
+                                      trash_only=row["id"] == CHAT_SCRATCH)
+            if "identity" in extra:
+                extra["looked"] = looked
+        # The folder's new time is ours when nobody touched it before and nothing else came or went.
+        # Only a move is over in a moment: a deletion or `git worktree remove` can take minutes, in
+        # which others may use the folder too.
+        if how == "moved to the Trash" and untouched:
+            after = _changed(around)
+            if (names and after is not None
+                    and _names_in(around) == names - {os.path.basename(row["path"])}):
+                ours[folder] = after, _before_us(ours, folder, before)
         record(row, how, reason, extra)
         if how:
             row["done"] = how
@@ -6445,6 +7947,8 @@ def _why_text(r):
                 f"or file change for {r['days_unchanged']} days; removed with "
                 "`git worktree remove`, not moved to the Trash; the branch stays")
     text = f"unchanged {r['days_unchanged']} days"
+    if r["days_quiet"] < r["days_unchanged"]:
+        text += f", last read {r['days_quiet']} days ago"
     if r.get("project_idle_days") is not None:
         text += f"; project {disp(r['project'])} idle {r['project_idle_days']} days"
     return f"{text}; {r['comes_back']}"
@@ -6531,8 +8035,13 @@ def _report_plan(args, policy, scan, rows, recent, docker, containers, trash, bl
     if recent["count"]:
         print()
         print(f"{recent['count']} more item{'s' if recent['count'] != 1 else ''} "
-              f"({fmt_bytes(recent['bytes'])}) have a clean rule but changed recently; "
-              "they stay.")
+              f"({fmt_bytes(recent['bytes'])}) have a clean rule but changed recently or "
+              "were used; they stay.")
+        for r in sorted(recent["only_used"], key=lambda r: -_disk(r))[:TEXT_TOP]:
+            print(f"  {fmt_bytes(_disk(r)):>9}  {disp(r['rel'])}: {r['reason']}")
+        more = len(recent["only_used"]) - TEXT_TOP
+        if more > 0:
+            print(f"  ... and {more} more that only a read keeps (--json lists them all)")
     if count:
         # the selectors as given: a container's parts are not items `--path` takes, and
         # --apply removes only what this list shows anyway
@@ -7669,17 +9178,35 @@ What it does
            and counts local Time Machine snapshots. Nothing outside your home folder
            is ever cleaned.
   policy   One small file with your rules, per kind, per catalog item or per path:
-           keep, ask, or clean when nothing in it changed for a number of days.
+           keep, ask, or clean when nothing in it changed for a number of days. For
+           caches and developer files nothing in it may have been read either, as far as
+           macOS notes that: when it starts a compiled program or loads a library, else often
+           only the first read after a change. A script started by another program (a shell
+           or Python script) can be in use and look unread. The waiting days are there for
+           that: "not read" is a hint, never a proof.
+           A folder in a project or a hidden folder whose program marked it as a cache (a
+           file CACHEDIR.TAG in it) is `marked-cache`: "ask" until it has a rule of its own.
   undecided  What your rules say "ask" for and nothing decided yet, biggest first,
            with the date each was first seen and how much it grew since
            (`--since 30d` for only the new ones). Decide one with
-           `{name} policy set ~/path keep`; it then leaves the list.
+           `{name} policy set ~/path keep`; it then leaves the list. It says
+           when something big may be a cache by its name or because its app keeps it out
+           of backups; that is only a hint.
+  suggest  Which caches and project folders without a rule are worth one: what a rule
+           would free today and within {within} days, and after how many quiet days they were
+           rarely used again. It only prints the command. It also names what it knows but
+           cannot suggest yet, and rules whose things keep coming back.
+  history  One thing, or one kind of thing, over time: `{name} history ~/app/build` or
+           `{name} history gradle-build --since 30d`. Every watch adds what is new, gone,
+           changed or used to history.jsonl; {history_days} days are kept.
   clean    Lists what your rules would remove and estimates what that frees now
            and when the Trash is emptied. Shared space returns only with the last copy.
-           Nothing is removed until you run it again with --apply.
+           Nothing is removed until you run it again with --apply, which checks each thing
+           again right before it moves it. What a running program uses stays, and so does
+           the build output of a project that one works in.
            Some caches are cleaned part by part (Xcode DerivedData, ~/.konan, JetBrains,
            Swift packages, Gradle versions): each version or project folder inside goes
-           when nothing in it changed for the rule's days; the rest stays. A Kotlin/Native
+           when nothing in it changed or was read for the rule's days; the rest stays. A Kotlin/Native
            version a project's gradle/libs.versions.toml names is kept (every version,
            while a catalog cannot be read).
            Build output (node_modules, .venv, build ...) goes only when its project is
@@ -7688,8 +9215,20 @@ What it does
            names it (`{name} policy set git-worktree clean`, 60 days unless you say),
            and only when it is not locked, everything in it is committed and pushed to a
            remote-tracking branch (as far as this Mac knows: git does not ask the server),
-           and it holds no ignored files beyond build output (no .env or key file, inside
-           build output either); `git worktree remove` removes it.
+           and it holds no ignored files beyond build output and marked caches (no .env, key
+           file or other git project, inside those either); `git worktree remove` removes it.
+           Git work inside a folder keeps the whole folder, whichever rule would clean it
+           (a cache, a part of one, an app's data, a chat folder, one you name): changes,
+           a stash, commits that are not pushed, are on no branch or are only in the
+           reflog (not what an amend or a rebase replaced), and files git ignores that do
+           not come back by themselves, such as a .env. Build output and folders marked as a
+           cache do not count, but a .env or key file in them does. A worktree elsewhere
+           that needs a repository in the folder keeps it too, and so do a bare repository
+           with a commit (in a cache only without a remote, or with a stash or a branch
+           that is not pushed) and anything git cannot read. In a cache, commits count as
+           downloaded when the whole reflog of their project tells only of a clone,
+           checkouts, resets and fast-forwards. The reason names the project and the file
+           or commit.
            `clean --path <item>` is your own pick: no wait for the days and no clean
            rule needed (a worktree too); a keep rule and the git checks still hold.
            Docker volumes: test containers can leave one unnamed volume per run inside
@@ -7713,11 +9252,9 @@ What it does
            Remote, missing, stopped or slow Docker skips this step.
            Scratch folders of Orca chats: with `{name} policy set orca-chat-scratch clean`
            (7 days unless you say) each chat's folder goes when nothing in it changed for
-           the days, no running program uses a file in it and its git projects have no
-           unsaved or unpushed work and no worktree elsewhere (commits on no branch and
-           bare repositories count too;
-           test repositories below a pytest-of-* folder do not). What cannot be moved to
-           the Trash stays.
+           the days, no running program uses a file in it and there is no git work in it, as
+           for every folder (above); only here, test repositories below a pytest-of-*
+           folder do not count. What cannot be moved to the Trash stays.
            What this tool moved to the Trash: with `{name} policy set moved-to-trash clean`
            a clean deletes it for good 7 days after the move (unless you say). Only the
            very thing the clean log names, checked by its identity on the disk, never by
@@ -7732,6 +9269,7 @@ What it does
   why      Shows where the space went in the last seven days, using the watch log
            without scanning. Try `{name} why --since 30d` or use a date like 2026-01-31.
            It shows what grew, what gave space back, cleans and what is unexplained.
+           `{name} why --all` names every change.
   watch    Compares with the last watch, even after a manual scan. It keeps sizes
            and what it could read in watched.json. Changes in blocked folders can
            show up on the day they are read again. Alerts name what grew most
@@ -7771,17 +9309,21 @@ What it does
 
 What it never does
   - It never opens or reads your files: it looks at sizes and dates only. The
-    exceptions: a project's gradle/libs.versions.toml (for its Kotlin version), a
+    exceptions: a project's gradle/libs.versions.toml (for its Kotlin version), the
+    first {tag_length} bytes of a file named CACHEDIR.TAG (does it mark a cache?), a
     .git file (a git worktree or submodule has one, a pointer), the gitdir file a
-    worktree's repository keeps for it, and what git itself reads when `clean` checks a
-    git project.
+    worktree's repository keeps for it, and what git itself reads when `clean` or
+    `suggest` checks a git project. None of that counts as a use of the file: the
+    tool asks macOS not to move the read dates. git moves a few all the same; the tool
+    notes which, and does not count them.
   - It never uses the network and sends nothing anywhere. (With docker-volumes on,
     the docker command talks to the Docker it is set up for, normally this Mac's.)
   - It never removes your own files (user) or anything it does not recognise (unknown).
   - It never opens another account's folder, and never removes anything outside your
     home folder; it never follows links out of it,
-    and never touches a git project with uncommitted or unpushed work (except test
-    repositories below pytest-of-* in an Orca chat's scratch folder). Its git
+    and never touches a git project with uncommitted or unpushed work, or with ignored
+    files that do not come back by themselves (except test repositories below
+    pytest-of-* in an Orca chat's scratch folder). Its git
     checks only read (`git status` does not even refresh the index); the one git
     command that changes anything is `git worktree remove`, for a listed worktree.
     It never removes Docker's disk image, and never runs `docker system prune`,
@@ -7795,6 +9337,7 @@ Where it keeps its files
   Private:     {private}
   Scans:       {state}
   Change log:  {changelog}
+  Record:      {history}
   The tool:    {tool}
 
 How cleaning works
@@ -7826,7 +9369,9 @@ def cmd_explain(args, home):
     print(EXPLAIN.format(name=NAME, policy=policy_path(home), private=private_path(home),
                          state=state_dir(home), changelog=change_log_path(home),
                          min_free=WATCH_MIN_FREE_GB, max_drop=WATCH_MAX_DROP_GB,
-                         max_item=WATCH_MAX_ITEM_GROWTH_GB,
+                         max_item=WATCH_MAX_ITEM_GROWTH_GB, within=SUGGEST_WITHIN,
+                         history=history_path(home), history_days=HISTORY_DAYS,
+                         tag_length=len(CACHE_TAG_START),
                          watch_at=SCHEDULE_WATCH_AT, clean_at=SCHEDULE_CLEAN_AT,
                          tag=SCHEDULE_TAG,
                          app=APP_NAME + ".app",
@@ -7907,7 +9452,23 @@ def main(argv=None):
 
     p = sub.add_parser("why", parents=[common], help="explain free space changes from the log")
     p.add_argument("--since", default="7d", help="a day (YYYY-MM-DD) or a period (default 7d)")
-    p.add_argument("--json", action="store_true", help="print JSON")
+    p.add_argument("--all", action="store_true", help="name every change, not only the biggest")
+    p.add_argument("--json", action="store_true", help="print JSON (every change)")
+
+    p = sub.add_parser("history", parents=[common],
+                       help="one thing, or one kind of thing, over time")
+    p.add_argument("target", help="a path (~/app/build), a catalog id (gradle-build) or a kind "
+                                  "(cache)")
+    p.add_argument("--since", type=since_arg, metavar="30d|YYYY-MM-DD", help="only since then")
+    p.add_argument("--json", action="store_true", help="print JSON (for agents)")
+
+    p = sub.add_parser("suggest", parents=[common],
+                       help="which caches and build folders a rule could clean, and what it frees")
+    p.add_argument("--json", action="store_true", help="print JSON (for agents)")
+    p.add_argument("--time-limit", type=float, default=SUGGEST_TIME_LIMIT, metavar="SECONDS",
+                   help=f"stop measuring after this long (default {SUGGEST_TIME_LIMIT})")
+    p.add_argument("--stall-limit", type=float, default=STALL_LIMIT, metavar="SECONDS",
+                   help=argparse.SUPPRESS)
 
     p = sub.add_parser("watch", parents=[common],
                        help="scan, log what changed, alert when space runs low (for a schedule)")
@@ -7972,10 +9533,12 @@ def main(argv=None):
     if getattr(args, "time_limit", 0) is None:
         args.time_limit = DEFAULT_TIME_LIMIT if run_by() == "terminal" else SCHEDULED_TIME_LIMIT
     _damaged.clear()
+    _leave_read_times()
     home = resolve_home(args.home)
     handler = {"scan": cmd_scan, "explain": cmd_explain, "policy": cmd_policy,
                "clean": cmd_clean, "private": cmd_private, "watch": cmd_watch, "why": cmd_why,
-               "undecided": cmd_undecided, "schedule": cmd_schedule}[args.cmd]
+               "history": cmd_history, "suggest": cmd_suggest, "undecided": cmd_undecided,
+               "schedule": cmd_schedule}[args.cmd]
     try:
         private = args.cmd == "private" and args.private_cmd != "list"
         clean = args.cmd == "clean" and args.log is None
@@ -8002,6 +9565,8 @@ def main(argv=None):
     except PolicyError as exc:
         print(f"{NAME}: {exc}", file=sys.stderr)
         return 2
+    finally:
+        _save_own_reads(home)
 
 
 def _stop_on_sigterm(_signum, _frame):

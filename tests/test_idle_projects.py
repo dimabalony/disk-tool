@@ -84,6 +84,21 @@ class IdleProjectTest(HomeTestCase):
         self.assertEqual(remove, ["Developer/plain-idle/node_modules"])
         self.assertIn("was in use", left["Developer/plain-active/node_modules"])
 
+    def test_what_came_or_went_in_the_project_folder_itself_is_use(self):
+        """Only the date of that folder shows that a file in it was deleted."""
+        for name in ("deleted", "later"):
+            self.project(name)
+        yesterday = (time.time() + 39 * 86400,) * 2
+        os.utime(os.path.join(self.home, "Developer/deleted"), yesterday)
+        remove, left = self.plan()
+        self.assertEqual(remove, ["Developer/later/node_modules"])
+        self.assertIn("its project ~/Developer/deleted was in use 1 days ago",
+                      left["Developer/deleted/node_modules"])
+        os.utime(os.path.join(self.home, "Developer/later"), yesterday)
+        self.assertIn("its project ~/Developer/later was in use 1 days ago",
+                      self.run_tool("clean", "--apply")[1])
+        self.assertTrue(os.path.isdir(os.path.join(self.home, "Developer/later/node_modules")))
+
     def test_build_output_changes_are_not_use(self):
         self.project("rebuilt", use_git=False)
         self.write("Developer/rebuilt/.next/cache/x", 10)  # another build folder

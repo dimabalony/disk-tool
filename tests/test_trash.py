@@ -451,15 +451,16 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
             rename(src, dest)
             shutil.rmtree(dest)
             os.mkdir(dest)
-        path, record = self.write(OLD + "/blob"), {}
+        path, record = os.path.dirname(self.write(OLD + "/blob")), {}
         with patch.object(self.tool, "_rename_new", swap):
-            self.tool.remove_item(self.home, os.path.dirname(path), OLD, record)
+            self.tool.remove_item(self.home, path, OLD, self.tool.thing_identity(path), record)
         self.assertEqual(record, {"trash": "~/.Trash/com.example.old"})
 
     def test_a_thing_that_cannot_be_looked_at_after_the_move_is_not_deleted(self):
-        path, record = self.write(OLD + "/blob"), {}
-        with patch.object(self.tool, "thing_identity", return_value=None):
-            how, _ = self.tool.remove_item(self.home, os.path.dirname(path), OLD, record)
+        path, record = os.path.dirname(self.write(OLD + "/blob")), {}
+        known = self.tool.thing_identity(path)
+        with patch.object(self.tool, "thing_identity", side_effect=[known, None]):
+            how, _ = self.tool.remove_item(self.home, path, OLD, known, record)
         self.assertEqual((how, record), ("moved to the Trash",
                                          {"trash": "~/.Trash/com.example.old"}))
         self.assertTrue((self.trash / "com.example.old/blob").exists())
@@ -813,8 +814,9 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
                             if back:
                                 self.tool.put_back(self.home)
                             else:
-                                self.tool.remove_item(self.home, os.path.join(self.home, rel),
-                                                      rel, {})
+                                path = os.path.join(self.home, rel)
+                                self.tool.remove_item(self.home, path, rel,
+                                                      self.tool.thing_identity(path), {})
                         names = sorted(os.listdir(self.trash))
                         self.assertEqual(len(names), 2, names)
                         self.assertEqual(os.stat(place).st_ino, inodes[0])
@@ -923,7 +925,7 @@ t.main(["clean", "--apply", "--home", sys.argv[1]])
 
                 def once():
                     looks.append(None)
-                    return None if len(looks) == failing else look()
+                    return ([], False) if len(looks) == failing else look()
                 with patch.object(self.tool, "files_in_use", once), \
                         patch.object(self.tool, "LOOK_MAX_AGE", 600):
                     self.assertIn("could not see which files", self.ok("clean", "--apply"))
@@ -983,7 +985,7 @@ for name, shown, same in (
         ("\u00fcab\u00fcb", "xabxab", True), ("\u00fcab\u00fcb", "xabab", True),
         ("\u00fcab\u00fcb", "xab", False), ("\u00fcab\u00fcb", "xab/xb", False),
         ("\u00fcab\u00fcb", "xabxb.txt", False)):
-    t.files_in_use = lambda: ["/home/.Trash/" + shown + "/sub/file"]
+    t.files_in_use = lambda: (["/home/.Trash/" + shown + "/sub/file"], True)
     assert bool(t.in_use_check()("", (".Trash", name))) == same, ascii((name, shown))
 """
         subprocess.run([sys.executable, "-c", code], check=True, timeout=10,

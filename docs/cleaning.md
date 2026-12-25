@@ -165,9 +165,9 @@ The folder stays when a git project in it has
   with files in its folder while it is not checked out.
 
 A bare repository (one without files) with a commit keeps the folder too; in a cache it may go
-when it has a remote, no stash, and no branch of its own if it follows that remote. A copy made
-with `git clone --bare` or `--mirror` does not follow it, so a commit that is only there goes with
-the folder. In a cache, commits count as downloaded when the whole `git reflog` of their project
+when it has a remote, no stash, and no branch of its own if it follows that remote. A copy as
+`git clone --bare` or `--mirror` makes it does not follow it, so a commit that is only there goes
+with the folder. In a cache, commits count as downloaded when the whole `git reflog` of their project
 (no entry expired, no worktrees) tells only of a clone, checkouts, resets and fast-forwards; so does a commit made
 with git's inner commands (`commit-tree`, then `reset`), fetched from a folder that is gone
 since, or whose log somebody rewrote (`git reflog expire --rewrite`). When git cannot read a

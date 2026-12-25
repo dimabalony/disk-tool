@@ -8998,6 +8998,15 @@ What it does
            remote-tracking branch (as far as this Mac knows: git does not ask the server),
            and it holds no ignored files beyond build output (no .env or key file, inside
            build output either); `git worktree remove` removes it.
+           Git work inside a folder keeps the whole folder, whichever rule would clean it
+           (a cache, a part of one, an app's data, a chat folder, one you name): changes,
+           a stash, commits that are not pushed, are on no branch or are only in the
+           reflog (not what an amend or a rebase replaced), and files git ignores that do
+           not come back by themselves, such as a .env. Build output does not count, but a
+           .env or key file in it does. A worktree elsewhere that needs a repository in the
+           folder keeps it too, and so do a bare repository with a commit and anything
+           git cannot read. In a cache, a bare repository with a remote and a checkout of a
+           tag count as downloads. The reason names the project and the file or commit.
            `clean --path <item>` is your own pick: no wait for the days and no clean
            rule needed (a worktree too); a keep rule and the git checks still hold.
            Docker volumes: test containers can leave one unnamed volume per run inside
@@ -9021,11 +9030,9 @@ What it does
            Remote, missing, stopped or slow Docker skips this step.
            Scratch folders of Orca chats: with `{name} policy set orca-chat-scratch clean`
            (7 days unless you say) each chat's folder goes when nothing in it changed for
-           the days, no running program uses a file in it and its git projects have no
-           unsaved or unpushed work and no worktree elsewhere (commits on no branch and
-           bare repositories count too;
-           test repositories below a pytest-of-* folder do not). What cannot be moved to
-           the Trash stays.
+           the days, no running program uses a file in it and there is no git work in it, as
+           for every folder (above); only here, test repositories below a pytest-of-*
+           folder do not count. What cannot be moved to the Trash stays.
            What this tool moved to the Trash: with `{name} policy set moved-to-trash clean`
            a clean deletes it for good 7 days after the move (unless you say). Only the
            very thing the clean log names, checked by its identity on the disk, never by
@@ -9092,8 +9099,9 @@ What it never does
   - It never removes your own files (user) or anything it does not recognise (unknown).
   - It never opens another account's folder, and never removes anything outside your
     home folder; it never follows links out of it,
-    and never touches a git project with uncommitted or unpushed work (except test
-    repositories below pytest-of-* in an Orca chat's scratch folder). Its git
+    and never touches a git project with uncommitted or unpushed work, or with ignored
+    files that do not come back by themselves (except test repositories below
+    pytest-of-* in an Orca chat's scratch folder). Its git
     checks only read (`git status` does not even refresh the index); the one git
     command that changes anything is `git worktree remove`, for a listed worktree.
     It never removes Docker's disk image, and never runs `docker system prune`,

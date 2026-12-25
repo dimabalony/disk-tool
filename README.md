@@ -103,6 +103,27 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      N days. Its repository must be inside your home
      folder. `--apply` checks all of this again right before it runs `git worktree
      remove`, which removes it instead of moving it to the Trash; the branch stays.
+   - **Git work inside a folder keeps the whole folder**, whichever rule would clean it: a cache, a
+     part of one, an app's data, a chat folder, or one you name. The tool asks this for the dry
+     run and again right before the move, and the reason names the project and the file or commit.
+     The folder stays when a git project in it has
+     - changes that are not committed, or a stash;
+     - commits that are not pushed (all of them, when there is no remote), are on no branch
+       (detached HEAD), also in a worktree that is gone but that git still lists, or were made there
+       and are now only in `git reflog`. An older version that an amend or a rebase replaced does not
+       count, and neither does a commit that only a tag names, unless it was made there;
+     - files git ignores that do not come back by themselves, such as a `.env`. As for a worktree,
+       build output next to its project's file (`node_modules`, `build` ...), `__pycache__` and
+       `.DS_Store` do not count, but a `.env` or a key file inside them does. A git project in an
+       ignored folder is asked these questions itself;
+     - a worktree outside the folder that needs it, or its own files outside the folder;
+     - a submodule with any of this, also one that is switched off (`git submodule deinit`).
+
+     A bare repository (one without files) with a commit keeps the folder too. Only in a cache does
+     it count as a download when it has a remote, and so does a checkout of a tag. When git cannot
+     read a project, for example because another account owns it, the folder stays. What the tool
+     cannot see is a project elsewhere that borrows objects from one in the folder
+     (`git clone --shared`).
    - `clean --path <item>` is your own pick: it skips the *unused for N days* wait and
      works on an *ask* item, so a worktree needs no `git-worktree` rule then. A *keep*
      rule still holds, and so do every git check above.
@@ -139,15 +160,9 @@ now. Later, ask *"what's on my disk?"* and it leads with what changed since last
      keeps one folder per chat in `~/Library/Application Support/orca/chat-scratch` and
      removes it only with the chat. Each goes to the Trash on its own when nothing in it
      changed for the days. It stays while a running program uses it (works in it, or has a
-     file in it open), and when a git project in it has uncommitted, unpushed or stashed
-     work. A repository with commits and no remote counts as unpushed, and so do commits on
-     no branch (detached HEAD), also those of a worktree that is gone but that git still
-     lists, and a bare repository with any commit. A repository with a worktree outside the
-     folder stays too, as that needs it there. Repositories below a
-     `pytest-of-*` folder are left over from test runs and do not count, whatever is in
-     them. The check does not count commits that only the reflog or a tag still names, own
-     commits in a submodule that was switched off (`git submodule deinit`), nor files git
-     ignores: those go with the folder. If the tool cannot see which files
+     file in it open), and while there is git work in it, as in every other folder (above).
+     One thing is different here: repositories below a `pytest-of-*` folder are left over from
+     test runs and do not count, whatever is in them. If the tool cannot see which files
      programs use, it leaves all chat folders. One that cannot be moved to the Trash stays
      too.
    - **What the tool moved to the Trash** takes up space until the Trash is emptied. With
@@ -438,8 +453,8 @@ them and `private remove` undoes one. They live in `~/.config/disk-tool/private.
 - Remove your own files (*user*) or anything it does not recognise (*unknown*).
 - Look inside another account's folder, or remove anything outside your home folder.
 - Follow a link out of your home folder, or touch a git project with uncommitted or
-  unpushed work. The one exception: test repositories below `pytest-of-*` in an Orca
-  chat's scratch folder.
+  unpushed work, or with ignored files that do not come back by themselves. The one
+  exception: test repositories below `pytest-of-*` in an Orca chat's scratch folder.
 - Run `docker system prune`, `docker volume prune` or anything with `--force`. With the
   `docker-volumes` rule on, it reads through the `docker` command (which talks to the Docker
   it is set up for, normally the one on this Mac) and removes only listed volumes with

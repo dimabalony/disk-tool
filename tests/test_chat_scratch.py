@@ -546,7 +546,7 @@ class ChatScratchTest(HomeTestCase):
     def test_no_answer_from_git_is_not_called_unsaved_work(self):
         self.clone(f"{IDLE}/clone")
         ask = self.tool._git
-        for silent in ("log", "stash", "worktree"):
+        for silent in ("log", "for-each-ref", "worktree"):
             with patch.object(self.tool, "_git", lambda repo, *argv: None if argv[0] == silent
                               else ask(repo, *argv)):
                 self.assertIn("could not be checked", self.plan()[1][IDLE], silent)
@@ -719,7 +719,7 @@ class ChatScratchTest(HomeTestCase):
         self.assertFalse([r for r in asked if "/pytest-of-someone/" in r])  # never asked
 
     @unittest.skipUnless(HAS_GIT, "needs git")
-    def test_other_rows_keep_the_check_they_had(self):
+    def test_only_chats_leave_out_what_pytest_made(self):
         # one row cleaned as a whole, and one cleaned part by part like the chats
         for item, folder in (("library-caches", "Caches/com.example"),
                              ("xcode-derived-data", "Developer/Xcode/DerivedData/App")):
@@ -729,9 +729,11 @@ class ChatScratchTest(HomeTestCase):
             git(repo, "commit", "-q", "--allow-empty", "-m", "only here")
             self.clone(f"../../../{folder}.tests/pytest-of-someone/repo", pushed=False)
         remove, left = self.plan()
-        self.assertEqual(remove, {"com.example.detached", "App.detached"})
+        self.assertEqual(remove, set())
         for name in ("com.example.tests", "App.tests"):
-            self.assertIn("not pushed", left[name])
+            self.assertIn("has commits that are not pushed", left[name])
+        for name in ("com.example.detached", "App.detached"):
+            self.assertIn("has commits on no branch", left[name])
 
 
 if __name__ == "__main__":

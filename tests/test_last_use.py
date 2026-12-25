@@ -240,9 +240,9 @@ class LastUse(HomeTestCase):
         with open(self.write(CACHE + "/checkout/.gitattributes"), "w") as f:
             f.write("*.txt text\n")
         tracked = self.write(CACHE + "/checkout/tracked.txt")
-        ignored = self.write(CACHE + "/checkout/ignored.o")
+        ignored = self.write(CACHE + "/checkout/__pycache__/ignored.o")
         with open(self.write(CACHE + "/checkout/.gitignore"), "w") as f:
-            f.write("*.o\n")
+            f.write("__pycache__/\n")
         elsewhere = self.write("Library/Caches/other/a")
         git(repo, "init")
         git(repo, "add", ".")

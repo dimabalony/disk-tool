@@ -9423,10 +9423,11 @@ What it never does
     pytest-of-* in an Orca chat's scratch folder, and in a cache the commits of a
     repository that counts as a download: git's own logs show that nobody worked in
     it, or it holds no files, has a remote and no branch that git shows as not pushed.
-    A copy as `git clone --bare` or `--mirror` makes it shows none, so a commit that
-    is only there goes with it. A stash keeps a repository in both cases). Its git
-    checks only read (`git status` does not even refresh the index); the one git
-    command that changes anything is `git worktree remove`, for a listed worktree.
+    A copy made with `git clone --bare` or `--mirror` shows none unless somebody
+    changed its settings, so a commit that is only there goes with it. A stash keeps
+    a repository in both cases). Its git checks only read (`git status` does not even
+    refresh the index); the one git command that changes anything is
+    `git worktree remove`, for a listed worktree.
     It never removes Docker's disk image, and never runs `docker system prune`,
     `docker volume prune` or anything with --force. Only `docker volume rm` for
     listed volumes and `docker rm -v` for listed test containers change anything.

@@ -242,8 +242,9 @@ days after the move (`--older-than-days` changes that). The dry run lists these 
 
 With `moved-to-trash` on, a clean moves a thing to the Trash and the first clean on or
 after the due date deletes it. A thing moved on Sunday afternoon can go the next Sunday
-morning, by the local calendar. Until then you can take it back out. Run the clean by hand
-or use `schedule on --clean daily`.
+morning, by the local calendar. If you travel to another time zone, the due date can
+shift by a day. Until then you can take it back out. Run the clean by hand or use
+`schedule on --clean daily`.
 
 The clean log is the only proof of what the tool moved. For each thing it holds the disk,
 the inode, when the thing was made and when it was moved, read from the thing itself, and
@@ -260,7 +261,8 @@ These stay for as long as that is so, and the dry run says why for each one the 
 
 - anything you put in the Trash yourself, also under the same name, or took out and put back;
 - anything a running program uses or that shows a write since the clean that moved it
-  started. A write that puts the old date back can go unseen. A mark macOS puts on a
+  started. A write that puts the old date back can go unseen, as can a program swapping
+  the thing with another and back in one step (`renamex_np`). A mark macOS puts on a
   thing in the Trash does not count as a write;
 - a link, a private folder, anything with another disk in it or that macOS kept closed (a
   scheduled run may need Full Disk Access to look into the Trash);

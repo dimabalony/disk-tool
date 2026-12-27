@@ -86,6 +86,72 @@ class TrashTimeTest(TrashCase):
         self.ok("clean", "--apply")
         self.assertFalse(self.item.exists())
 
+    def test_old_log_allows_less_than_one_second_after_entry(self):
+        self.move()
+        added = self.tool._added_ns(self.item)
+        for gap, due in ((-1, False), (0, True), (999999999, True), (10**9, False)):
+            def old(row):
+                if "identity" in row:
+                    row["identity"].pop("generation", None)
+                    row["identity"]["changed"] = added + gap
+            self.edit_log(old)
+            self.assertEqual(bool(self.plan()["delete"]), due, gap)
+
+    def test_old_log_after_clock_correction_and_return(self):
+        self.move()
+
+        def ahead(row):
+            if "identity" in row:
+                row["identity"].pop("generation")
+                row["identity"]["changed"] += 3600 * 10**9
+                row["looked"] += 3600
+        self.edit_log(ahead)
+        self.item.rename(Path(self.home, "back")).rename(self.item)
+        self.assert_stays("taken out and put back")
+
+    def test_old_log_still_checks_the_thing_and_entry_time_just_before_rename(self):
+        self.move()
+        row, = self.plan()["delete"]
+        row["identity"].pop("generation")
+
+        def check():
+            return self.tool.delete_checked(self.home, row, (), self.tool.in_use_check(), 30, 5)
+        with self.added_time(None):
+            self.assertEqual(check(), self.tool.NO_ADDED)
+        row["identity"]["inode"] += 1  # another thing with the very same entry time
+        self.assertEqual(check(), self.tool.CHANGED_DURING)
+        self.assertTrue(self.item.exists())
+
+    def test_rename_must_advance_entry_time(self):
+        self.move()
+        self.ok("clean")
+        stamp = struct.pack("=qq", *divmod(self.tool._added_ns(self.item), 10**9))
+        with self.added_time(stamp, lambda p: self.tool.CHECKING in p.parts):
+            self.assertIn(self.tool.CHANGED_DURING, self.ok("clean", "--apply"))
+        self.assertTrue(self.item.exists())
+
+    def test_rename_must_preserve_change_count(self):
+        self.move()
+        self.ok("clean")
+        rename = os.rename
+
+        def write(src, dest):
+            rename(src, dest)
+            if self.tool.CHECKING in Path(dest).parts:
+                original = os.stat(dest).st_mtime_ns
+                new = Path(dest, "new")
+                new.write_text("keep")
+                for path in (new, dest):
+                    os.utime(path, ns=(original, original))
+        with patch.object(os, "rename", write):
+            self.assertIn(self.tool.CHANGED_DURING, self.ok("clean", "--apply"))
+        self.assertTrue((self.item / "new").exists())
+
+    def test_no_entry_time_at_source_allows_move_but_not_deletion(self):
+        with self.added_time(None, lambda p: p == Path(self.home, OLD)):
+            self.move()
+        self.assert_stays("move could not be proven")
+
     def test_out_and_back_in_one_second(self):
         for n in range(3):
             start = time.time_ns() // 10**9
@@ -246,3 +312,61 @@ class TrashTimeTest(TrashCase):
             moved = int(datetime.datetime(2023, 3, 5, 23, 30).timestamp())
             row = {"identity": {"changed": moved * 10**9}, "rel": ".Trash/item"}
             self.assertEqual(self.tool._trash_due({}, row, 7), datetime.date(2023, 3, 12))
+
+    def test_keep_after_listing_stops_deletion_and_the_waiting_date(self):
+        self.move()
+        self.assertEqual(len(self.plan()["delete"]), 1)
+        self.ok("policy", "set", "library-caches", "keep")
+        out = self.ok("clean", "--apply")
+        self.assertIn("your policy says keep", out)
+        self.assertNotIn("the next from", out)
+        self.assert_stays("your policy says keep")
+        self.write(OLD + "/new")
+        self.ok("clean", "--path", OLD)
+        out = self.ok("clean", "--apply", "--path", OLD)  # no Trash plan to report from
+        self.assertIn("stays there for now", out)
+        self.assertNotIn("the next from", out)
+        self.ok("policy", "set", "~/" + OLD, "ask")
+        self.assertEqual(len(self.plan()["delete"]), 1)
+
+    def test_kind_keep_applies_only_without_an_item_rule(self):
+        self.move()
+        self.ok("policy", "set", "cache", "keep")
+        self.assertEqual(len(self.plan()["delete"]), 1)  # default library-caches clean
+        self.ok("policy", "set", "library-caches", "ask")
+        self.assertEqual(len(self.plan()["delete"]), 1)
+        path = Path(self.tool.policy_path(self.home))
+        policy = json.loads(path.read_text())
+        del policy["items"]["library-caches"]
+        path.write_text(json.dumps(policy))
+        self.assert_stays("your policy says keep")
+
+    def test_missing_or_unknown_id_still_uses_the_original_path(self):
+        self.move()
+        self.ok("policy", "set", "library-caches", "keep")
+        for value in (None, [], "absent"):
+            def change(row):
+                if "identity" in row:
+                    if value is None:
+                        row.pop("id")
+                    else:
+                        row["id"] = value
+            self.edit_log(change)
+            self.assertEqual(len(self.plan()["delete"]), 1)
+        self.ok("policy", "set", "~/" + OLD, "keep")
+        self.assert_stays("your policy says keep")
+
+    def test_days_beyond_the_calendar(self):
+        self.move(OLD, OLD + "2")
+        self.ok("scan")
+        other = self.trash / (self.item.name + "2")
+        for target in ("moved-to-trash", "~/.Trash/" + self.item.name):
+            self.ok("policy", "set", "moved-to-trash", "clean")
+            for days in ("3000000", "999999999999"):
+                with self.subTest(target=target, days=days):
+                    self.ok("policy", "set", target, "clean", "--older-than-days", days)
+                    self.assertNotIn(".Trash/" + self.item.name,
+                                     [r["rel"] for r in self.plan()["delete"]])
+                    self.assertIn("the next from 9999-12-31", self.ok("clean", "--apply"))
+                    self.assertTrue(self.item.exists())
+                    self.assertEqual(other.exists(), target == "moved-to-trash")

@@ -7417,9 +7417,12 @@ def trashed_things(home, private):
 
 
 def _same_entry(now, known):
-    # 0.2.0 recorded ctime just after the move, an upper bound on the added time.
+    # 0.2.0 recorded ctime just after the move. A wider gap could hide a return
+    # to the Trash after a clock correction.
     if "generation" not in known:
-        return now["changed"] <= known["changed"]
+        if not _same_thing(now, known):
+            return False
+        return 0 <= known["changed"] - now["changed"] < 10**9
     return now == known
 
 
@@ -7442,9 +7445,9 @@ def trash_problem(home, place, thing, private=()):
         return f"an older version of {NAME} moved it, or the move could not be proven"
     if now is None:
         return NOT_SHOWN
-    if not _same_thing(now, known):
-        return REPLACED
     if not _same_entry(now, known):
+        if not _same_thing(now, known):
+            return REPLACED
         return ("it changed, or was taken out and put back (also by a clean that did not finish "
                 "deleting it), since the tool moved it")
     return (_private_problem(home, path, private, "it")
@@ -7464,8 +7467,8 @@ def trash_state(home, private):
         if reason:
             stays.append(dict(row, reason=reason))
         else:
-            waiting.append(dict(row, identity=thing["identity"], looked=thing["looked"],
-                                moved=thing["identity"]["changed"] / 1e9))
+            waiting.append(dict(row, id=thing.get("id"), identity=thing["identity"],
+                                looked=thing["looked"], moved=thing["identity"]["changed"] / 1e9))
     return waiting, stays
 
 
@@ -7478,14 +7481,22 @@ def _trash_days(policy, rel, days):
 def _trash_due(policy, row, days):
     """Local calendar days, even across a change of the clocks."""
     moved = datetime.date.fromtimestamp(row["identity"]["changed"] // 10**9)
-    return moved + datetime.timedelta(days=_trash_days(policy, row["rel"], days))
+    try:
+        return moved + datetime.timedelta(days=_trash_days(policy, row["rel"], days))
+    except OverflowError:
+        return datetime.date.max
 
 
 def _trash_kept(policy, row):
-    """"keep" or "ask" when a rule for this one thing, there or where it was, says so."""
+    """The Trash path can say keep or ask. Only keep counts where it came from."""
     paths = policy.get("paths") or {}
-    there, origin = (paths.get(r, {}).get("action") for r in (row["rel"], row["name"][2:]))
-    return there if there in ("keep", "ask") else "keep" if origin == "keep" else None
+    there = paths.get(row["rel"], {}).get("action")
+    if there in ("keep", "ask"):
+        return there
+    origin, item_id = row["name"][2:], row.get("id")
+    entry = ENTRIES.get(item_id) if isinstance(item_id, str) else None
+    rule = rule_for(policy, entry, origin) if entry else paths.get(origin, {})
+    return "keep" if rule.get("action") == "keep" else None
 
 
 def trash_check(home, rows, private, in_use, time_limit, stall_limit, blocks=None):
@@ -7606,7 +7617,7 @@ def delete_checked(home, row, private, in_use, time_limit, stall_limit):
         at = thing_identity(there)
         if at and at["changed"] is None:
             return NO_ADDED
-        if not at or not _same_thing(at, row["identity"]) or not _same_entry(at, row["identity"]):
+        if not at or not _same_entry(at, row["identity"]):
             return CHANGED_DURING
         os.rename(there, held)
         moved = thing_identity(held)

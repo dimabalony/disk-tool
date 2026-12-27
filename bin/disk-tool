@@ -7417,8 +7417,9 @@ def trashed_things(home, private):
 
 
 def _same_entry(now, known):
-    # 0.2.0 recorded ctime just after the move. A wider gap could hide a return
-    # to the Trash after a clock correction.
+    # The same rename sets the entry time first, then the ctime recorded by 0.2.0.
+    # They were up to 2 ms apart in real logs, so equality would reject valid moves.
+    # A wider gap could hide a return to the Trash after a clock correction.
     if "generation" not in known:
         if not _same_thing(now, known):
             return False
@@ -9432,7 +9433,8 @@ What it does
            the first clean on or after the due date deletes it for good. By default that
            date is 7 calendar days later, at any hour. The disk must confirm what the log
            names and when it entered the Trash. What you put there, took out and put back,
-           wrote into or still use stays. A rule for one thing (~/.Trash/name) comes first.
+           wrote into or still use stays. A rule for one thing (~/.Trash/name) comes first
+           unless its exact original path has a `keep` rule.
   private  Folders whose contents must never be named, such as an employer's code or
            client work: `{name} private add ~/Developer/Acme`. For each one a
            scan shows only its path and total size. Nothing inside it is listed,

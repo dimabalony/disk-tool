@@ -271,9 +271,9 @@ These stay for as long as that is so, and the dry run says why for each one the 
 - everything, while the clean log is damaged or cannot be read. The next `clean --apply`
   with the rule on removes the damaged lines, and what only they named stays.
 
-A rule for one thing there comes first, with its own days:
-`policy set ~/.Trash/name clean --older-than-days 90`, or `keep`. What the tool moved there is
-still checked in the same way.
+A rule for one thing there comes first unless its exact original path has a `keep` rule.
+You can set its own days with `policy set ~/.Trash/name clean --older-than-days 90`
+or choose `keep`. What the tool moved there is still checked in the same way.
 
 The older `trash` item is another rule: it covers everything in the Trash, by file age.
 

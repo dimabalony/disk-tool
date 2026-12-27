@@ -1,5 +1,12 @@
 # Changes
 
+## 0.2.1
+
+With `moved-to-trash` on, a clean could promise to delete something after 7 days and
+then leave it in the Trash because macOS had marked it. Now the first clean on or
+after the day shown deletes it, even if that clean starts earlier in the day.
+This works for things moved by 0.2.0 too.
+
 ## 0.2.0
 
 The first version with a number to go by. What it can do now:

@@ -44,7 +44,7 @@ import uuid
 from collections import namedtuple
 
 NAME = "disk-tool"  # the product name lives here and only here
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 ENV_HOME = NAME.upper().replace("-", "_") + "_HOME"  # measure another folder instead of ~
 
 MB = 1000 * 1000
@@ -346,9 +346,9 @@ DOCKER_TESTCONTAINERS = E("docker-testcontainers", "dev", "(test containers)", "
 # What this tool itself moved to the Trash, deleted for good some days after the move. Off
 # until the policy names it, never through its kind (see trash_plan).
 TRASHED = E("moved-to-trash", "temp", "(moved to the Trash by this tool)", "no",
-            "What this tool itself moved to the Trash, deleted for good once it has been there "
-            "for the rule's days. Only the very thing the clean log names: never what you put "
-            "in the Trash, and nothing that changed or was replaced since.",
+            "What this tool moved to the Trash, deleted for good at the first clean on or "
+            "after the due date (7 calendar days later by default). Only the very thing the "
+            "clean log names. What you put there, took out and put back or wrote into stays.",
             opt_in=True, default_days=7)
 
 # A folder whose own program says that it is a cache, found by the file it left in it (see
@@ -490,9 +490,10 @@ def _attribute(path, common, volume, size):
     to), or None."""
     wanted = struct.pack("=HHIIIII", 5, 0, common, volume, 0, 0, 0)
     buf = ctypes.create_string_buffer(size + 4)  # a length, then the attribute
+    options = 0x21 if common == 0x80000 else 1  # GEN_COUNT needs FSOPT_ATTR_CMN_EXTENDED
     try:
         failed = ctypes.CDLL(None).getattrlist(os.fsencode(path), wanted, buf,
-                                               ctypes.c_size_t(size + 4), ctypes.c_ulong(1))
+                                               ctypes.c_size_t(size + 4), ctypes.c_ulong(options))
     except (OSError, AttributeError):
         return None
     return None if failed else buf.raw[4:]
@@ -5024,6 +5025,8 @@ def measure_many(home, rels, time_limit, stall_limit, units=None, private=(), wr
                     t["newest"], t["used"] = max(t["newest"], newest), max(t["used"], used)
                 if kind == 1:
                     subs[name] = root
+                    if written and root[:2] == (".Trash", CHECKING):
+                        m.setdefault("folders", []).append((crel, newest))
             if "f" in msg:
                 p = part(root, rel + ("(files)",), False)
                 for t in ((m, p) if p is not m else (m,)):
@@ -6614,17 +6617,28 @@ def _volume_id(path):
     return str(uuid.UUID(bytes=raw)) if raw and raw != bytes(16) else None
 
 
+def _added_ns(path):
+    """When it entered this folder, or None. macOS marking it later changes only ctime."""
+    raw = _attribute(path, 0x10000000, 0, 16)  # ATTR_CMN_ADDEDTIME
+    if raw:
+        seconds, ns = struct.unpack("=qq", raw)
+        if seconds > 0 and 0 <= ns < 10**9 and seconds * 10**9 + ns < 2**63:
+            return seconds * 10**9 + ns
+    return None
+
+
 def thing_identity(path):
-    """What tells the thing at `path` from every other, read from the thing itself, or None:
-    its volume, its inode, when it was made, and "changed" (ctime), which moves on whenever
-    it is renamed, moved, or something is added to or removed from it."""
+    """Volume, inode and birth identify the thing. For the Trash also remember when it
+    entered its folder and, where available, the disk's count of changes to its contents."""
     try:
         st = os.lstat(path)
     except OSError:
         return None
     volume = _volume_id(path)
+    count = _attribute(path, 0x80000, 0, 4)  # ATTR_CMN_GEN_COUNT
     return volume and {"volume": volume, "inode": st.st_ino, "born": st.st_birthtime,
-                       "changed": st.st_ctime_ns}
+                       "generation": struct.unpack("=I", count)[0] if count else None,
+                       "changed": _added_ns(path)}
 
 
 SWAPPED = "it was replaced since the dry run; run the dry run again"
@@ -6661,7 +6675,8 @@ def remove_item(home, path, rel, approved, record, trash_only=False):
             record["trash"] = disp(os.path.relpath(dest, home))
             moved = thing_identity(dest)
             # a disk that does not note the move could not show a later one either
-            if moved and _same_thing(before, moved) and moved["changed"] > before["changed"]:
+            if (moved and _same_thing(before, moved) and before["changed"] and moved["changed"]
+                    and moved["changed"] > before["changed"]):
                 record["identity"] = moved
             return "moved to the Trash", None
     if trash_only:
@@ -7163,10 +7178,12 @@ class CleanLog:
                 print("Disk still full. The clean log may be incomplete.", file=sys.stderr)
 
 
-def _valid_identity(i):
+def _valid_identity(i, before_move=False):
     return (isinstance(i, dict) and isinstance(i.get("volume"), str)
             and isinstance(i.get("born"), float) and isinstance(i.get("inode"), int)
-            and isinstance(i.get("changed"), int) and 0 < i["changed"] < 2**63)
+            and (i.get("generation") is None or type(i["generation"]) is int)
+            and ((before_move and "changed" in i and i["changed"] is None)
+                 or isinstance(i.get("changed"), int) and 0 < i["changed"] < 2**63))
 
 
 def _valid_item(row):
@@ -7367,6 +7384,8 @@ CHECKING = f".{NAME}-checking"  # in the Trash: holds the one thing delete_check
 STUCK = (f"the tool's own folder ~/.Trash/{CHECKING} could not be emptied, so nothing can be "
          "deleted for good; empty the Trash to remove it")
 NOT_SHOWN = "macOS did not let the tool look at it"
+NO_ADDED = "the disk did not say when it entered this folder"
+CHANGED_DURING = "it changed while the tool looked at it"
 
 
 class TrashSkipped(Exception):
@@ -7397,6 +7416,13 @@ def trashed_things(home, private):
     return things
 
 
+def _same_entry(now, known):
+    # 0.2.0 recorded ctime just after the move, an upper bound on the added time.
+    if "generation" not in known:
+        return now["changed"] <= known["changed"]
+    return now == known
+
+
 def trash_problem(home, place, thing, private=()):
     """Why what is at `place` ("~/.Trash/name") is not, for certain, the thing this row of
     the clean log says the tool moved there, or must stay anyway. None when it may go."""
@@ -7410,13 +7436,15 @@ def trash_problem(home, place, thing, private=()):
     if thing.get("open_end"):
         return "a clean stopped before it recorded whether it moved this"
     known, now = thing.get("identity"), thing_identity(path)
+    if now and now["changed"] is None:
+        return NO_ADDED
     if not known or "looked" not in thing:
         return f"an older version of {NAME} moved it, or the move could not be proven"
     if now is None:
         return NOT_SHOWN
     if not _same_thing(now, known):
         return REPLACED
-    if now["changed"] != known["changed"]:
+    if not _same_entry(now, known):
         return ("it changed, or was taken out and put back (also by a clean that did not finish "
                 "deleting it), since the tool moved it")
     return (_private_problem(home, path, private, "it")
@@ -7447,6 +7475,12 @@ def _trash_days(policy, rel, days):
     return own["older_than_days"] if own.get("action") == "clean" else days
 
 
+def _trash_due(policy, row, days):
+    """Local calendar days, even across a change of the clocks."""
+    moved = datetime.date.fromtimestamp(row["identity"]["changed"] // 10**9)
+    return moved + datetime.timedelta(days=_trash_days(policy, row["rel"], days))
+
+
 def _trash_kept(policy, row):
     """"keep" or "ask" when a rule for this one thing, there or where it was, says so."""
     paths = policy.get("paths") or {}
@@ -7466,6 +7500,17 @@ def trash_check(home, rows, private, in_use, time_limit, stall_limit, blocks=Non
         if reason is None and m["newest"] > row["looked"]:
             reason = "something in it was written since the clean that moved it started"
         reason = reason or in_use(TRASHED.id, tuple(row["rel"].split("/")))
+        # An entry can come or go in a folder the last walk has already passed.
+        if reason is None:
+            for rel, written in m.get("folders", ()):
+                try:
+                    st = os.lstat(os.path.join(home, *rel))
+                except OSError as exc:
+                    reason = CHANGED_DURING if isinstance(exc, FileNotFoundError) else NOT_SHOWN
+                    break
+                if not stat.S_ISDIR(st.st_mode) or _seconds(st.st_mtime_ns) != written:
+                    reason = CHANGED_DURING
+                    break
         if blocks is not None:
             blocks[row["rel"]] = m["shared"]
             row["on_disk"] = m["on_disk"]
@@ -7490,12 +7535,15 @@ def trash_plan(home, days, policy, private, rows, in_use, time_limit, stall_limi
     others = {r["rel"] for r in rows if r["remove"]}
     waiting, stays = ([r for r in part if r["rel"] not in others] for part in (waiting, stays))
     due = []
+    now = _now()
     for row in waiting:
         kept = _trash_kept(policy, row)
         if kept:
             stays.append(dict(row, reason=f"your policy says {kept}"))
-        elif days_since(row["moved"]) >= _trash_days(policy, row["rel"], days):
-            due.append(row)
+        elif now >= row["moved"]:
+            day = _trash_due(policy, row, days)
+            if datetime.date.fromtimestamp(now) >= day:
+                due.append(dict(row, due=day.isoformat()))
     checked, delete = trash_check(home, due, private, in_use, time_limit, stall_limit, blocks), []
     for row in due:
         size, reason = checked[row["rel"]]
@@ -7555,17 +7603,29 @@ def delete_checked(home, row, private, in_use, time_limit, stall_limit):
     try:
         os.mkdir(os.path.dirname(held), 0o700)  # fails when something is still in there
         # nothing in between: the rename hides that it was taken out and put back
-        if thing_identity(there) != row["identity"]:
-            return "it changed while the tool looked at it"
+        at = thing_identity(there)
+        if at and at["changed"] is None:
+            return NO_ADDED
+        if not at or not _same_thing(at, row["identity"]) or not _same_entry(at, row["identity"]):
+            return CHANGED_DURING
         os.rename(there, held)
         moved = thing_identity(held)
-        if not moved or not _same_thing(moved, row["identity"]):
+        if not moved or not _same_thing(moved, at):
             reason = REPLACED
+        elif moved["changed"] is None:
+            reason = NO_ADDED
+        elif moved["changed"] <= at["changed"] or moved["generation"] != at["generation"]:
+            reason = CHANGED_DURING
+        written = os.lstat(held).st_mtime_ns
         reason = reason or in_use(TRASHED.id, key, fresh=True) or trash_check(
             home, [dict(row, rel="/".join(key))], private, in_use, time_limit,
             stall_limit)["/".join(key)][1]
-        if reason is None and thing_identity(held) != moved:
-            reason = "it changed while the tool looked at it"
+        if reason is None:
+            last = thing_identity(held)
+            if last and last["changed"] is None:
+                reason = NO_ADDED
+            elif last != moved or os.lstat(held).st_mtime_ns != written:
+                reason = CHANGED_DURING
         if reason is None:
             _delete(held)
     except FileExistsError:
@@ -7628,7 +7688,7 @@ def _report_trash_plan(plan, policy, minimum):
               f"there {_days_text(days)} ago or earlier{own}:")
         for r in plan["delete"]:
             print(f"  {_size_text(r):>9}  {disp(r['rel'])}  (was {r['name']}, moved "
-                  f"{when(r['moved'])})")
+                  f"{when(r['moved'])}, due {r['due']})")
     if plan["left_alone"]:
         print("Stays in the Trash for now:")
         for r in plan["left_alone"]:
@@ -7661,8 +7721,7 @@ def _report_waiting(home, private, policy, days, in_trash, plan):
               + (f" (`{NAME} policy set {TRASHED.id} clean` lets later cleans delete it.)"
                  if days is None else ""))
         return
-    first = when(min(r["moved"] + _trash_days(policy, r["rel"], days) * 86400
-                     for r in waiting))[:10]
+    first = min(_trash_due(policy, r, days) for r in waiting)
     own = " (or the days of its own rule)" if _own_rule(policy, waiting, days) else ""
     print(f"{text}. A clean deletes each thing for good after {_days_text(days)} there{own}, "
           f"the next from {first}. To have the space now, empty the Trash.")
@@ -7844,7 +7903,8 @@ def cmd_clean(args, home):
             skipped.append(row)
             continue
         known = listed.get(row["rel"])
-        if not (row["identity"] and _valid_identity(known) and _same_thing(row["identity"], known)):
+        if not (row["identity"] and _valid_identity(known, before_move=True)
+                and _same_thing(row["identity"], known)):
             row["reason"] = SWAPPED
             record(row, reason=row["reason"])
             skipped.append(row)
@@ -9350,10 +9410,10 @@ What it does
            for every folder (above); only here, test repositories below a pytest-of-*
            folder do not count. What cannot be moved to the Trash stays.
            What this tool moved to the Trash: with `{name} policy set moved-to-trash clean`
-           a clean deletes it for good 7 days after the move (unless you say). Only the
-           very thing the clean log names, checked by its identity on the disk, never by
-           name alone. What you put in the Trash, what changed since, and what a running
-           program uses, stays. A rule for one thing there (~/.Trash/name) comes first.
+           the first clean on or after the due date deletes it for good. By default that
+           date is 7 calendar days later, at any hour. The disk must confirm what the log
+           names and when it entered the Trash. What you put there, took out and put back,
+           wrote into or still use stays. A rule for one thing (~/.Trash/name) comes first.
   private  Folders whose contents must never be named, such as an employer's code or
            client work: `{name} private add ~/Developer/Acme`. For each one a
            scan shows only its path and total size. Nothing inside it is listed,

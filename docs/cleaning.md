@@ -233,17 +233,17 @@ too.
 
 ## The Trash
 
-**What the tool moved to the Trash** takes up space until the Trash is emptied. With
-`policy set moved-to-trash clean` a later clean **deletes it for good**, 7 days after
-the move (`--older-than-days` changes that). The dry run lists these apart, under
+**What the tool moved to the Trash** takes up space until you empty it or a clean
+**deletes it for good**. With `policy set moved-to-trash clean` it is due 7 calendar
+days after the move (`--older-than-days` changes that). The dry run lists these apart, under
 "Would delete for good from the Trash". See [the second step](#the-second-step-deletes-for-good).
 
 ### The second step deletes for good
 
-With `moved-to-trash` on, cleaning has two steps: a clean moves a thing to the Trash, and
-the first clean after 7 days there deletes it. Until then you can take it back out. After
-that it is gone. It needs a clean to run: by hand,
-or `schedule on --clean daily`.
+With `moved-to-trash` on, a clean moves a thing to the Trash and the first clean on or
+after the due date deletes it. A thing moved on Sunday afternoon can go the next Sunday
+morning, by the local calendar. Until then you can take it back out. Run the clean by hand
+or use `schedule on --clean daily`.
 
 The clean log is the only proof of what the tool moved. For each thing it holds the disk,
 the inode, when the thing was made and when it was moved, read from the thing itself, and
@@ -259,12 +259,13 @@ programs of your own account have open.
 These stay for as long as that is so, and the dry run says why for each one the log names:
 
 - anything you put in the Trash yourself, also under the same name, or took out and put back;
-- anything that changed since the move, that something was written into since the clean that
-  moved it started (a write that puts the old date back is not seen), or that a running
-  program uses;
+- anything a running program uses or that shows a write since the clean that moved it
+  started. A write that puts the old date back can go unseen. A mark macOS puts on a
+  thing in the Trash does not count as a write;
 - a link, a private folder, anything with another disk in it or that macOS kept closed (a
   scheduled run may need Full Disk Access to look into the Trash);
-- what a version before this one moved, or a clean that was stopped before it wrote it down;
+- anything without a time of entry into the Trash on disk or a record of the move in the
+  clean log. Versions before 0.2.0 did not record enough to prove a move;
 - everything, while the clean log is damaged or cannot be read. The next `clean --apply`
   with the rule on removes the damaged lines, and what only they named stays.
 

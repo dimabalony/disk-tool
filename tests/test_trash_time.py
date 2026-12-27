@@ -139,6 +139,26 @@ class TrashTimeTest(TrashCase):
             self.assertIn("when it entered", self.ok("clean", "--apply"))
         self.assertTrue(self.item.exists())
 
+    def test_no_added_time_after_last_walk(self):
+        self.move()
+        self.ok("clean")
+        passed = []
+        with self.added_time(None, lambda p: passed and p == passed[0]):
+            self.assertIn("when it entered", self.during_walk(passed.append))
+        self.assertTrue(self.item.exists())
+
+    def test_no_change_count_still_checks_the_folder_after_the_walk(self):
+        attribute = self.tool._attribute
+
+        def without_count(path, common, volume, size):
+            if common != 0x80000:
+                return attribute(path, common, volume, size)
+        with patch.object(self.tool, "_attribute", without_count):
+            self.move()
+            self.ok("clean")
+            self.during_walk(lambda p: (p / "new").touch())
+            self.assertTrue((self.item / "new").exists())
+
     def test_changed_entries_even_when_the_file_has_an_old_date(self):
         for during in (False, True):
             names = [OLD + str(n) for n in range(4)]
@@ -212,9 +232,17 @@ class TrashTimeTest(TrashCase):
             self.assertIn("the next from 2023-01-08", self.ok("clean", "--apply"))
             self.tool._now = lambda: datetime.datetime(2023, 1, 8, 11, 4).timestamp()
             self.assertEqual(self.tool.days_since(seconds), 6)
-            self.assertIn("Would delete for good", self.ok("clean"))
+            self.assertIn("due 2023-01-08", self.ok("clean"))
             row, = self.plan()["delete"]
             self.assertEqual(row["due"], "2023-01-08")
             self.assertEqual(len(json.loads(self.ok("clean", "--apply", "--json"))
                                  ["trash"]["deleted"]), 1)
             self.assertFalse(self.item.exists())
+
+    def test_due_date_across_the_spring_clock_change(self):
+        with patch.dict(os.environ, TZ="America/New_York"):
+            time.tzset()
+            self.addCleanup(time.tzset)
+            moved = int(datetime.datetime(2023, 3, 5, 23, 30).timestamp())
+            row = {"identity": {"changed": moved * 10**9}, "rel": ".Trash/item"}
+            self.assertEqual(self.tool._trash_due({}, row, 7), datetime.date(2023, 3, 12))

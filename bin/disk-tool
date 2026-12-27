@@ -7488,14 +7488,22 @@ def _trash_due(policy, row, days):
 
 
 def _trash_kept(policy, row):
-    """The Trash path can say keep or ask. Only keep counts where it came from."""
+    """A clean rule in the Trash overrides inherited rules, never an exact keep at origin."""
     paths = policy.get("paths") or {}
     there = paths.get(row["rel"], {}).get("action")
     if there in ("keep", "ask"):
         return there
     origin, item_id = row["name"][2:], row.get("id")
     entry = ENTRIES.get(item_id) if isinstance(item_id, str) else None
-    rule = rule_for(policy, entry, origin) if entry else paths.get(origin, {})
+    rule = paths.get(origin, {})
+    if not rule and there != "clean" and entry:
+        if entry.units:  # A part without its own rule follows its container, as in _unit_rows.
+            parts = tuple(origin.split("/"))
+            for n in range(len(parts) - 1, 0, -1):
+                if match_path(parts[:n]) == entry:
+                    origin = "/".join(parts[:n])
+                    break
+        rule = rule_for(policy, entry, origin)
     return "keep" if rule.get("action") == "keep" else None
 
 

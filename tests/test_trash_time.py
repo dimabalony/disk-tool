@@ -341,6 +341,46 @@ class TrashTimeTest(TrashCase):
         path.write_text(json.dumps(policy))
         self.assert_stays("your policy says keep")
 
+    def test_parts_inherit_a_container_keep_after_the_move(self):
+        builds = "Library/Developer/Xcode/DerivedData"
+        packages = "Library/Caches/org.swift.swiftpm"
+        self.move(builds + "/App-x", packages + "/repositories/package")
+        self.write(builds + "/App-x/new")
+        self.write(packages + "/repositories/other/new")
+        self.ok("scan")
+        for container in (builds, packages):
+            self.ok("policy", "set", "~/" + container, "keep")
+        self.assertEqual({r["rel"]: r["reason"] for r in self.plan()["left_alone"]},
+                         {".Trash/App-x": "your policy says keep",
+                          ".Trash/package": "your policy says keep"})
+        self.assertNotIn("the next from", self.ok("clean", "--apply"))
+        self.assertEqual(sorted(os.listdir(self.trash)), ["App-x", "package"])
+        self.ok("policy", "set", "~/" + builds + "/App-x", "ask")
+        self.ok("policy", "set", "~/.Trash/package", "clean", "--older-than-days", "3")
+        self.assertEqual(len(self.plan()["delete"]), 2)
+        self.ok("clean", "--apply")
+        self.assertEqual(os.listdir(self.trash), [])
+
+    def test_trash_clean_beats_item_keep_but_not_the_exact_original_path(self):
+        self.move(OLD, OLD + "2", OLD + "3")
+        self.write(OLD + "3/new")
+        self.ok("scan")
+        self.clock(4)
+
+        def clean_in_trash(suffix):
+            self.ok("policy", "set", "~/.Trash/" + self.item.name + suffix, "clean",
+                    "--older-than-days", "3")
+        clean_in_trash("")
+        self.ok("policy", "set", "library-caches", "keep")
+        clean_in_trash("2")
+        clean_in_trash("3")
+        self.ok("policy", "set", "~/" + OLD + "3", "keep")
+        plan = self.plan()
+        self.assertEqual([r["name"] for r in plan["delete"]], ["~/" + OLD, "~/" + OLD + "2"])
+        self.assertEqual([r["reason"] for r in plan["left_alone"]], ["your policy says keep"])
+        self.ok("clean", "--apply")
+        self.assertEqual(os.listdir(self.trash), [self.item.name + "3"])
+
     def test_missing_or_unknown_id_still_uses_the_original_path(self):
         self.move()
         self.ok("policy", "set", "library-caches", "keep")

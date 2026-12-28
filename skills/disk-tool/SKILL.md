@@ -171,11 +171,12 @@ in `--json`), say that the list leaves those out, so an empty list is not an all
    below a `pytest-of-*` folder do not count as work). Say before turning
    it on that reports an agent left only there go too.
    What the tool moved to the Trash goes for good only with `disk-tool policy set
-   moved-to-trash clean` (7 days after the move by default). Before turning it on, say
+   moved-to-trash clean` at the first clean on or after the due date (7 calendar days
+   after the move by default, at any hour). Before turning it on, say
    plainly that this second step cannot be undone. The dry run lists these under "Would
    delete for good from the Trash": show that part separately. It never covers what the
-   user put in the Trash, or anything that changed since the move; "Stays in the Trash"
-   names the reason. Never empty the Trash yourself.
+   user put in the Trash or took out and put back. A mark from macOS does not count as
+   a write. "Stays in the Trash" names the reason. Never empty the Trash yourself.
 6. Only after the user says yes to that list, run the command the list ends with (`disk-tool clean
    --apply --plan <id>`; in `--json`, `plan` is the id). A yes earlier in the conversation, or to a
    different list, does not count. If it says the id is not the newest list, it removed nothing:

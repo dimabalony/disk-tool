@@ -65,8 +65,9 @@ The whole list, and folders whose contents must not show up anywhere: [privacy](
 ## What happens to a removed thing
 
 It goes to the Trash. To take it back, open the Trash and drag it out; `disk-tool clean --log`
-says where it was. It is gone when you empty the Trash, and only then is its space free. If you
-switch on the rule `moved-to-trash`, a later clean deletes what the tool put there, after 7 days.
+says where it was. Its space stays taken until you empty the Trash or a clean deletes it for good.
+With `moved-to-trash` on, the first clean on or after the due date does that for what the tool
+put there. By default, a thing moved on Sunday can go the next Sunday, at any hour.
 
 Gone at once, and marked so in the list or the result: git worktrees, Docker volumes and stopped
 test containers (each only after you switched it on or named it), what already is in the Trash, and

@@ -23,7 +23,24 @@ Each `watch` compares with the last `watch`. A manual `scan` in between does not
 change that comparison. The file `~/.local/state/disk-tool/watched.json` keeps each
 item’s last known size and which parts the tool could read. Each watch adds one line
 to `changes.jsonl` with the changes, free space, totals across the disk, the local
-snapshot count and up to 20 large item changes.
+snapshot count and up to 20 large item changes. The line also says whether a macOS
+update is waiting for a restart (`macos_update_waiting`). A missing or null value
+means the watch could not tell.
+
+When an update is waiting, `why` groups the space it took on the start volume
+(Preboot), System, Update, Recovery and in `/System/Library/AssetsV2`. The size
+comes from adding up the changes recorded there since the last watch that saw
+no update waiting. Files that became readable for the first time do not count
+as growth. `why` shows only the growth during the period you asked about.
+Without that earlier reading or any growth, it names the update without a size.
+Other changes keep their own names.
+
+Some watches at the start of the period may have no answer about updates.
+If the first known answer is “waiting”, `why` counts the space that came back
+from that watch to the first one that saw the update installed. Earlier changes
+keep their own names. If another update then arrived, you see both.
+In `why --json`, the update rows in `took` and `gave_back` have a `size` in bytes.
+When it is unknown, `size` is null and the row adds zero to the total.
 
 If a folder stays partly readable, the tool can compare the same parts each day.
 Changes it could not see count when it can read the folder again. A first reading
@@ -95,6 +112,11 @@ the last watch, or one item grew by more than 3 GB
 (`--min-free-gb`, `--max-drop-gb`, `--max-item-growth-gb` change these). An alert prints
 free space and what grew most in seven days, shows a macOS notification (`--no-notify` turns it
 off) and exits with code 3. A completed run without an alert exits with 0.
+When free space is low or has dropped, the alert and notification name any waiting
+macOS update and give its total size when known. For example, free space might
+drop by 9.6 GB today while an update downloaded yesterday still takes 20.9 GB.
+Installing it gives that space back.
+
 If the private folder list changes during a scan or watch, the tool saves nothing
 and exits with 1. Run the command again with the new list. A run that could
 measure nothing (the home folder did not answer) saves nothing, adds no line and exits with 2.

@@ -3,6 +3,7 @@ of folders outside the home folder (against a fake root only)."""
 
 import json
 import os
+import subprocess
 import sys
 from unittest.mock import patch
 
@@ -182,8 +183,28 @@ class OutsideTest(HomeTestCase):
         self.write("Documents/mine.txt", 100 * KB)
         os.environ[ROOT_ENV] = self.root
         os.environ[HANG_ENV] = "alice"  # if anything walked into alice, it would hang there
-        self.tool._snapshot_count = lambda root: 3
+        self.tool._snapshot_count = lambda root: (3, True)
         self.tool._volume_used = lambda home: (50 * 1000 * 1000, {})
+
+    def test_snapshot_answers(self):
+        header = "Snapshots for volume group containing disk /:\n"
+        old = "com.apple.os.update-40714A82F1E\n"
+        waiting = old + "com.apple.os.update-5203530F3AB\ncom.apple.os.update-MSUPrepareUpdate\n"
+        for names, expected in [
+                ("", (0, False)),
+                ("com.apple.TimeMachine.2026-12-27-101500.local\n", (1, False)),
+                (old, (1, False)), (waiting, (3, True))]:
+            reply = subprocess.CompletedProcess([], 0, header + names)
+            with self.subTest(names=names), patch.object(subprocess, "run", return_value=reply) as run:
+                self.assertEqual(self.tool._snapshot_count("/"), expected)
+                run.assert_called_once_with(["tmutil", "listlocalsnapshots", "/"], text=True,
+                                            capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+
+    def test_no_snapshot_answer_is_unknown(self):
+        for answer in [FileNotFoundError(), subprocess.TimeoutExpired("tmutil", 10),
+                       subprocess.CompletedProcess([], 1, ""), subprocess.CompletedProcess([], 0, "")]:
+            with self.subTest(answer=answer), patch.object(subprocess, "run", side_effect=[answer]):
+                self.assertEqual(self.tool._snapshot_count("/"), (None, None))
 
     def test_outside_summary_sizes_and_other_accounts_by_name_only(self):
         self.build()
@@ -201,6 +222,7 @@ class OutsideTest(HomeTestCase):
         self.assertTrue(sizes["/private/var"]["partial"])
         self.assertEqual(o["other_accounts"], ["alice"])
         self.assertEqual(o["local_snapshots"], 3)
+        self.assertIs(o["macos_update_waiting"], True)
         d = data["disk"]
         self.assertEqual(d["outside_measured"], o["bytes"])
         self.assertEqual(d["rest"], 50 * 1000 * 1000 - d["home_measured"] - o["bytes"])
@@ -210,7 +232,8 @@ class OutsideTest(HomeTestCase):
         self.assertIn("Outside your home folder (sizes only; nothing here is ever cleaned):", out)
         self.assertIn("/Applications  Apps for every account", out)
         self.assertIn("another account: alice (not measured: only that account can look)", out)
-        self.assertIn("Local Time Machine snapshots: 3", out)
+        self.assertIn("Local snapshots: 3", out)
+        self.assertIn("A macOS update is fetched and waits for a restart.", out)
         self.assertRegex(out, r"Your data uses [0-9.]+ MB = [0-9.]+ KB in your home folder \+ "
                               r"[0-9.]+ MB in the folders outside it listed below \+ ")
 

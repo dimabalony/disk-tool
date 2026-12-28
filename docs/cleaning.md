@@ -45,7 +45,10 @@ could not read is shown as *not readable this time*, never as shrunk or gone, an
 
 Outside your home folder it measures /Applications, /Library, /Users/Shared, /private/var,
 /opt, /usr/local and /System/Library/AssetsV2 (simulator systems, voices and updates).
-It names other accounts without looking inside them and counts local Time Machine snapshots.
+It names other accounts without looking inside them and counts local snapshots.
+The same list tells `scan` when a macOS update is waiting for a restart.
+In `scan --json`, `outside.macos_update_waiting` is true or false, or null
+when the list was unavailable. Older scans without this field leave it unknown too.
 Nothing outside your home folder is ever offered for cleaning. If macOS blocks access,
 you can give your terminal app Full Disk Access in System Settings › Privacy & Security.
 

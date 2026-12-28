@@ -33,8 +33,10 @@ their total with the last watch that saw no update waiting. It shows only the
 growth during the period you asked about. Without that earlier reading or any
 growth, it names the update without a size. Other changes keep their own names.
 
-If an update was waiting at the start and a later watch saw it was installed,
-`why` shows the space it gave back. If another update then arrived, you see both.
+Some watches at the start of the period may have no answer about updates.
+If the first known answer is “waiting”, `why` counts the space that came back
+from that watch to the first one that saw the update installed. Earlier changes
+keep their own names. If another update then arrived, you see both.
 In `why --json`, the update rows in `took` and `gave_back` have a `size` in bytes.
 When it is unknown, `size` is null and the row adds zero to the total.
 
@@ -109,7 +111,9 @@ the last watch, or one item grew by more than 3 GB
 free space and what grew most in seven days, shows a macOS notification (`--no-notify` turns it
 off) and exits with code 3. A completed run without an alert exits with 0.
 When free space is low or has dropped, the alert and notification name any waiting
-macOS update and give its size when known. Installing it gives that space back.
+macOS update and give its total size when known. For example, free space might
+drop by 9.6 GB today while an update downloaded yesterday still takes 20.9 GB.
+Installing it gives that space back.
 
 If the private folder list changes during a scan or watch, the tool saves nothing
 and exits with 1. Run the command again with the new list. A run that could

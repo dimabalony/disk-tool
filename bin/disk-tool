@@ -3164,7 +3164,7 @@ def _update_alert(e):
         return ""
     if e["update_bytes"] is None:
         return " A macOS update waits for a restart."
-    return f" {fmt_bytes(e['update_bytes'])} of it is a macOS update that waits for a restart."
+    return f" A macOS update that waits for a restart takes {fmt_bytes(e['update_bytes'])}."
 
 
 def _weekly_causes(home, log=None, update_size=None):
@@ -3449,9 +3449,11 @@ def _update_changes(entries, size):
     """Group only the moves between a waiting update and its nearest clear watch.
     The first and last updates can be different, with unrelated changes in between."""
     clear = [i for i, e in enumerate(entries) if e.get("macos_update_waiting") is False]
+    first_waiting = next((i for i, e in enumerate(entries)
+                          if e.get("macos_update_waiting") is True), None)
     groups = []
-    if entries[0].get("macos_update_waiting") and clear:
-        groups.append(("macos-installed", range(1, clear[0] + 1)))
+    if clear and first_waiting is not None and first_waiting < clear[0]:
+        groups.append(("macos-installed", range(first_waiting + 1, clear[0] + 1)))
     if entries[-1].get("macos_update_waiting"):
         start = clear[-1] if clear else 0
         groups.append(("macos-update", range(start + 1, len(entries))))

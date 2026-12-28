@@ -570,9 +570,10 @@ class WatchTest(HomeTestCase):
         for free, waiting, growth, expected in [
                 (5, True, 0, "A macOS update waits for a restart."),
                 (5, False, 0, None), (100, False, 0, None),
-                (80, True, 20700000000, "20.7 GB of it is a macOS update that waits for a restart."),
-                (5, True, 20880000000, "20.9 GB of it is a macOS update that waits for a restart.")]:
-            self.free = free * GB
+                (80, True, 20700000000, "A macOS update that waits for a restart takes 20.7 GB."),
+                (35.8, True, 20740000000, "A macOS update that waits for a restart takes 20.7 GB."),
+                (26.2, True, 20880000000, "A macOS update that waits for a restart takes 20.9 GB.")]:
+            self.free = round(free * GB)
             rc, out = self.watch()
             entry = self.log()[-1]
             self.assertNotIn("ignoring damaged", out)

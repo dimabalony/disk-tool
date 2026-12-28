@@ -209,16 +209,17 @@ class History(HomeTestCase):
         return dict(items=[dict(rel="work", kind="unknown", id="unknown", description="",
                                 bytes=size, on_disk=size)], **kwargs)
 
-    def december(self):
+    def december(self, days=((25, 25), (26, 26), (27, 27), (28, 28))):
         t = self.tool
         scans = []
-        for day, waiting, sizes in [
-                (25, True, (21.64, 14.09, 1.24, 3.07, 14.20)),
-                (26, False, (10.99, 13.66, .06, 3.07, 12.98)),
-                (27, True, (20.58, 19.64, 1.28, 3.11, 16.89)),
-                (28, True, (20.59, 19.64, 1.28, 3.11, 17.02))]:
+        readings = {25: (21.64, 14.09, 1.24, 3.07, 14.20),
+                    26: (10.99, 13.66, .06, 3.07, 12.98),
+                    27: (20.58, 19.64, 1.28, 3.11, 16.89),
+                    28: (20.59, 19.64, 1.28, 3.11, 17.02)}
+        for day, reading in days:
+            waiting = reading != 26
             epoch = datetime.datetime(2026, 12, day, 10).timestamp()
-            values = [round(n * t.GB) for n in sizes]
+            values = [round(n * t.GB) for n in readings[reading]]
             volumes = dict(zip(("Preboot", "System", "Update", "Recovery"), values))
             place = dict(path="/System/Library/AssetsV2", bytes=values[-1])
             scans.append(dict(scanned_at=t.iso(epoch), scanned_at_epoch=epoch,
@@ -254,6 +255,25 @@ class History(HomeTestCase):
                 self.assertEqual(report["unexplained"], 0)
                 self.assertEqual(sum(r["delta"] for r in rows) + report["unexplained"],
                                  -report["free_change"])
+
+    def test_installation_after_older_or_unanswered_watches(self):
+        t = self.tool
+        log = self.december([(24, 25), (26, 26), (27, 27), (29, 27), (30, 28), (31, 26)])
+        for entry in log[:3]:
+            del entry["macos_update_waiting"]
+        with patch.object(t, "read_change_log", return_value=log):
+            for first, returned in [(log[3], 20.74), (log[4], 20.88)]:
+                with self.subTest(first=first["at"]):
+                    self.assertIn("The macOS update that waited is installed", self.why())
+                    report = json.loads(self.why("--json"))
+                    rows = report["took"] + report["gave_back"]
+                    changes = {r["box"]: r["delta"] for r in rows}
+                    self.assertEqual(changes["macos-installed"], -round(returned * t.GB))
+                    for key in t.UPDATE_BOXES:
+                        self.assertEqual(changes[key], first["boxes"][key] - log[0]["boxes"][key])
+                    self.assertEqual(report["unexplained"], 0)
+                    self.assertEqual(sum(changes.values()), -report["free_change"])
+                first["macos_update_waiting"] = None
 
     def test_growth_before_the_last_clear_day_keeps_its_name(self):
         t = self.tool

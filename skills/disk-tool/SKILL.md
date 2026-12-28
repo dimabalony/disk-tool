@@ -20,6 +20,7 @@ another folder. What a sandbox hides would show as "macOS privacy protection".
 ## Where did the space go?
 
 For “why is my disk full again?” or what changed, run `disk-tool why` first.
+If a macOS update is waiting for a restart, name it first because installing it gives the space back.
 It reads the watch and clean logs without scanning. The default is seven days.
 Each `watch` compares with the last `watch`, even after a manual scan. Its record
 in `~/.local/state/disk-tool/watched.json` keeps sizes and what could be read.
@@ -65,7 +66,7 @@ history, say so and start the walk-through below.
      /usr/local and /System/Library/AssetsV2 for simulator systems, voices and updates),
      and the rest it could not measure (other accounts, which it never looks
      into, and system data the account may not read). Free space is approximate: Finder
-     also counts purgeable space as free. Mention local Time Machine snapshots if any.
+     also counts purgeable space as free. Mention local snapshots if any.
    - Nothing outside the home folder is ever a clean candidate. If something there is big
      (Xcode in /Applications, Homebrew in /opt), say what it is and that removing it is
      the user's call, done with the app's own uninstaller or `brew`, not with this tool.

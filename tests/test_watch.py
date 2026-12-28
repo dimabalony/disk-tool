@@ -551,6 +551,42 @@ class WatchTest(HomeTestCase):
         self.assertEqual(rc, 3, out)
         self.assertEqual(self.notes, [])
 
+    def test_update_in_low_space_and_drop_alerts(self):
+        t = self.tool
+        original = t.scan_home
+
+        def scan(*args, **kwargs):
+            result = original(*args, **kwargs)
+            result["disk"]["volumes"] = dict(Preboot=10 * GB + growth, System=14 * GB,
+                                             Update=GB, Recovery=3 * GB)
+            result["outside"] = dict(scanned=True, macos_update_waiting=waiting,
+                                     local_snapshots=3 if waiting else 0,
+                                     locations=[dict(path="/System/Library/AssetsV2", bytes=12 * GB,
+                                                     description="", partial=False, not_measured=0,
+                                                     biggest_inside=[])])
+            return result
+
+        t.scan_home = scan
+        for free, waiting, growth, expected in [
+                (5, True, 0, "A macOS update waits for a restart."),
+                (5, False, 0, None), (100, False, 0, None),
+                (80, True, 20700000000, "20.7 GB of it is a macOS update that waits for a restart."),
+                (5, True, 20880000000, "20.9 GB of it is a macOS update that waits for a restart.")]:
+            self.free = free * GB
+            rc, out = self.watch()
+            entry = self.log()[-1]
+            self.assertNotIn("ignoring damaged", out)
+            self.assertIs(entry["macos_update_waiting"], waiting)
+            self.assertNotIn("macos_update_waiting", entry["boxes"])
+            self.assertEqual(rc, 0 if free == 100 else 3, out)
+            if rc == 3:
+                self.assertNotIn("Start volume", out + self.notes[-1][1])
+                for text in (out.splitlines()[0], self.notes[-1][1]):
+                    if expected:
+                        self.assertIn(expected, text)
+                    else:
+                        self.assertNotIn("macOS update", text)
+
     def test_negative_thresholds_are_refused_before_scanning(self):
         rc, out = self.watch("--max-drop-gb", "-1")
         self.assertEqual(rc, 2)

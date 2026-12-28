@@ -1,4 +1,5 @@
 """Whole-disk history, including the older lines that only list changes."""
+import datetime
 import json
 import os
 import plistlib
@@ -207,6 +208,82 @@ class History(HomeTestCase):
     def work(self, size, **kwargs):
         return dict(items=[dict(rel="work", kind="unknown", id="unknown", description="",
                                 bytes=size, on_disk=size)], **kwargs)
+
+    def december(self):
+        t = self.tool
+        scans = []
+        for day, waiting, sizes in [
+                (25, True, (21.64, 14.09, 1.24, 3.07, 14.20)),
+                (26, False, (10.99, 13.66, .06, 3.07, 12.98)),
+                (27, True, (20.58, 19.64, 1.28, 3.11, 16.89)),
+                (28, True, (20.59, 19.64, 1.28, 3.11, 17.02))]:
+            epoch = datetime.datetime(2026, 12, day, 10).timestamp()
+            values = [round(n * t.GB) for n in sizes]
+            volumes = dict(zip(("Preboot", "System", "Update", "Recovery"), values))
+            place = dict(path="/System/Library/AssetsV2", bytes=values[-1])
+            scans.append(dict(scanned_at=t.iso(epoch), scanned_at_epoch=epoch,
+                              disk=dict(volumes=volumes, total=500 * t.GB,
+                                        free=100 * t.GB - sum(values)),
+                              outside=dict(scanned=True, local_snapshots=3 if waiting else 0,
+                                           macos_update_waiting=waiting, locations=[place])))
+        t._now = lambda: epoch
+        return self.history(*scans)
+
+    def test_two_updates_in_four_days(self):
+        t = self.tool
+        log = self.december()
+        waiting = "A macOS update that is fetched and waits for a restart"
+        installed = "The macOS update that waited is installed"
+        for first, last, took, gave in [(25, 26, 0, 13.48), (25, 27, 20.74, 13.48),
+                                        (25, 28, 20.88, 13.48), (26, 27, 20.74, 0),
+                                        (26, 28, 20.88, 0), (27, 28, .14, 0)]:
+            with self.subTest(first=first, last=last), patch.object(
+                    t, "read_change_log", return_value=log[:last - 24]):
+                args = ("--since", f"2026-12-{first}")
+                text = self.why(*args)
+                report = json.loads(self.why(*args, "--json"))
+                self.assertEqual(text.count(waiting), int(bool(took)))
+                self.assertEqual(text.count("The space comes back after the update is installed."),
+                                 int(bool(took)))
+                self.assertEqual(text.count(installed), int(bool(gave)))
+                self.assertNotIn("Start volume", text)
+                self.assertEqual(report["snapshots"], [0 if d == 26 else 3 for d in (first, last)])
+                for key, n in (("took", took), ("gave_back", -gave)):
+                    self.assertEqual([r["delta"] for r in report[key]], [round(n * t.GB)] if n else [])
+                rows = report["took"] + report["gave_back"]
+                self.assertEqual(report["unexplained"], 0)
+                self.assertEqual(sum(r["delta"] for r in rows) + report["unexplained"],
+                                 -report["free_change"])
+
+    def test_growth_before_the_last_clear_day_keeps_its_name(self):
+        t = self.tool
+        _, clear, waiting, _ = self.december()
+        previous = dict(clear, at_epoch=clear["at_epoch"] - 86400, free_now=clear["free_now"] + 4*t.GB,
+                        boxes=dict(clear["boxes"]), moves={})
+        previous["boxes"]["volume:System"] -= 3*t.GB
+        clear["moves"] = {"volume:System": 3*t.GB}
+        with patch.object(t, "read_change_log", return_value=[previous, clear, waiting]):
+            report = json.loads(self.why("--json"))
+            self.assertEqual(report["took"][1]["box"], "volume:System")
+            self.assertEqual(report["took"][1]["delta"], 3*t.GB)
+            self.assertEqual(report["unexplained"], t.GB)
+            self.assertIn("Another 1.0 GB went to places the log does not name.", self.why())
+
+    def test_no_guess_from_an_old_log_or_a_smaller_total(self):
+        t = self.tool
+        _, clear, waiting, same = self.december()
+        old = clear.copy()
+        del old["macos_update_waiting"]
+        for log in ([old, waiting], [waiting, same], [dict(clear, boxes=same["boxes"]), waiting]):
+            with patch.object(t, "read_change_log", return_value=log):
+                text = self.why()
+                self.assertRegex(text, r"(?m)^ +A macOS update that is fetched and waits for a restart$")
+                report = json.loads(self.why("--json"))
+                rows = report["took"] + report["gave_back"]
+                self.assertEqual(sum(r["delta"] for r in rows), -report["free_change"])
+                self.assertEqual(report["unexplained"], 0)
+        with patch.object(t, "read_change_log", return_value=[waiting, dict(same, macos_update_waiting=None)]):
+            self.assertNotIn("installed", self.why())
 
     def test_new_catalog_row_moves_space_and_compares_the_remainder(self):
         t = self.tool

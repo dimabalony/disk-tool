@@ -1,5 +1,11 @@
 # Changes
 
+## 0.2.2 (unreleased)
+
+When macOS has downloaded an update and needs a restart, `scan` says so.
+`why` shows the space it took in one line and the space that came back after
+installation. Alerts about low or falling free space also name the update.
+
 ## 0.2.1
 
 With `moved-to-trash` on, a clean could promise to delete something after 7 days and

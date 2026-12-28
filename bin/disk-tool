@@ -803,7 +803,8 @@ def _check_record(name, data):
         outside = data.get("outside", {})
         fields(outside, optional=True, scanned=bool, locations=list, complete=bool, seconds=number,
                bytes=number, on_disk=number, other_accounts=names,
-               local_snapshots=lambda n: n is None or number(n))
+               local_snapshots=lambda n: n is None or number(n),
+               macos_update_waiting=lambda b: b is None or isinstance(b, bool))
         for r in outside.get("locations", []):
             fields(r, path=str, description=str, bytes=number, partial=bool, not_measured=number)
             fields(r, optional=True, cut=bool, gap_mark=number)
@@ -1993,17 +1994,18 @@ OUTSIDE = [  # folders outside the home folder, measured read-only, never cleane
 
 
 def _snapshot_count(root):
-    """Local Time Machine snapshots on the start-up disk, or None."""
+    """Local snapshot count and whether macOS has prepared an update."""
     if root != "/":
-        return None
+        return None, None
     try:
         out = subprocess.run(["tmutil", "listlocalsnapshots", "/"], capture_output=True,
                              text=True, timeout=10, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if out.returncode != 0:
-        return None
-    return sum(1 for line in out.stdout.splitlines() if "com.apple" in line)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None, None
+    if out.returncode != 0 or not out.stdout.strip():
+        return None, None
+    names = [line.strip() for line in out.stdout.splitlines() if "com.apple" in line]
+    return len(names), "com.apple.os.update-MSUPrepareUpdate" in names
 
 
 def scan_outside(root, home, time_limit, stall_limit, progress=False):
@@ -2091,6 +2093,7 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
     for m in sorted(found.values(), key=lambda m: -_disk(m)):
         m["biggest_inside"] = _biggest(m.pop("children"), 3)
         locations.append(m)
+    snapshots, waiting = _snapshot_count(root)
     return {
         "scanned": True,
         "complete": not cut,
@@ -2099,7 +2102,8 @@ def scan_outside(root, home, time_limit, stall_limit, progress=False):
         "on_disk": sum(m["on_disk"] for m in locations),
         "locations": locations,
         "other_accounts": accounts,
-        "local_snapshots": _snapshot_count(root),
+        "local_snapshots": snapshots,
+        "macos_update_waiting": waiting,
     }
 
 
@@ -2505,8 +2509,9 @@ def render_outside(o):
     for name in o["other_accounts"]:
         out.append(f"  another account: {name} (not measured: only that account can look)")
     if o.get("local_snapshots") is not None:
-        out.append(f"  Local Time Machine snapshots: {o['local_snapshots']} (macOS removes "
-                   "them by itself when space runs low)")
+        out.append(f"  Local snapshots: {o['local_snapshots']}")
+    if o.get("macos_update_waiting"):
+        out.append("  A macOS update is fetched and waits for a restart.")
     return out
 
 
@@ -3016,6 +3021,7 @@ def watch_entry(base, cur, ledger, steps, limits, unread_earlier=None):
         "free_now": free_now,
         "free_change": free_now - free_before if free_before is not None else None,
         "boxes": boxes,
+        "macos_update_waiting": cur.get("outside", {}).get("macos_update_waiting"),
         "moves": {k: v for k, v in moves.items() if v},
         "deferred": deferred,
         "items": rows[:WATCH_LOG_TOP],
@@ -3134,15 +3140,44 @@ def _cap(text):
     return text[:1].upper() + text[1:]
 
 
-def _weekly_causes(home):
-    entries = _window(read_change_log(home) or [], "7d")
+UPDATE_BOXES = ("volume:Preboot", "volume:System", "volume:Update", "volume:Recovery",
+                "/System/Library/AssetsV2")
+UPDATE_NAMES = {"macos-update": "A macOS update that is fetched and waits for a restart",
+                "macos-installed": "The macOS update that waited is installed"}
+UPDATE_NOTE = "The space comes back after the update is installed."
+
+
+def _update_size(log):
+    """Compare with the last known clear watch, even before the requested period."""
+    clear = next((e for e in reversed(log) if e.get("macos_update_waiting") is False), None)
+    if clear is None:
+        return None
+    before, now = clear.get("boxes", {}), log[-1].get("boxes", {})
+    if not all(k in before and k in now for k in UPDATE_BOXES):
+        return None
+    growth = sum(now[k] - before[k] for k in UPDATE_BOXES)
+    return growth if growth > 0 else None
+
+
+def _update_alert(e):
+    if "update_bytes" not in e:
+        return ""
+    if e["update_bytes"] is None:
+        return " A macOS update waits for a restart."
+    return f" {fmt_bytes(e['update_bytes'])} of it is a macOS update that waits for a restart."
+
+
+def _weekly_causes(home, log=None, update_size=None):
+    entries = _window(_watch_log(home) if log is None else log, "7d")
     if len(entries) < 2:
         return None
+    if update_size:
+        entries, _ = _update_changes(entries, update_size)
     changes = _movements(entries, load_private(home))
     today = {r["path"]: r for r in entries[-1]["items"]}
     totals = collections.Counter()
     for row in changes:
-        if row["delta"] <= 0:
+        if row["delta"] <= 0 or row["box"] == "macos-update":
             continue
         named = sum(i["delta"] for i in row["items"] if i["delta"] >= CHANGE_MIN_BYTES)
         if 2 * named <= row["delta"]:
@@ -3169,7 +3204,7 @@ def _causes(e):
 
 def render_alert(e, log_path, undecided=None):
     since = f" since {when(e['since_epoch'])}" if e.get("since_epoch") else ""
-    out = [f"{NAME} watch: ALERT. {_cap(_free_text(e))}{since}.",
+    out = [f"{NAME} watch: ALERT. {_cap(_free_text(e))}{since}.{_update_alert(e)}",
            "Why: " + "; ".join(e["reasons"]) + "."]
     causes = _causes(e)
     anew = e.get("note") in (NEW_BASELINE, CLOCK_BACK)
@@ -3183,6 +3218,8 @@ def render_alert(e, log_path, undecided=None):
             out.append(f"  {fmt_bytes(r['delta'], sign=True):>10}  {r['path']}{detail}")
     elif e.get("baseline") and not anew:
         out.append("First run: the next run shows what changed.")
+    elif e.get("week") is not None and e.get("update_bytes"):
+        out.append(f"No other recorded net growth of {fmt_bytes(CHANGE_MIN_BYTES)} or more in 7 days.")
     elif e.get("week") is not None:
         out.append(f"No recorded net growth of {fmt_bytes(CHANGE_MIN_BYTES)} or more in 7 days.")
     elif e.get("compared"):
@@ -3256,7 +3293,7 @@ def notify(title, message):
 
 
 def _notification_text(e):
-    text = _cap(_free_text(e)) + "."
+    text = _cap(_free_text(e)) + "." + _update_alert(e)
     causes = _causes(e)
     if causes:
         text += " Biggest over 7 days: " if e.get("week") else " Biggest: "
@@ -3302,11 +3339,14 @@ def render_log(entries, n):
     return "\n".join(out)
 
 
+def _watch_log(home):
+    tomorrow = _now() + 86400
+    return _chain([e for e in read_change_log(home) or [] if isinstance(e.get("at_epoch"), (int, float))
+                   and e["at_epoch"] <= tomorrow and isinstance(e.get("free_now"), int)])
+
+
 def _window(entries, since):
     """Start on the nearest recorded day, preferring the earlier one on ties."""
-    tomorrow = _now() + 86400
-    entries = [e for e in entries if isinstance(e.get("at_epoch"), (int, float))
-               and e["at_epoch"] <= tomorrow and isinstance(e.get("free_now"), int)]
     try:
         if re.fullmatch(r"[1-9][0-9]*d", since):
             end = datetime.date.fromtimestamp(entries[-1]["at_epoch"] if entries else _now())
@@ -3315,7 +3355,6 @@ def _window(entries, since):
             day = datetime.datetime.strptime(since, "%Y-%m-%d").date()
     except (ValueError, OverflowError):
         raise PolicyError("use --since with a date like 2026-01-31 or a period like 7d")
-    entries = _chain(entries)
     if len(entries) < 2:
         return []
     start = min(range(len(entries)), key=lambda i: abs(
@@ -3406,23 +3445,72 @@ WHY_TEXT_TOP = 10
 WHY_SMALL = "Small changes together"
 
 
-def _why(home, entries, full=False):
+def _update_changes(entries, size):
+    """Group only the moves between a waiting update and its nearest clear watch.
+    The first and last updates can be different, with unrelated changes in between."""
+    clear = [i for i, e in enumerate(entries) if e.get("macos_update_waiting") is False]
+    groups = []
+    if entries[0].get("macos_update_waiting") and clear:
+        groups.append(("macos-installed", range(1, clear[0] + 1)))
+    if entries[-1].get("macos_update_waiting"):
+        start = clear[-1] if clear else 0
+        groups.append(("macos-update", range(start + 1, len(entries))))
+
+    adjusted = list(entries)
+    unsized = []
+    for key, group in groups:
+        net = sum(entries[i].get("moves", {}).get(k, 0) for i in group for k in UPDATE_BOXES)
+        waiting = key == "macos-update"
+        if (waiting and (not size or net <= 0)) or (not waiting and net >= 0):
+            unsized.append(key)
+            continue
+        # A period can start below the clear reading. Keep any excess growth
+        # under its own name, starting with the earliest changes.
+        excess = max(0, net - size) if waiting else 0
+        for i in group:
+            if "moves" not in entries[i]:
+                continue
+            m = entries[i]["moves"].copy()
+            adjusted[i] = dict(entries[i], moves=m)
+            for k in UPDATE_BOXES:
+                if k in m:
+                    delta = m.pop(k)
+                    keep = min(excess, max(0, delta))
+                    if keep:
+                        m[k] = keep
+                        excess -= keep
+                    m[key] = m.get(key, 0) + delta - keep
+    return adjusted, unsized
+
+
+def _why(home, entries, full=False, log=None):
     first, last = entries[0], entries[-1]
+    size = _update_size(log or entries) if last.get("macos_update_waiting") else None
+    entries, unsized = _update_changes(entries, size)
     rows = _movements(_named_by_history(home, entries) if full else entries, load_private(home),
                       all_items=full)
-    small = [r for r in rows if abs(r["delta"]) < CHANGE_MIN_BYTES]
+    small = [r for r in rows if abs(r["delta"]) < CHANGE_MIN_BYTES and r["box"] not in UPDATE_NAMES]
     if small and not full:
-        rows = rows[:-len(small)]
+        rows = [r for r in rows if abs(r["delta"]) >= CHANGE_MIN_BYTES or r["box"] in UPDATE_NAMES]
         net = sum(r["delta"] for r in small)
         if net:
             rows.append(dict(box=WHY_SMALL, delta=net, days={}, items=[], biggest_day=None))
             rows.sort(key=lambda r: -abs(r["delta"]))
+    for key in unsized:
+        rows.append(dict(box=key, delta=0, days={}, items=[], biggest_day=None))
+    for r in rows:
+        if r["box"] in UPDATE_NAMES:
+            r["description"] = UPDATE_NAMES[r["box"]]
+            r["size"] = abs(r["delta"]) or None
+            if r["box"] == "macos-update":
+                r["note"] = UPDATE_NOTE
     used = first["free_now"] - last["free_now"]
     return dict(since=first["at"], at=last["at"], free_before=first["free_now"],
                 free_now=last["free_now"], free_change=-used,
-                took=[r for r in rows if r["delta"] > 0],
-                gave_back=[r for r in rows if r["delta"] < 0],
-                balanced=[r for r in rows if not r["delta"]],
+                took=[r for r in rows if r["delta"] > 0 or r["box"] == "macos-update"],
+                gave_back=[r for r in rows if r["delta"] < 0 or r["box"] == "macos-installed"],
+                balanced=[r for r in rows if not r["delta"] and r["box"] not in UPDATE_NAMES],
+                macos_update_waiting=last.get("macos_update_waiting"),
                 cleans=list(_recent_cleans(home, first["at_epoch"], last["at_epoch"])),
                 unexplained=used - sum(r["delta"] for r in rows),
                 snapshots=[e.get("boxes", {}).get("snapshots") for e in (first, last)],
@@ -3443,11 +3531,12 @@ def _box_name(row):
 
 
 def cmd_why(args, home):
-    entries = _window(read_change_log(home) or [], args.since)
+    log = _watch_log(home)
+    entries = _window(log, args.since)
     if len(entries) < 2:
         print(f"Need two watch entries in this period. `{NAME} watch` records one each run.")
         return 1
-    report = _why(home, entries, full=args.json or args.all)
+    report = _why(home, entries, full=args.json or args.all, log=log)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
@@ -3462,10 +3551,15 @@ def cmd_why(args, home):
         print(label + ":")
         if not rows:
             print("  No recorded changes.")
-        shown = [r for r in rows if r["box"] != WHY_SMALL][:None if args.all else WHY_TEXT_TOP]
+        shown = [r for r in rows if r["box"] != WHY_SMALL]
+        if not args.all:
+            shown = [r for i, r in enumerate(shown) if i < WHY_TEXT_TOP or r["box"] in UPDATE_NAMES]
         for row in shown:
-            name = _box_name(row)
-            print(f"  {fmt_bytes(abs(row['delta'])):>10}  {name}")
+            name = row.get("description") or _box_name(row)
+            label = "" if row.get("size", 0) is None else fmt_bytes(abs(row["delta"]))
+            print(f"  {label:>10}  {name}")
+            if row.get("note"):
+                print(f"              {row['note']}")
             for item in row["items"][:None if args.all else 3]:
                 if item["path"] != name:
                     # a change the other way than the whole row shows its sign
@@ -3562,7 +3656,11 @@ def cmd_watch(args, home):
         for line in _watch_notes(entry):
             print(line)
         return 0
-    entry["week"] = _weekly_causes(home)
+    log = _watch_log(home)
+    if entry.get("macos_update_waiting") and (entry["free_now"] < limits["min_free"]
+            or -(entry.get("free_change") or 0) > limits["max_drop"]):
+        entry["update_bytes"] = _update_size(log)
+    entry["week"] = _weekly_causes(home, log, entry.get("update_bytes"))
     print(render_alert(entry, change_log_path(home), undecided_summary(home, result)))
     if not args.no_notify:
         try:
@@ -9348,7 +9446,7 @@ What it does
            It also adds up, read-only, the big folders outside your home folder
            (/Applications, /Library, /Users/Shared, /private/var, /opt, /usr/local,
            /System/Library/AssetsV2), names other accounts without looking inside them,
-           and counts local Time Machine snapshots. Nothing outside your home folder
+           and counts local snapshots. Nothing outside your home folder
            is ever cleaned.
   policy   One small file with your rules, per kind, per catalog item or per path:
            keep, ask, or clean when nothing in it changed for a number of days. For

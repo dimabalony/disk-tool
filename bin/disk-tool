@@ -44,7 +44,7 @@ import uuid
 from collections import namedtuple
 
 NAME = "disk-tool"  # the product name lives here and only here
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 ENV_HOME = NAME.upper().replace("-", "_") + "_HOME"  # measure another folder instead of ~
 
 MB = 1000 * 1000
@@ -3147,16 +3147,22 @@ UPDATE_NAMES = {"macos-update": "A macOS update that is fetched and waits for a 
 UPDATE_NOTE = "The space comes back after the update is installed."
 
 
+def _update_move(entry):
+    moves = entry.get("moves", {})
+    return sum(moves.get(k, 0) for k in UPDATE_BOXES)
+
+
 def _update_size(log):
-    """Compare with the last known clear watch, even before the requested period."""
-    clear = next((e for e in reversed(log) if e.get("macos_update_waiting") is False), None)
-    if clear is None:
-        return None
-    before, now = clear.get("boxes", {}), log[-1].get("boxes", {})
-    if not all(k in before and k in now for k in UPDATE_BOXES):
-        return None
-    growth = sum(now[k] - before[k] for k in UPDATE_BOXES)
-    return growth if growth > 0 else None
+    """Count recorded changes since the last clear watch, excluding newly readable space."""
+    growth = 0
+    for entry in reversed(log):
+        if entry.get("macos_update_waiting") is False:
+            before, now = entry.get("boxes", {}), log[-1].get("boxes", {})
+            if not all(k in before and k in now for k in UPDATE_BOXES):
+                return None
+            return growth if growth > 0 else None
+        growth += _update_move(entry)
+    return None
 
 
 def _update_alert(e):
@@ -3461,7 +3467,7 @@ def _update_changes(entries, size):
     adjusted = list(entries)
     unsized = []
     for key, group in groups:
-        net = sum(entries[i].get("moves", {}).get(k, 0) for i in group for k in UPDATE_BOXES)
+        net = sum(_update_move(entries[i]) for i in group)
         waiting = key == "macos-update"
         if (waiting and (not size or net <= 0)) or (not waiting and net >= 0):
             unsized.append(key)

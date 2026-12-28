@@ -551,7 +551,7 @@ class WatchTest(HomeTestCase):
         self.assertEqual(rc, 3, out)
         self.assertEqual(self.notes, [])
 
-    def test_update_in_low_space_and_drop_alerts(self):
+    def watch_update(self, waiting, growth, assets=12 * GB, partial=False):
         t = self.tool
         original = t.scan_home
 
@@ -561,12 +561,15 @@ class WatchTest(HomeTestCase):
                                              Update=GB, Recovery=3 * GB)
             result["outside"] = dict(scanned=True, macos_update_waiting=waiting,
                                      local_snapshots=3 if waiting else 0,
-                                     locations=[dict(path="/System/Library/AssetsV2", bytes=12 * GB,
-                                                     description="", partial=False, not_measured=0,
-                                                     biggest_inside=[])])
+                                     locations=[dict(path="/System/Library/AssetsV2", bytes=assets,
+                                                     description="", partial=partial,
+                                                     not_measured=int(partial), biggest_inside=[])])
             return result
 
-        t.scan_home = scan
+        with patch.object(t, "scan_home", scan):
+            return self.watch()
+
+    def test_update_in_low_space_and_drop_alerts(self):
         for free, waiting, growth, expected in [
                 (5, True, 0, "A macOS update waits for a restart."),
                 (5, False, 0, None), (100, False, 0, None),
@@ -574,7 +577,7 @@ class WatchTest(HomeTestCase):
                 (35.8, True, 20740000000, "A macOS update that waits for a restart takes 20.7 GB."),
                 (26.2, True, 20880000000, "A macOS update that waits for a restart takes 20.9 GB.")]:
             self.free = round(free * GB)
-            rc, out = self.watch()
+            rc, out = self.watch_update(waiting, growth)
             entry = self.log()[-1]
             self.assertNotIn("ignoring damaged", out)
             self.assertIs(entry["macos_update_waiting"], waiting)
@@ -587,6 +590,29 @@ class WatchTest(HomeTestCase):
                         self.assertIn(expected, text)
                     else:
                         self.assertNotIn("macOS update", text)
+
+    def check_update_after_partial_read(self, growth, expected):
+        self.assertEqual(self.watch_update(False, 0, 5 * GB, partial=True)[0], 0)
+        self.free = 30 * GB
+        rc, out = self.watch_update(True, growth, 15 * GB)
+        self.assertEqual(rc, 3, out)
+        before, after = self.log()
+        path = "/System/Library/AssetsV2"
+        self.assertEqual(after["boxes"][path] - before["boxes"][path], 10 * GB)
+        self.assertNotIn(path, after["moves"])
+        self.assertEqual(after["moves"].get("volume:Preboot", 0), growth)
+        for text in (out.splitlines()[0], self.notes[-1][1]):
+            self.assertIn(expected, text)
+        rc, out = self.run_tool("why", "--json")
+        self.assertEqual(rc, 0, out)
+        update, = [r for r in json.loads(out)["took"] if r["box"] == "macos-update"]
+        self.assertEqual(update["size"], growth or None)
+
+    def test_newly_read_assets_do_not_give_an_update_a_size(self):
+        self.check_update_after_partial_read(0, "A macOS update waits for a restart.")
+
+    def test_only_recorded_preboot_growth_counts_after_a_partial_read(self):
+        self.check_update_after_partial_read(8 * GB, "A macOS update that waits for a restart takes 8.0 GB.")
 
     def test_negative_thresholds_are_refused_before_scanning(self):
         rc, out = self.watch("--max-drop-gb", "-1")

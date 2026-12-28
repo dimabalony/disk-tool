@@ -291,10 +291,11 @@ class History(HomeTestCase):
 
     def test_no_guess_from_an_old_log_or_a_smaller_total(self):
         t = self.tool
-        _, clear, waiting, same = self.december()
+        clear, waiting, same, smaller = self.december([(26, 26), (27, 27), (28, 28), (29, 27)])
         old = clear.copy()
         del old["macos_update_waiting"]
-        for log in ([old, waiting], [waiting, same], [dict(clear, boxes=same["boxes"]), waiting]):
+        larger_clear = dict(same, macos_update_waiting=False, boxes=dict(same["boxes"], snapshots=0))
+        for log in ([old, waiting], [waiting, same], [larger_clear, smaller]):
             with patch.object(t, "read_change_log", return_value=log):
                 text = self.why()
                 self.assertRegex(text, r"(?m)^ +A macOS update that is fetched and waits for a restart$")

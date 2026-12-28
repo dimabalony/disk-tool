@@ -28,10 +28,12 @@ update is waiting for a restart (`macos_update_waiting`). A missing or null valu
 means the watch could not tell.
 
 When an update is waiting, `why` groups the space it took on the start volume
-(Preboot), System, Update, Recovery and in `/System/Library/AssetsV2`. It compares
-their total with the last watch that saw no update waiting. It shows only the
-growth during the period you asked about. Without that earlier reading or any
-growth, it names the update without a size. Other changes keep their own names.
+(Preboot), System, Update, Recovery and in `/System/Library/AssetsV2`. The size
+comes from adding up the changes recorded there since the last watch that saw
+no update waiting. Files that became readable for the first time do not count
+as growth. `why` shows only the growth during the period you asked about.
+Without that earlier reading or any growth, it names the update without a size.
+Other changes keep their own names.
 
 Some watches at the start of the period may have no answer about updates.
 If the first known answer is “waiting”, `why` counts the space that came back

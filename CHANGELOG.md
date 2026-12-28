@@ -1,6 +1,6 @@
 # Changes
 
-## 0.2.2 (unreleased)
+## 0.2.2
 
 When macOS has downloaded an update and needs a restart, `scan` says so.
 `why` shows the space it took in one line and the space that came back after
